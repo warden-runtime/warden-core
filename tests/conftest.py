@@ -28,6 +28,21 @@ def _oss_plugin_registry():
 
 
 @pytest.fixture(autouse=True)
+def _lost_write_guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Fail a test if an engine transaction commits with a model field changed in memory but
+    never saved (guards partial ``save(update_fields=...)``; see tests/lost_write_guard.py)."""
+    if request.node.get_closest_marker("allow_unsaved_mutations"):
+        yield
+        return
+    from tests.lost_write_guard import install
+
+    violations: list[str] = []
+    install(monkeypatch, violations)
+    yield
+    assert not violations, "Lost writes detected:\n  " + "\n  ".join(dict.fromkeys(violations))
+
+
+@pytest.fixture(autouse=True)
 async def initialize_tests():
     """In-memory SQLite with OSS models only."""
     await Tortoise.init(

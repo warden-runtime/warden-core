@@ -83,7 +83,6 @@ from opentelemetry import trace
 from pydantic import TypeAdapter, ValidationError
 from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import DoesNotExist, IntegrityError
-from tortoise.query_utils import Prefetch
 from tortoise.transactions import in_transaction
 
 from engine.execution_timing import (
@@ -129,7 +128,7 @@ async def _mark_step_skipped_when_false(
         from common.execution_timing import merge_execution_timing
 
         step.execution_timing = merge_execution_timing(engine={"when_cel_ms": when_cel_ms})
-    await step.save(using_db=db_conn)
+    await step.save(using_db=db_conn, update_fields=["status", "end_time", "execution_timing"])
     # Loop body reuse of step ids: clear latest-wins so until.cel cannot see a
     # prior iteration's output after this iteration skipped the step.
     if step.loop_id:
@@ -138,7 +137,7 @@ async def _mark_step_skipped_when_false(
         steps_map[step.step_id] = step_context_entry_for_saga(None)
         context["steps"] = steps_map
         saga.context = context
-        await saga.save(using_db=db_conn)
+        await saga.save(using_db=db_conn, update_fields=["context"])
     await get_registry().engine.on_step_transition(
         saga=saga,
         step=step,
@@ -170,6 +169,26 @@ async def _notify_when_skipped_summary(
     )
 
 
+async def _lock_next_forward_candidate(
+    saga: SagaInstance,
+    after_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+) -> SagaStepInstance | None:
+    """Lock the first forward row with ``forward_seq > after_seq`` (one row, index-ordered)."""
+    return (
+        await SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            compensates_span_id__isnull=True,
+            forward_seq__gt=after_seq,
+        )
+        .using_db(db_conn)
+        .select_for_update()
+        .order_by("forward_seq")
+        .first()
+    )
+
+
 async def _schedule_next_forward_step(
     saga: SagaInstance,
     after_seq: int,
@@ -182,19 +201,15 @@ async def _schedule_next_forward_step(
     Skips rows whose ``when.cel`` is false. When no remaining forward rows exist,
     completes the saga (delay-tail may still mint more rows via loop control before
     this path is used).
+
+    Candidates are locked one at a time (``LIMIT 1 FOR UPDATE``): only the rows that are
+    skipped plus the row that is dispatched are read, not every remaining forward row.
+    The dispatched row is handed to ``trigger_step`` already locked.
     """
-    candidates = (
-        await SagaStepInstance.filter(
-            saga_trace_id=saga.trace_id,
-            compensates_span_id__isnull=True,
-            forward_seq__gt=after_seq,
-        )
-        .using_db(db_conn)
-        .select_for_update()
-        .order_by("forward_seq")
-    )
     skipped_count = 0
-    for step in candidates:
+    cursor = after_seq
+    while (step := await _lock_next_forward_candidate(saga, cursor, db_conn=db_conn)) is not None:
+        cursor = step.forward_seq
         when_cel = (step.when_cel or "").strip()
         when_ms = 0
         if when_cel:
@@ -274,6 +289,7 @@ async def _schedule_next_forward_step(
             db_conn=db_conn,
             trace_context=trace_context,
             schedule_engine_add=schedule_acc.to_dict() if schedule_acc.to_dict() else None,
+            locked_step=step,
         )
         return
 
@@ -364,6 +380,11 @@ async def _notify_unreachable_steps_skipped(
 
 
 logger = logging.getLogger(__name__)
+
+# Step fields staged on the ingest path by timing/usage merges (``merge_step_timing_if_needed``,
+# ``merge_step_usage_if_needed``, ``add_engine_bucket_ms``). Every partial step save that ends an
+# ingest transition includes them so staged values are never dropped.
+_STEP_TIMING_USAGE_FIELDS = ("execution_timing", "pending_engine_timing", "execution_usage")
 
 # SagaIngestEvent is an Annotated Union; validate with TypeAdapter.
 _saga_ingest_adapter = TypeAdapter(SagaIngestEvent)
@@ -511,19 +532,13 @@ async def process_saga_event(event_data: dict) -> None:
             logger.info("Initial Payload: %s", _event_payload_json_for_log(event))
             logger.info("----------------------------------------------------")
 
+            # Lock only the saga row. Handlers load the specific step rows they need
+            # (under FOR UPDATE); do not prefetch ``saga.steps`` — that read every forward
+            # row with all heavy columns on every event (O(steps) per event, unused).
             saga = (
                 await SagaInstance.filter(trace_id=event.saga_trace_id, namespace=event.namespace)
                 .using_db(conn)
                 .select_for_update()
-                .prefetch_related(
-                    Prefetch(
-                        "steps",
-                        queryset=SagaStepInstance.filter(
-                            saga_trace_id=event.saga_trace_id,
-                            compensates_span_id__isnull=True,
-                        ).order_by("forward_seq"),
-                    )
-                )
                 .first()
             )
 
@@ -587,9 +602,17 @@ async def _enter_hitl_hold(
     step.status = StepStatus.AWAITING_HUMAN
     step.pending_review_payload = pending_payload
     step.hitl_review_started_at = datetime.now(UTC)
-    await step.save(using_db=db_conn)
+    await step.save(
+        using_db=db_conn,
+        update_fields=[
+            "status",
+            "pending_review_payload",
+            "hitl_review_started_at",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
     saga.status = SagaStatus.AWAITING_HUMAN
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_step_transition(
         saga=saga,
         step=step,
@@ -623,7 +646,7 @@ async def _resume_saga_running_from_hitl(
         return
     saga_from = status_value(saga.status)
     saga.status = SagaStatus.RUNNING
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=saga_from,
@@ -669,8 +692,18 @@ async def _reset_step_for_worker_retry(
         namespace=saga.namespace,
         db_conn=db_conn,
     )
-    await step.save(using_db=db_conn)
-    await saga.save(using_db=db_conn)
+    await step.save(
+        using_db=db_conn,
+        update_fields=[
+            "idempotency_key",
+            "pending_review_payload",
+            "output_payload",
+            "error_details",
+            "end_time",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
+    await saga.save(using_db=db_conn, update_fields=["context"])
     return prior_key
 
 
@@ -689,7 +722,18 @@ async def _reset_step_for_hitl_retry(
     step.end_time = None
     step.hitl_review_started_at = None
     clear_step_timing_fields(step)
-    await step.save(using_db=db_conn)
+    await step.save(
+        using_db=db_conn,
+        update_fields=[
+            "idempotency_key",
+            "pending_review_payload",
+            "output_payload",
+            "error_details",
+            "end_time",
+            "hitl_review_started_at",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
     return prior_key
 
 
@@ -745,7 +789,7 @@ async def handle_saga_started(
         return
 
     saga.status = SagaStatus.RUNNING
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(SagaStatus.PENDING),
@@ -779,7 +823,16 @@ async def _finalize_step_output_and_advance(
     step.output_payload = normalized
     step.pending_review_payload = None
     step.end_time = datetime.now(UTC)
-    await step.save(using_db=db_conn)
+    await step.save(
+        using_db=db_conn,
+        update_fields=[
+            "status",
+            "output_payload",
+            "pending_review_payload",
+            "end_time",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
     await get_registry().engine.on_step_transition(
         saga=saga,
         step=step,
@@ -802,7 +855,7 @@ async def _finalize_step_output_and_advance(
         trace_context=trace_context,
         reason="step_completed_after_hitl",
     )
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status", "context"])
 
     from engine.loop_control import handle_possible_loop_boundary
 
@@ -1193,7 +1246,7 @@ async def handle_hitl_approved(
         )
         step.status = StepStatus.IN_PROGRESS
         step.pending_review_payload = None
-        await step.save(using_db=db_conn)
+        await step.save(using_db=db_conn, update_fields=["status", "pending_review_payload"])
         await emit_saga_event(
             topic=TOPIC_WORKER_COMMANDS,
             event_type=CommandType.DO_COMMIT.value,
@@ -1394,7 +1447,7 @@ async def handle_human_retry(
     )
 
     step.hitl_retry_count = int(step.hitl_retry_count) + 1
-    await step.save(using_db=db_conn)
+    await step.save(using_db=db_conn, update_fields=["hitl_retry_count"])
 
     new_worker_key = step.idempotency_key
     await get_registry().engine.on_hitl_retry_requested(
@@ -1435,6 +1488,7 @@ async def handle_human_retry(
         step_start_from_status=StepStatus.AWAITING_HUMAN,
         allow_from_awaiting_human=True,
         hitl_retry_guidance=guidance,
+        locked_step=step,
     )
 
 
@@ -1460,7 +1514,7 @@ async def _fail_saga_no_compensation_window(
     logger.info("Saga %s failed cleanly at start. No compensation needed.", saga.trace_id)
     prior_saga_status = saga.status
     saga.status = SagaStatus.FAILED
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -1564,7 +1618,7 @@ async def _apply_step_failure_lifecycle(
     if step.on_failure_strategy == "await_operator":
         prior_saga_status = saga.status
         saga.status = SagaStatus.AWAITING_RECOVERY
-        await saga.save(using_db=db_conn)
+        await saga.save(using_db=db_conn, update_fields=["status"])
         await get_registry().engine.on_saga_transition(
             saga=saga,
             from_status=status_value(prior_saga_status),
@@ -1598,7 +1652,7 @@ async def _apply_step_failure_lifecycle(
     logger.info("Triggering compensation starting at forward_seq %s", start_compensation_seq)
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATING
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -1886,7 +1940,7 @@ async def handle_saga_completion(
     logger.info("Saga %s completed successfully.", saga.trace_id)
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPLETED
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -2196,6 +2250,37 @@ async def _build_forward_worker_command(
     )
 
 
+async def _locked_forward_step(
+    saga: SagaInstance,
+    forward_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+    locked_step: SagaStepInstance | None,
+) -> SagaStepInstance | None:
+    """Forward row for ``forward_seq`` under FOR UPDATE: the caller's locked row, or fetch it."""
+    if locked_step is not None:
+        if (
+            locked_step.saga_trace_id != saga.trace_id
+            or locked_step.forward_seq != forward_seq
+            or locked_step.compensates_span_id is not None
+        ):
+            raise ValueError(
+                f"locked_step {locked_step.span_id} is not forward_seq={forward_seq} "
+                f"of saga {saga.trace_id}"
+            )
+        return locked_step
+    return (
+        await SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            forward_seq=forward_seq,
+            compensates_span_id__isnull=True,
+        )
+        .using_db(db_conn)
+        .select_for_update()
+        .first()
+    )
+
+
 # --- ACTION TRIGGERS
 @trace_step()
 async def trigger_step(
@@ -2209,6 +2294,7 @@ async def trigger_step(
     allow_retry_in_progress: bool = False,
     hitl_retry_guidance: str | None = None,
     schedule_engine_add: dict[str, int] | None = None,
+    locked_step: SagaStepInstance | None = None,
 ) -> None:
     """Queue DO_STEP (reason) or DO_COMMIT (commit) for the step; set IN_PROGRESS.
 
@@ -2219,6 +2305,8 @@ async def trigger_step(
         saga: Saga instance (locked).
         forward_seq: Monotonic execution sequence of the step to run.
         db_conn: Transaction connection.
+        locked_step: The forward row for ``forward_seq``, when the caller already holds it
+            under ``SELECT … FOR UPDATE`` in ``db_conn`` (avoids re-fetching the row).
 
     Returns:
         None. No-op if step missing, already IN_PROGRESS, or COMPLETED. On
@@ -2227,15 +2315,8 @@ async def trigger_step(
     Raises:
         ValueError: Reason step with no prompt_ref, or PROMPTS_ROOT/prompt load fails.
     """
-    step_to_run = (
-        await SagaStepInstance.filter(
-            saga_trace_id=saga.trace_id,
-            forward_seq=forward_seq,
-            compensates_span_id__isnull=True,
-        )
-        .using_db(db_conn)
-        .select_for_update()
-        .first()
+    step_to_run = await _locked_forward_step(
+        saga, forward_seq, db_conn=db_conn, locked_step=locked_step
     )
 
     if not step_to_run:
@@ -2276,7 +2357,7 @@ async def trigger_step(
     )
     step_to_run.status = StepStatus.IN_PROGRESS
     step_to_run.started_at = datetime.now(UTC)
-    await step_to_run.save(using_db=db_conn)
+    await step_to_run.save(using_db=db_conn, update_fields=["status", "started_at"])
 
     schedule_acc = EngineTimingAccumulator()
     if schedule_engine_add:
@@ -2341,7 +2422,7 @@ async def trigger_step(
                 attempt=int(step_to_run.hitl_retry_count),
             )
         step_to_run.resolved_arguments = worker_args
-        await step_to_run.save(using_db=db_conn)
+        await step_to_run.save(using_db=db_conn, update_fields=["resolved_arguments"])
 
         built = await _build_forward_worker_command(
             saga=saga,
@@ -2420,7 +2501,7 @@ async def _finalize_saga_compensated(
 
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATED
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -2468,7 +2549,7 @@ async def _emit_saga_failed_from_compensation(
 ) -> None:
     prior_saga_status = saga.status
     saga.status = SagaStatus.FAILED
-    await saga.save(using_db=db_conn)
+    await saga.save(using_db=db_conn, update_fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -2609,7 +2690,7 @@ async def _schedule_compensation_for_forward(
         forward_from_status = status_value(forward.status)
         forward.status = StepStatus.FAILED
         forward.error_details = {"code": "COMPENSATION_BUILD_ERROR", "msg": str(exc)}
-        await forward.save(using_db=db_conn)
+        await forward.save(using_db=db_conn, update_fields=["status", "error_details"])
         await get_registry().engine.on_step_transition(
             saga=saga,
             step=forward,
