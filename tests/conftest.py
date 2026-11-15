@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from tortoise import Tortoise
+from tortoise.backends.base.executor import EXECUTOR_CACHE
 
 # Ensure PROMPTS_ROOT is set for saga engine tests (file-based prompts)
 _project_root = Path(__file__).resolve().parent.parent
@@ -45,6 +46,10 @@ def _lost_write_guard(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
 @pytest.fixture(autouse=True)
 async def initialize_tests():
     """In-memory SQLite with OSS models only."""
+    # Tortoise caches INSERT/UPDATE SQL per (connection, schema, table), not per backend: after
+    # a Postgres test, cached ``$n`` placeholders would reach SQLite (mirror of the clear in
+    # tests/postgres/conftest.py).
+    EXECUTOR_CACHE.clear()
     await Tortoise.init(
         db_url="sqlite://:memory:",
         modules={"models": ["common.models"]},

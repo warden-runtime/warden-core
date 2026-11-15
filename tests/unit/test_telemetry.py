@@ -13,6 +13,7 @@ from common.execution_timing import WorkerTimingAccumulator
 from common.telemetry import (
     _JsonLogFormatter,
     _otlp_span_exporter,
+    _StructuredQueueHandler,
     _tag_span_from_dict,
     _WardenLogContextFilter,
     get_bound_log_context,
@@ -21,6 +22,7 @@ from common.telemetry import (
     resolve_logging_level,
     run_in_executor_with_log_context,
     setup_telemetry,
+    trace_step,
 )
 from opentelemetry import trace
 
@@ -197,3 +199,93 @@ def test_setup_telemetry_builds_provider_with_configured_exporter(mocker, monkey
 
     mock_exporter.assert_called_once()
     mock_provider_cls.return_value.add_span_processor.assert_called_once()
+
+
+def _record(msg: str = "hello %s", args: tuple = ("world",), **extra) -> logging.LogRecord:
+    record = logging.LogRecord(
+        name="test.logger",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg=msg,
+        args=args,
+        exc_info=None,
+    )
+    record.__dict__.update(extra)
+    return record
+
+
+def test_json_formatter_emits_extra_fields_as_attributes():
+    """``extra=`` fields are kept as structured attributes (OTel log record attributes);
+    Warden / OTel context fields stay top-level and are not duplicated."""
+    record = _record(
+        event_type="STEP_COMPLETED",
+        forward_seq=3,
+        warden_trace_id="t" * 32,
+        otelTraceID="abc",
+    )
+    payload = json.loads(_JsonLogFormatter().format(record))
+    assert payload["message"] == "hello world"
+    assert payload["attributes"] == {"event_type": "STEP_COMPLETED", "forward_seq": 3}
+    assert payload["trace_id"] == "t" * 32
+    assert payload["otelTraceID"] == "abc"
+
+
+def test_json_formatter_omits_attributes_when_there_are_none():
+    payload = json.loads(_JsonLogFormatter().format(_record()))
+    assert "attributes" not in payload and "exception" not in payload
+
+
+def test_queue_path_keeps_traceback_out_of_the_message_and_extras_intact():
+    """Through the QueueHandler → listener path the traceback lands in ``exception`` (one-line
+    ``message``), ``msg % args`` is resolved on the emitting side, extras survive."""
+    import queue
+
+    log_queue: queue.Queue[logging.LogRecord] = queue.Queue()
+    handler = _StructuredQueueHandler(log_queue)
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        import sys
+
+        record = _record("step %s failed", ("s1",), event_type="STEP_FAILED")
+        record.exc_info = sys.exc_info()
+        handler.emit(record)
+
+    queued = log_queue.get_nowait()
+    assert queued.exc_info is None and queued.args is None
+    payload = json.loads(_JsonLogFormatter().format(queued))
+    assert payload["message"] == "step s1 failed"
+    assert "Traceback" in payload["exception"] and "ValueError: boom" in payload["exception"]
+    assert payload["attributes"] == {"event_type": "STEP_FAILED"}
+
+
+async def test_trace_step_refines_the_enclosing_log_context():
+    """A decorated call inherits the ids bound around it; a ``trace_context`` argument (OTel
+    carrier, no ids) must not blank them (it did: logs lost their saga id mid-handler)."""
+    seen: dict[str, dict] = {}
+
+    @trace_step()
+    async def no_ids(*, trace_context=None):
+        seen["no_ids"] = get_bound_log_context()
+
+    with log_context(trace_id="saga-1", span_id="span-1", step_id="step-1"):
+        await no_ids(trace_context={"traceparent": "00-abc-def-01"})
+
+    assert seen["no_ids"] == {"trace_id": "saga-1", "span_id": "span-1", "step_id": "step-1"}
+
+
+async def test_trace_step_for_another_saga_does_not_inherit_its_step_ids():
+    from common.models import SagaInstance
+
+    seen: dict[str, dict] = {}
+
+    @trace_step()
+    async def other_saga(saga):
+        seen["ctx"] = get_bound_log_context()
+
+    parent = SagaInstance(trace_id="parent-saga", namespace="default", definition_id="d")
+    with log_context(trace_id="child-saga", span_id="child-span", step_id="child-step"):
+        await other_saga(parent)
+
+    assert seen["ctx"] == {"trace_id": "parent-saga", "span_id": None, "step_id": None}

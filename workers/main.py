@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from common.config import get_settings
+from common.db_startup import warn_if_pool_too_small
 from common.outbox_reap_loop import run_outbox_reap_loop
 from common.plugins.messaging_wire import wire_messaging_from_registry
 from common.plugins.registry import get_registry
@@ -39,11 +40,17 @@ async def main():
     await init_db()
     logger.info("Worker database connection established.")
 
+    settings = get_settings()
+    warn_if_pool_too_small(
+        db_url=settings.db_url,
+        max_in_flight=settings.worker_max_in_flight,
+        setting="WORKER_MAX_IN_FLIGHT",
+    )
     consumer = get_registry().messaging.create_consumer(
         topic=TOPIC_WORKER_COMMANDS,
         group_id="workers_consumer_group",
         handler=handle_worker_command,
-        max_in_flight=get_settings().worker_max_in_flight,
+        max_in_flight=settings.worker_max_in_flight,
     )
     shutdown = asyncio.Event()
     consumer_task = asyncio.create_task(consumer.start())

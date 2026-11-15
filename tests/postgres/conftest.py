@@ -25,7 +25,10 @@ TRUNCATE TABLE
   saga_instances,
   provider_secrets,
   worker_definitions,
-  saga_definitions
+  saga_definitions,
+  step_definitions,
+  saga_children,
+  processed_operator_recoveries
 RESTART IDENTITY CASCADE;
 """
 

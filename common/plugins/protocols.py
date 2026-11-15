@@ -16,6 +16,14 @@ if TYPE_CHECKING:
 
 
 class EngineLifecycleHooks(Protocol):
+    """Engine lifecycle observers, called inside the engine transaction (``conn``).
+
+    ``saga`` is the locked saga row. During event ingest it is a partial instance: the
+    blueprint columns ``frozen_steps`` / ``loop_definitions`` are not loaded unless the
+    transition needed them, and reading them raises ``AttributeError``. Load them with
+    ``engine.saga_rows.load_saga_fields(saga, "frozen_steps", conn=conn)`` if required.
+    """
+
     async def on_ingest_deduplicated(
         self,
         *,

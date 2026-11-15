@@ -156,3 +156,44 @@ def test_add_engine_bucket_ms_appends(memory_span_exporter):
     spans = memory_span_exporter.get_finished_spans()
     assert len(spans) == 1
     assert spans[0].attributes["timing.engine.policy_ms"] == 15
+
+
+def test_record_dispatch_to_ingest_reports_whether_a_value_was_set():
+    acc = EngineTimingAccumulator()
+    fresh = pending_engine_payload({}, dispatch_anchor=time.perf_counter() - 0.2)
+    assert acc.record_dispatch_to_ingest(pending=fresh) is True
+    assert acc.dispatch_to_ingest_ms >= 150
+
+    acc = EngineTimingAccumulator()
+    assert acc.record_dispatch_to_ingest(pending={}) is False  # no anchor, no fallback
+    assert acc.dispatch_to_ingest_ms == 0
+    created = datetime.now(UTC) - timedelta(seconds=1)
+    assert acc.record_dispatch_to_ingest(pending={}, outbox_created_at=created) is True
+    assert acc.dispatch_to_ingest_ms >= 900
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("anchor_age_s", "expect_lookup"),
+    [(0.5, False), (None, True), (25 * 3600, True)],  # fresh / missing / stale (> 24h) anchor
+)
+async def test_finalize_reads_outbox_created_at_only_without_usable_anchor(
+    mocker, anchor_age_s, expect_lookup
+):
+    saga, steps = await create_saga_with_steps(step_count=1)
+    step = steps[0]
+    anchor = None if anchor_age_s is None else time.perf_counter() - anchor_age_s
+    step.pending_engine_timing = pending_engine_payload({"schedule_ms": 4}, dispatch_anchor=anchor)
+    lookup = mocker.patch(
+        "engine.execution_timing.fetch_worker_command_outbox_created_at",
+        new=mocker.AsyncMock(return_value=datetime.now(UTC) - timedelta(seconds=3)),
+    )
+
+    merged = await finalize_step_execution_timing(step, worker_timing=None, conn=None)
+
+    assert lookup.await_count == (1 if expect_lookup else 0)
+    dispatch_ms = merged["engine"]["dispatch_to_ingest_ms"]
+    if expect_lookup:
+        assert 2900 <= dispatch_ms < 60_000  # from the outbox row's created_at
+    else:
+        assert 450 <= dispatch_ms < 60_000  # from the perf_counter anchor

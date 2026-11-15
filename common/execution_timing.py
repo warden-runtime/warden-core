@@ -264,13 +264,20 @@ class EngineTimingAccumulator:
         *,
         pending: dict[str, Any] | None,
         outbox_created_at: datetime | None = None,
-    ) -> None:
+    ) -> bool:
+        """Set ``dispatch_to_ingest_ms`` from the dispatch anchor, else ``outbox_created_at``.
+
+        Returns False when neither source yields a value so the caller can fetch the outbox
+        timestamp and call again.
+        """
         ms = compute_dispatch_to_ingest_ms(
             anchor=dispatch_anchor_from_pending(pending) or self._dispatch_anchor,
             outbox_created_at=outbox_created_at,
         )
-        if ms is not None:
-            self.dispatch_to_ingest_ms = ms
+        if ms is None:
+            return False
+        self.dispatch_to_ingest_ms = ms
+        return True
 
     def to_dict(self) -> dict[str, int]:
         return {

@@ -214,6 +214,10 @@ class DefaultMessagingFactory:
             max_in_flight=max_in_flight,
             poll_interval=settings.outbox_poll_interval_s,
             wake_enabled=settings.outbox_wake_enabled,
+            # Engine ingest applies a saga's events strictly in order, one at a time, even with
+            # several events in flight. Worker commands are not ordered: a retry command must
+            # not wait behind a stuck earlier command of the same saga.
+            per_saga_fifo=topic == settings.topic_orchestrator_events,
         )
 
 

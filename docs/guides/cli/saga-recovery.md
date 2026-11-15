@@ -67,6 +67,8 @@ When retrying compensation, pass the `span_id` of the **compensation step itself
 
 Saga must be **`COMPENSATING`** or **`FAILED`**; the compensation step may be **`FAILED`**, **`IN_PROGRESS`**, or **`COMPENSATING`**.
 
+A `spawn_sagas` undo row shown as `COMPENSATING` is the unwind waiting for that spawn's child sagas to finish; it has no worker command and returns **409** here. It completes on its own when the last child is terminal.
+
 | Flag | Description |
 |------|-------------|
 | `--namespace` | Saga namespace (default `default`) |

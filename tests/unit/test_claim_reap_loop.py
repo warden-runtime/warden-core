@@ -34,14 +34,26 @@ async def test_run_claim_reap_loop_exits_on_shutdown(mocker, fast_reap_settings)
 
 @pytest.mark.asyncio
 async def test_run_claim_reap_loop_continues_after_reap_failure(mocker, fast_reap_settings):
+    retried = asyncio.Event()
+    outcomes = [RuntimeError("db blip"), 0]
+
+    async def reap() -> int:
+        outcome = outcomes.pop(0) if outcomes else 0
+        if isinstance(outcome, Exception):
+            raise outcome
+        retried.set()
+        return outcome
+
     mock_reap = mocker.patch(
         "workers.claim_reap.reap_stale_processed_commands",
         new_callable=AsyncMock,
-        side_effect=[RuntimeError("db blip"), 0],
+        side_effect=reap,
     )
     shutdown = asyncio.Event()
     task = asyncio.create_task(run_claim_reap_loop(shutdown))
-    await asyncio.sleep(0.05)
+    # Wait for the retry itself rather than sleeping a fixed window: on a slow/loaded runner
+    # the failure path (traceback logging + interval wait) can outlast a short fixed sleep.
+    await asyncio.wait_for(retried.wait(), timeout=2.0)
     shutdown.set()
     await asyncio.wait_for(task, timeout=1.0)
     assert mock_reap.await_count >= 2

@@ -8,13 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import uuid
 from contextlib import suppress
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
 
 import asyncpg
-from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
 from common.config import get_settings
@@ -82,6 +81,43 @@ def _coerce_trace_context(raw: Any) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+# Unique constraint that makes keyed outbox writes idempotent (``OutboxEvent.Meta``).
+_OUTBOX_IDEMPOTENCY_COLUMNS = ("namespace", "destination_topic", "idempotency_key")
+
+
+def _outbox_insert_columns() -> list[tuple[str, str]]:
+    """(model field, db column) pairs written on insert, in a stable order."""
+    meta = OutboxEvent._meta
+    return [
+        (name, column)
+        for name, column in meta.fields_db_projection.items()
+        if not meta.fields_map[name].generated
+    ]
+
+
+@lru_cache(maxsize=4)
+def _outbox_insert_sql(dialect: str) -> str:
+    """``INSERT … ON CONFLICT (<idempotency constraint>) DO NOTHING RETURNING id``.
+
+    Only a duplicate ``(namespace, destination_topic, idempotency_key)`` is absorbed; any
+    other constraint violation still raises. ``$n`` placeholders on Postgres (production),
+    ``?`` on SQLite (unit tests).
+    """
+    columns = [column for _, column in _outbox_insert_columns()]
+    if dialect == "postgres":
+        placeholders = ", ".join(f"${i}" for i in range(1, len(columns) + 1))
+    elif dialect == "sqlite":
+        placeholders = ", ".join("?" for _ in columns)
+    else:
+        raise NotImplementedError(f"outbox insert not implemented for dialect {dialect!r}")
+    column_list = ", ".join(f'"{c}"' for c in columns)
+    conflict = ", ".join(f'"{c}"' for c in _OUTBOX_IDEMPOTENCY_COLUMNS)
+    return (
+        f'INSERT INTO "{OutboxEvent._meta.db_table}" ({column_list}) VALUES ({placeholders}) '
+        f'ON CONFLICT ({conflict}) DO NOTHING RETURNING "id"'
+    )
+
+
 async def _insert_outbox_row(
     *,
     topic: str,
@@ -93,38 +129,33 @@ async def _insert_outbox_row(
     idempotency_key: str | None,
     trace_context: dict[str, Any],
     conn: BaseDBAsyncClient | None,
-) -> None:
-    """Insert one PENDING OutboxEvent row (optional transactional conn)."""
-    fields: dict[str, Any] = {
-        "namespace": namespace,
-        "saga_trace_id": saga_trace_id,
-        "step_span_id": step_span_id,
-        "event_type": event_type,
-        "destination_topic": topic,
-        "idempotency_key": idempotency_key,
-        "trace_context": trace_context,
-        "payload": payload,
-        "status": OutboxStatus.PENDING,
-    }
-    if conn is not None:
-        fields["using_db"] = conn
-    await OutboxEvent.create(**fields)
+) -> bool:
+    """Insert one PENDING OutboxEvent row; False when the idempotency key already exists.
 
-
-async def _insert_outbox_row_with_savepoint(
-    conn: BaseDBAsyncClient,
-    **kwargs: Any,
-) -> None:
-    """Insert under a savepoint so IntegrityError does not abort the outer txn."""
-    sp = f"sp_obx_{uuid.uuid4().hex}"
-    await conn.execute_query(f"SAVEPOINT {sp}")
-    try:
-        await _insert_outbox_row(conn=conn, **kwargs)
-    except IntegrityError:
-        await conn.execute_query(f"ROLLBACK TO SAVEPOINT {sp}")
-        raise
-    else:
-        await conn.execute_query(f"RELEASE SAVEPOINT {sp}")
+    One conflict-tolerant INSERT: duplicates surface as an empty ``RETURNING`` set, so the
+    caller's transaction stays usable without a savepoint. Values go through each field's
+    ``to_db_value`` (defaults, timestamps, JSON encoding, validation). Without ``conn``, the
+    statement uses the model's default connection (autocommit or ambient transaction).
+    """
+    row = OutboxEvent(
+        namespace=namespace,
+        saga_trace_id=saga_trace_id,
+        step_span_id=step_span_id,
+        event_type=event_type,
+        destination_topic=topic,
+        idempotency_key=idempotency_key,
+        trace_context=trace_context,
+        payload=payload,
+        status=OutboxStatus.PENDING,
+    )
+    fields_map = OutboxEvent._meta.fields_map
+    values = [
+        fields_map[name].to_db_value(getattr(row, name), row)
+        for name, _ in _outbox_insert_columns()
+    ]
+    db = conn if conn is not None else OutboxEvent._meta.db
+    inserted = await db.execute_query_dict(_outbox_insert_sql(db.capabilities.dialect), values)
+    return bool(inserted)
 
 
 class PostgresQueueProducer(MessageQueueProducer):
@@ -146,30 +177,22 @@ class PostgresQueueProducer(MessageQueueProducer):
         duplicate writes are no-op. When conn is provided, write is in that transaction.
         """
         headers = headers or {}
-        namespace = headers.get("namespace", "default")
         saga_trace_id = headers.get("saga_trace_id", "")
-        step_span_id = headers.get("step_span_id", "")
-        event_type = headers.get("event_type", "")
         idempotency_key = headers.get("idempotency_key")
-        insert_kwargs = {
-            "topic": topic,
-            "payload": payload,
-            "namespace": namespace,
-            "saga_trace_id": saga_trace_id,
-            "step_span_id": step_span_id,
-            "event_type": event_type,
-            "idempotency_key": idempotency_key,
-            "trace_context": _coerce_trace_context(headers.get("trace_context")),
-        }
-        try:
-            if conn is not None:
-                await _insert_outbox_row_with_savepoint(conn, **insert_kwargs)
-            else:
-                await _insert_outbox_row(conn=None, **insert_kwargs)
+        inserted = await _insert_outbox_row(
+            topic=topic,
+            payload=payload,
+            namespace=headers.get("namespace", "default"),
+            saga_trace_id=saga_trace_id,
+            step_span_id=headers.get("step_span_id", ""),
+            event_type=headers.get("event_type", ""),
+            idempotency_key=idempotency_key,
+            trace_context=_coerce_trace_context(headers.get("trace_context")),
+            conn=conn,
+        )
+        if inserted:
             logger.debug("Outbox event queued for topic %s trace %s", topic, saga_trace_id)
-        except IntegrityError:
-            if idempotency_key is None:
-                raise
+        else:
             logger.debug(
                 "Duplicate write detected for topic=%s idempotency_key=%s; "
                 "skipping outbox insertion",
@@ -181,8 +204,20 @@ class PostgresQueueProducer(MessageQueueProducer):
 class PostgresQueueConsumer(MessageQueueConsumer):
     """Claim outbox with SKIP LOCKED, invoke handler, then COMPLETED/FAILED.
 
+    **Bounded claiming.** A row flips to ``IN_PROGRESS`` only when a handler slot is free:
+    each poll claims at most ``min(batch_size, max_in_flight - in_flight)`` rows. When all
+    slots are busy the consumer waits for a free slot. Claimed work is not buffered in
+    process memory beyond the in-flight set.
+
+    **Per-saga FIFO** (``per_saga_fifo``). A row is claimable only when no earlier row of the
+    same saga on this topic is still ``PENDING`` / ``IN_PROGRESS``. Concurrent handlers still
+    apply one saga's events one at a time in ``created_at`` order (including across replicas):
+    an earlier row held by an uncommitted claim still reads as ``PENDING`` and blocks later
+    rows.
+
     Idle wait uses a fixed poll interval, or (when wake_enabled) LISTEN/NOTIFY on a
-    dedicated asyncpg connection with the poll interval as a safety timeout.
+    dedicated asyncpg connection with the poll interval as a safety timeout. A handler
+    finishing also ends the idle wait so freed capacity can refill immediately.
     """
 
     def __init__(
@@ -195,18 +230,24 @@ class PostgresQueueConsumer(MessageQueueConsumer):
         batch_size: int = DEFAULT_BATCH_SIZE,
         max_in_flight: int = 1,
         wake_enabled: bool = False,
+        per_saga_fifo: bool = False,
     ) -> None:
         if max_in_flight < 1:
             raise ValueError("max_in_flight must be >= 1")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         super().__init__(topic=topic, group_id=group_id, handler=handler)
         self._poll_interval = poll_interval
         self._batch_size = batch_size
         self._max_in_flight = max_in_flight
         self._wake_enabled = wake_enabled
+        self._per_saga_fifo = per_saga_fifo
+        # Backstop only: claiming is bounded by free slots, so handlers never queue here.
         self._semaphore = asyncio.Semaphore(max_in_flight)
         self._in_flight: set[asyncio.Task[None]] = set()
         self._shutdown = asyncio.Event()
         self._notify_event = asyncio.Event()
+        self._slot_freed = asyncio.Event()
         self._listen_conn: asyncpg.Connection | None = None
         self._listen_channel: str | None = None
         self._listen_callback: Any | None = None
@@ -216,6 +257,7 @@ class PostgresQueueConsumer(MessageQueueConsumer):
 
         def _done(t: asyncio.Task[None]) -> None:
             self._in_flight.discard(t)
+            self._slot_freed.set()
             if t.cancelled():
                 return
             exc = t.exception()
@@ -224,32 +266,43 @@ class PostgresQueueConsumer(MessageQueueConsumer):
 
         task.add_done_callback(_done)
 
+    def _claim_limit(self) -> int:
+        """Rows the next poll may claim: free handler slots, capped at ``batch_size``."""
+        return max(0, min(self._batch_size, self._max_in_flight - len(self._in_flight)))
+
     async def start(self) -> None:
         self._shutdown.clear()
         logger.info(
-            "Postgres consumer started topic=%s group_id=%s max_in_flight=%d wake_enabled=%s",
+            "Postgres consumer started topic=%s group_id=%s max_in_flight=%d "
+            "wake_enabled=%s per_saga_fifo=%s",
             self.topic,
             self.group_id,
             self._max_in_flight,
             self._wake_enabled,
+            self._per_saga_fifo,
         )
         try:
             if self._wake_enabled:
                 await self._ensure_listen()
             while not self._shutdown.is_set():
-                try:
-                    claimed = await self._poll_and_dispatch()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.exception("Consumer loop error: %s", e)
-                    claimed = 0
-                if claimed > 0:
-                    continue
-                try:
-                    await self._idle_wait()
-                except asyncio.CancelledError:
-                    raise
+                # Clear wake signals *before* polling so a NOTIFY or finished-handler signal that
+                # lands during the poll still ends the idle wait below.
+                self._notify_event.clear()
+                self._slot_freed.clear()
+                limit = self._claim_limit()
+                if limit > 0:
+                    try:
+                        claimed = await self._poll_and_dispatch()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.exception("Consumer loop error: %s", e)
+                        claimed = 0
+                    if claimed >= limit:
+                        continue  # filled every free slot; more rows may be waiting
+                # Nothing (more) to claim, or no free slot: wait for NOTIFY, a finished handler,
+                # shutdown, or the safety-poll timeout.
+                await self._idle_wait()
         except asyncio.CancelledError:
             self._shutdown.set()
             raise
@@ -353,7 +406,11 @@ class PostgresQueueConsumer(MessageQueueConsumer):
             raise
 
     async def _idle_wait(self) -> None:
-        """Wait for shutdown, optional NOTIFY, or safety-poll timeout."""
+        """Wait for shutdown, optional NOTIFY, a finished handler, or safety-poll timeout.
+
+        The wake events are cleared by ``start`` before each poll, not here, so a signal that
+        arrived during the poll is still seen.
+        """
         if self._shutdown.is_set():
             return
 
@@ -365,11 +422,10 @@ class PostgresQueueConsumer(MessageQueueConsumer):
             and self._listen_conn is not None
             and not self._listen_conn.is_closed()
         )
-        if listeners_ok:
-            self._notify_event.clear()
 
         waiters: list[asyncio.Task[bool]] = [
             asyncio.create_task(self._shutdown.wait(), name="outbox-shutdown-wait"),
+            asyncio.create_task(self._slot_freed.wait(), name="outbox-slot-wait"),
         ]
         if listeners_ok:
             waiters.append(
@@ -422,23 +478,22 @@ class PostgresQueueConsumer(MessageQueueConsumer):
                     )
 
     async def _poll_and_dispatch(self) -> int:
-        """Atomically claim PENDING rows (→ IN_PROGRESS) and spawn handlers.
+        """Atomically claim up to ``_claim_limit()`` PENDING rows (→ IN_PROGRESS) and spawn handlers.
 
-        Returns the number of claimed rows. Claim and status flip share one
-        transaction so drain-on-claim cannot double-dispatch the same row.
+        Returns the number of rows dispatched. Claim and status flip share one transaction so
+        drain-on-claim cannot double-dispatch the same row. Handler tasks are created *after*
+        that transaction exits, so they do not inherit its connection context.
         """
+        limit = self._claim_limit()
+        if limit <= 0:
+            return 0
         async with in_transaction() as conn:
-            sql = """
-                SELECT id, payload, trace_context, namespace, saga_trace_id, step_span_id, event_type
-                FROM outbox_events
-                WHERE destination_topic = $1 AND status = $2
-                ORDER BY created_at
-                LIMIT $3
-                FOR UPDATE SKIP LOCKED
-            """
+            params: list[Any] = [self.topic, OutboxStatus.PENDING.value, limit]
+            if self._per_saga_fifo:
+                params.append(OutboxStatus.IN_PROGRESS.value)
             rows = await conn.execute_query_dict(
-                sql,
-                [self.topic, OutboxStatus.PENDING.value, self._batch_size],
+                _CLAIM_SQL_PER_SAGA_FIFO if self._per_saga_fifo else _CLAIM_SQL,
+                params,
             )
             if not rows:
                 return 0
@@ -450,9 +505,66 @@ class PostgresQueueConsumer(MessageQueueConsumer):
                 .update(status=OutboxStatus.IN_PROGRESS, updated_at=now)
             )
 
+        if self._shutdown.is_set():
+            # Stopping: hand the rows straight back instead of leaving them IN_PROGRESS
+            # until outbox reap (the PENDING update also NOTIFYs other replicas).
+            await self._release_claimed(ids)
+            return 0
         for row in rows:
-            if self._shutdown.is_set():
-                break
             task = asyncio.create_task(self._process_row(row))
             self._track_task(task)
         return len(rows)
+
+    async def _release_claimed(self, ids: list[Any]) -> None:
+        released = await OutboxEvent.filter(id__in=ids, status=OutboxStatus.IN_PROGRESS).update(
+            status=OutboxStatus.PENDING, updated_at=utc_now()
+        )
+        logger.info(
+            "Consumer stopping topic=%s: released %d claimed row(s) back to PENDING",
+            self.topic,
+            released,
+        )
+
+
+_CLAIM_COLUMNS = (
+    "id",
+    "payload",
+    "trace_context",
+    "namespace",
+    "saga_trace_id",
+    "step_span_id",
+    "event_type",
+)
+
+# $1 topic, $2 PENDING, $3 limit.
+_CLAIM_SQL = f"""
+    SELECT {", ".join(_CLAIM_COLUMNS)}
+    FROM outbox_events
+    WHERE destination_topic = $1 AND status = $2
+    ORDER BY created_at
+    LIMIT $3
+    FOR UPDATE SKIP LOCKED
+"""
+
+# $1 topic, $2 PENDING, $3 limit, $4 IN_PROGRESS.
+# Like ``_CLAIM_SQL``, but a row is eligible only while it is the oldest unfinished row of its
+# saga on this topic: at most one row per saga is in flight, and a saga's rows are handled in
+# created_at order. ``(created_at, id)`` breaks created_at ties deterministically. Only the
+# outer row is locked (``FOR UPDATE OF o``); the NOT EXISTS probe is a plain read.
+_CLAIM_SQL_PER_SAGA_FIFO = f"""
+    SELECT {", ".join(f"o.{c}" for c in _CLAIM_COLUMNS)}
+    FROM outbox_events AS o
+    WHERE o.destination_topic = $1
+      AND o.status = $2
+      AND NOT EXISTS (
+        SELECT 1
+        FROM outbox_events AS prior
+        WHERE prior.saga_trace_id = o.saga_trace_id
+          AND prior.destination_topic = o.destination_topic
+          AND prior.status IN ($2, $4)
+          AND (prior.created_at, prior.id) < (o.created_at, o.id)
+      )
+    ORDER BY o.created_at
+    LIMIT $3
+    FOR UPDATE OF o SKIP LOCKED
+"""

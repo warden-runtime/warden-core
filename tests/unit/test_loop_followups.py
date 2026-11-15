@@ -17,13 +17,25 @@ from common.models import (
 )
 from common.step_output import step_context_entry_for_saga
 from engine.api.saga_start import start_saga
-from engine.logic import _mark_step_skipped_when_false, process_saga_event
+from engine.logic import _WhenSkips, process_saga_event
+from engine.step_writes import flush_staged
 from tests.factories import create_saga_with_steps
 
 _WORKER = "loop-followup-worker"
 _SAGA_NAME = "loop-followup"
 _SAGA_VERSION = "1.0.0"
 _STEP_NAME = "loop-followup-attempt"
+
+
+async def _skip_when_false(saga, step) -> None:
+    """Mark ``step`` skipped by ``when.cel`` the way scheduling does, and persist it."""
+    from tortoise.transactions import in_transaction
+
+    async with in_transaction() as conn:
+        skips = _WhenSkips(saga, db_conn=conn, trace_context=None)
+        skips.add(step, when_cel_ms=0)
+        await skips.flush()
+        await flush_staged(saga, conn=conn)
 
 
 def _use_ref(step_id: str, *, when_cel: str | None = None) -> dict:
@@ -176,7 +188,7 @@ async def test_skipped_loop_body_step_resets_latest_wins_context() -> None:
     step.status = StepStatus.PENDING
     await step.save()
 
-    await _mark_step_skipped_when_false(saga, step, db_conn=None, trace_context=None)
+    await _skip_when_false(saga, step)
 
     saga = await SagaInstance.get(trace_id=saga.trace_id)
     entry = saga.context["steps"]["validate"]
@@ -198,10 +210,11 @@ async def test_skipped_outside_loop_leaves_context_steps_untouched() -> None:
     step.status = StepStatus.PENDING
     await step.save()
 
-    await _mark_step_skipped_when_false(saga, step, db_conn=None, trace_context=None)
+    await _skip_when_false(saga, step)
 
     saga = await SagaInstance.get(trace_id=saga.trace_id)
     assert saga.context["steps"]["other"] == prior
+    assert (await type(step).get(span_id=step.span_id)).status == StepStatus.SKIPPED
 
 
 @pytest.mark.asyncio

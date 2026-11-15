@@ -127,6 +127,7 @@ You normally do not run `make migrate` for a first boot — the one-shot **migra
 | `ENGINE_API_HOST` | **engine** | Defaults to `127.0.0.1` when running the engine on the host. Docker Compose sets `0.0.0.0` so published port `8000` is reachable |
 | `ENGINE_OPENAPI_ENABLED` | **engine** | When `false`, disables `/docs` OpenAPI UI (default `true`) |
 | `MANIFEST_MAX_BODY_BYTES` | **engine** | Max `POST /v1/manifests` body size (default 2 MiB) |
+| `ENGINE_MAX_IN_FLIGHT` | **engine** | Engine events ingested concurrently per engine process (default `4`). Concurrency is across sagas; one saga's events are still applied one at a time, in order. See [Throughput and parallelism](#throughput-and-parallelism) |
 | `OPENAI_API_KEY` | worker | when `provider: openai` — not required for `provider: local` or `provider: mock`. Checked at **step runtime**, not at deploy |
 | `ANTHROPIC_API_KEY` | worker | when `provider: anthropic` — Claude via LangChain. Checked at **step runtime**, not at deploy |
 | `AZURE_OPENAI_API_KEY` | worker | when `provider: azure` — Azure OpenAI / Foundry API key. Checked at **step runtime**, not at deploy |
@@ -277,18 +278,26 @@ Governance audit hashes for MCP tool calls record the **raw** LLM tool args, not
 
 ### Throughput and parallelism
 
-Parallelism happens at the **worker** level, not inside a single saga. The engine still schedules **one forward step at a time** per saga instance—steps in the same workflow do not run concurrently. Throughput across **many** saga instances comes from how many worker commands your fleet can execute at once.
+Parallelism happens **across** saga instances, never inside one. The engine still schedules **one forward step at a time** per saga instance—steps in the same workflow do not run concurrently. Throughput across **many** saga instances comes from how many worker commands your fleet can execute at once, and how many engine events each engine process ingests at once.
 
-Each **worker process** (typically one `workers/main.py` per container) polls the `worker-commands` outbox and runs handlers behind an asyncio semaphore sized by `WORKER_MAX_IN_FLIGHT`:
+Both processes consume the outbox the same way: each poll claims (flips to `IN_PROGRESS`) **only as many rows as it has free handler slots**, so unstarted work stays `PENDING`—visible to other replicas, and never stranded in a crashed process's memory.
+
+| Process | Setting | Default | What runs concurrently |
+|---------|---------|---------|------------------------|
+| Worker | `WORKER_MAX_IN_FLIGHT` | `1` | Step commands (LLM / MCP work) in one worker process |
+| Engine | `ENGINE_MAX_IN_FLIGHT` | `4` | Engine events (`STEP_COMPLETED`, HITL decisions, …) of **different** sagas in one engine process |
+
+**Engine ordering guarantee.** The engine consumer claims an event only when no earlier event of the same saga is still pending or in progress, so each saga's events are applied one at a time in the order they were written—exactly as with a serial engine, and across engine replicas too. Each ingest transaction also locks its saga row, so a saga is never advanced by two transactions at once. A saga whose event is stuck `IN_PROGRESS` (e.g. the engine crashed mid-event) waits for outbox reap; other sagas are unaffected.
 
 | Scale lever | Effect |
 |-------------|--------|
 | Raise `WORKER_MAX_IN_FLIGHT` on one process | That process may execute multiple step commands concurrently (different sagas, or different steps that are already queued) |
 | Run more worker replicas | More processes compete for outbox rows—each replica usually keeps `WORKER_MAX_IN_FLIGHT=1` unless you have a reason to combine both |
+| Raise `ENGINE_MAX_IN_FLIGHT` | More sagas advance at once when many worker results / HITL decisions arrive together |
 
 Example: four worker containers with default `WORKER_MAX_IN_FLIGHT=1` can execute up to four step commands at once, usually for four different saga instances. One container with `WORKER_MAX_IN_FLIGHT=4` can do the same from a single process, at the cost of more concurrent LLM/MCP load and DB connections in that process.
 
-If you raise `WORKER_MAX_IN_FLIGHT` materially (for example above `8`), size the worker Postgres pool accordingly.
+**Connection pool sizing.** Every in-flight handler holds one Postgres connection for its transaction, and each process also needs connections for its own API / reap loops. Keep `*_MAX_IN_FLIGHT` **below** the process's pool size—Tortoise defaults to `maxsize=5`; raise it with a `DB_URL` query parameter, e.g. `postgres://…/engine_db?maxsize=12`. Engine and worker log a warning at startup when the pool is too small for the configured concurrency.
 
 ## Recovery timeouts {/* #recovery-timeouts */}
 

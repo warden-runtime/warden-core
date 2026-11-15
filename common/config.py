@@ -137,11 +137,6 @@ class Settings(BaseSettings):
         validation_alias="LOGGING_LEVEL",
         description="Root logger level for engine/worker JSON logs (e.g. INFO, DEBUG).",
     )
-    log_pretty_json: bool = Field(
-        default=False,
-        validation_alias="WARDEN_LOG_PRETTY_JSON",
-        description="When true, engine logs multi-line indented JSON for payloads and saga context.",
-    )
     processed_command_stale_claim_seconds: int = Field(
         default=1800,
         ge=60,
@@ -195,6 +190,17 @@ class Settings(BaseSettings):
             "When true, Postgres outbox consumers LISTEN for topic-scoped NOTIFY wakes "
             "instead of only sleeping between empty polls (safety poll still uses "
             "OUTBOX_POLL_INTERVAL_S)."
+        ),
+    )
+    engine_max_in_flight: int = Field(
+        default=4,
+        ge=1,
+        validation_alias="ENGINE_MAX_IN_FLIGHT",
+        description=(
+            "Max engine-events ingested concurrently per engine process (outbox consumer). "
+            "Events of one saga are still applied one at a time, in order; concurrency is "
+            "across sagas. Each in-flight event holds one DB connection for its transaction: "
+            "keep below the engine's Postgres pool size (Tortoise default maxsize=5)."
         ),
     )
     worker_max_in_flight: int = Field(

@@ -140,6 +140,11 @@ def fence_tool_arguments(
 fence_compensation_tool_arguments = fence_tool_arguments
 
 
-def worker_snapshot_for_compensation(worker: Any) -> dict[str, Any]:
-    """Freeze worker version for undo scheduling (identity check at execute time)."""
-    return {"version": worker.version}
+def worker_snapshot_for_compensation(worker_version: str) -> dict[str, Any]:
+    """Freeze the compensation worker version on the undo command (checked at execute time).
+
+    Built from the resolved version, without reading the worker definition row: the row would
+    be looked up by this very version, and the worker loads (and validates) the definition
+    itself when it executes the command.
+    """
+    return {"version": worker_version}

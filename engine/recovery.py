@@ -22,7 +22,6 @@ from common.models import (
     SagaStatus,
     SagaStepInstance,
     StepStatus,
-    WorkerDefinition,
 )
 from common.outbox import emit_saga_event
 from common.outbox_reap import stale_outbox_cutoff
@@ -56,6 +55,8 @@ from engine.recovery_errors import (
     RecoveryNotFoundError,
 )
 from engine.recovery_idempotency import with_operator_recovery_idempotency
+from engine.saga_rows import lock_saga
+from engine.step_writes import flush_staged, save_fields
 from engine.utils import resolve_parameters_spec
 
 logger = logging.getLogger(__name__)
@@ -76,12 +77,8 @@ async def _load_saga_step_locked(
     step_span_id: str,
     conn: BaseDBAsyncClient,
 ) -> tuple[SagaInstance, SagaStepInstance]:
-    saga = (
-        await SagaInstance.filter(trace_id=trace_id, namespace=namespace)
-        .using_db(conn)
-        .select_for_update()
-        .first()
-    )
+    # State columns only; the blueprint is loaded by the code that needs it (engine.saga_rows).
+    saga = await lock_saga(trace_id, namespace=namespace, conn=conn)
     if saga is None:
         raise RecoveryNotFoundError(f"Saga {trace_id} not found.")
     step = (
@@ -222,12 +219,6 @@ async def _build_compensation_command_for_step(
         forward_worker_version=forward.worker_version,
     )
     comp_tool_specs, comp_resource_specs = _compensation_tool_resource_specs(comp_def)
-    worker_row = await WorkerDefinition.get_or_none(
-        name=comp_worker,
-        namespace=saga.namespace,
-        version=comp_worker_version,
-    )
-    worker_snapshot = worker_snapshot_for_compensation(worker_row) if worker_row else None
 
     return DoCompensationCommand(
         type=CommandType.EXECUTE_COMPENSATION,
@@ -242,7 +233,7 @@ async def _build_compensation_command_for_step(
         failure_reason=forward.error_details,
         tool_specs=slim_tool_specs(comp_tool_specs),
         resource_specs=cast("list[ResourceSpec]", comp_resource_specs),
-        worker_snapshot=worker_snapshot,
+        worker_snapshot=worker_snapshot_for_compensation(comp_worker_version),
     )
 
 
@@ -377,7 +368,18 @@ async def _execute_step_retry(
         step.error_details = None
         step.pending_review_payload = None
         clear_step_timing_fields(step)
-        await step.save(using_db=conn)
+        await save_fields(
+            step,
+            conn=conn,
+            fields=[
+                "output_payload",
+                "error_details",
+                "pending_review_payload",
+                "execution_timing",
+                "pending_engine_timing",
+                "execution_usage",
+            ],
+        )
         await _clear_worker_result_ingest_dedup(
             trace_id,
             step_span_id,
@@ -387,12 +389,15 @@ async def _execute_step_retry(
         worker_key = prior_key
     else:
         await _reset_step_for_worker_retry(saga, step, saga.trace_id, db_conn=conn)
+        # Same locked instance: trigger_step writes the staged reset with the dispatch.
         await trigger_step(
             saga,
             step.forward_seq,
             conn,
             allow_retry_in_progress=True,
+            locked_step=step,
         )
+        await flush_staged(step, conn=conn)  # no-op unless dispatch left the reset unwritten
         worker_key = step.idempotency_key
     await get_registry().engine.on_operator_recovery_requested(
         saga=saga,
@@ -470,6 +475,11 @@ async def _execute_compensation_retry(
     )
     if comp_step.compensates_span_id is None:
         raise RecoveryConflictError("retry-compensation applies to compensation steps only.")
+    if comp_step.step_kind == "spawn_sagas":
+        raise RecoveryConflictError(
+            "retry-compensation does not apply to spawn_sagas: the engine completes a spawn's "
+            "compensation when its child sagas are terminal."
+        )
     if saga.status not in (SagaStatus.COMPENSATING, SagaStatus.FAILED):
         raise RecoveryConflictError(
             f"Saga status is {saga.status}; expected COMPENSATING or FAILED."
@@ -494,11 +504,11 @@ async def _execute_compensation_retry(
         raise RecoveryNotFoundError("Forward step for compensation not found.")
     if saga.status == SagaStatus.FAILED:
         saga.status = SagaStatus.COMPENSATING
-        await saga.save(using_db=conn)
+        await save_fields(saga, conn=conn, fields=["status"])
     comp_step.status = StepStatus.COMPENSATING
     comp_step.error_details = None
     comp_step.end_time = None
-    await comp_step.save(using_db=conn)
+    await save_fields(comp_step, conn=conn, fields=["status", "error_details", "end_time"])
     await _clear_compensation_ingest_dedup(trace_id, step_span_id, conn=conn)
     await _handle_active_claim(
         idempotency_key=comp_step.idempotency_key,
@@ -630,7 +640,7 @@ async def _execute_retry_forward(
     await _reset_step_for_worker_retry(saga, step, saga.trace_id, db_conn=conn)
     prior_saga_status = saga.status
     saga.status = SagaStatus.RUNNING
-    await saga.save(using_db=conn)
+    await save_fields(saga, conn=conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -639,13 +649,16 @@ async def _execute_retry_forward(
         event_type=AuditEngineEventType.SAGA_RESUMED_FROM_RECOVERY,
         reason="retry_forward",
     )
+    # Same locked instance: trigger_step writes the staged reset with the dispatch.
     await trigger_step(
         saga,
         step.forward_seq,
         conn,
         allow_retry_in_progress=True,
         step_start_from_status=step_from_status,
+        locked_step=step,
     )
+    await flush_staged(step, conn=conn)  # no-op unless dispatch left the reset unwritten
     await get_registry().engine.on_operator_recovery_requested(
         saga=saga,
         step=step,
@@ -759,7 +772,7 @@ async def _execute_start_compensation(
 
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATING
-    await saga.save(using_db=conn)
+    await save_fields(saga, conn=conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),

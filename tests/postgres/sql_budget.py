@@ -42,6 +42,7 @@ class RecordedStatement:
     sql: str
     span_ids: tuple[str, ...] = ()  # ``span_id`` of returned rows (step rows), when selected
     set_columns: tuple[str, ...] = ()  # UPDATE ... SET column list
+    args: tuple[Any, ...] = ()  # bind parameters ($1, $2, ...)
 
 
 def _kind(sql: str) -> str:
@@ -54,7 +55,7 @@ class SqlRecorder:
     statements: list[RecordedStatement] = field(default_factory=list)
     _active: bool = False
 
-    def _record(self, sql: str, result: Any) -> None:
+    def _record(self, sql: str, result: Any, args: tuple[Any, ...] = ()) -> None:
         kind = _kind(sql)
         rx = _RE_TABLE.get(kind)
         m = rx.search(sql) if rx else None
@@ -79,6 +80,7 @@ class SqlRecorder:
                 sql=sql,
                 span_ids=span_ids,
                 set_columns=set_columns,
+                args=tuple(args),
             )
         )
 
@@ -117,6 +119,15 @@ class SqlRecorder:
             for c in s.set_columns
         }
 
+    def selects_column(self, table: str, column: str) -> list[RecordedStatement]:
+        """SELECTs on ``table`` whose projection (the part before ``FROM``) names ``column``."""
+        rx = re.compile(rf'"{column}"')
+        return [
+            s
+            for s in self.statements
+            if s.kind == "SELECT" and s.table == table and rx.search(s.sql.split(" FROM ", 1)[0])
+        ]
+
     def rows_read_more_than_once(self, table: str) -> dict[str, int]:
         """``span_id`` → times loaded, for rows of ``table`` fetched more than once."""
         seen: dict[str, int] = {}
@@ -125,6 +136,23 @@ class SqlRecorder:
                 for span_id in s.span_ids:
                     seen[span_id] = seen.get(span_id, 0) + 1
         return {k: v for k, v in seen.items() if v > 1}
+
+    def updates_per_row(self, table: str, pk: str) -> dict[Any, int]:
+        """Primary key → number of single-row ``UPDATE … WHERE "<pk>"=$n`` statements on it.
+
+        Bulk updates (other WHERE shapes) are not attributed to a row and are ignored.
+        """
+        rx = re.compile(rf'WHERE\s+"{pk}"\s*=\s*\$(\d+)\s*$')
+        counts: dict[Any, int] = {}
+        for s in self.statements:
+            if s.kind != "UPDATE" or s.table != table:
+                continue
+            m = rx.search(s.sql)
+            if m is None:
+                continue
+            key = s.args[int(m.group(1)) - 1]
+            counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def describe(self) -> str:
         """Human-readable statement list for assertion messages."""
@@ -140,10 +168,11 @@ def install(recorder: SqlRecorder, monkeypatch: Any) -> None:
     for name in _WRAPPED_METHODS:
         original = getattr(cls, name)
 
-        async def wrapper(self, query, *args, __original=original, **kwargs):  # type: ignore[no-untyped-def]
+        async def wrapper(self, query, *args, __original=original, __name=name, **kwargs):  # type: ignore[no-untyped-def]
             result = await __original(self, query, *args, **kwargs)
             if recorder._active:
-                recorder._record(query, result)
+                # executemany's args are a batch of rows, not one statement's parameters.
+                recorder._record(query, result, args if __name != "executemany" else ())
             return result
 
         monkeypatch.setattr(cls, name, wrapper)

@@ -65,7 +65,9 @@ def _norm(value: Any) -> Any:
 def _snapshot(instance: Model, fields: list[str] | None = None) -> None:
     snap: dict[str, Any] = getattr(instance, _SNAPSHOT_ATTR, None) or {}
     for name in fields if fields is not None else _db_fields(instance):
-        snap[name] = copy.deepcopy(_norm(getattr(instance, name, _MISSING)))
+        value = getattr(instance, name, _MISSING)  # _MISSING: not loaded (partial model)
+        # Never deepcopy the sentinel: a copy is a new object and would compare as changed.
+        snap[name] = value if value is _MISSING else copy.deepcopy(_norm(value))
     object.__setattr__(instance, _SNAPSHOT_ATTR, snap)
 
 
@@ -142,9 +144,26 @@ def install(monkeypatch: Any, violations: list[str]) -> None:
 
     async def refresh_from_db(self: Model, *args: Any, **kwargs: Any) -> None:
         await orig_refresh(self, *args, **kwargs)
-        _snapshot(self)
+        # Only the refreshed fields now match the DB: re-snapshotting every field would
+        # mark unrelated unsaved in-memory changes as persisted (e.g. a lazy blueprint load
+        # via ``engine.saga_rows.load_saga_fields`` while status/context are staged).
+        fields = kwargs.get("fields", args[0] if args else None)
+        _snapshot(self, list(fields) if fields else None)
 
     monkeypatch.setattr(Model, "refresh_from_db", refresh_from_db)
+
+    # Key-level JSON and bulk writes in ``engine.step_writes`` bypass ``Model.save``; they
+    # report what they wrote through ``_written`` (a production no-op).
+    import engine.step_writes as step_writes
+
+    orig_written = step_writes._written
+
+    def _written(instance: Model, fields: Any) -> None:
+        orig_written(instance, fields)
+        _snapshot(instance, list(fields))
+        _track(instance)
+
+    monkeypatch.setattr(step_writes, "_written", _written)
 
     for module_name in GUARDED_MODULES:
         module = importlib.import_module(module_name)

@@ -144,6 +144,15 @@ Most of the suite never touches a real database. A few kernel paths depend on Po
 |------|----------------|
 | `tests/postgres/test_outbox_reap_paired.py` | Paired reap evicts stale claims; concurrent reaps respect `SKIP LOCKED` |
 | `tests/postgres/test_recovery_schema_migration.py` | Greenfield `000_initial_schema.sql` includes recovery columns (`updated_at`, `claim_token`, …) |
+| `tests/postgres/test_outbox_consumer_capacity.py` | Consumers claim only free handler slots (no hoarding across replicas / shutdown); per-saga FIFO on `engine-events` |
+| `tests/postgres/test_saga_start_budget.py` | Saga start / child spawn statement budgets independent of saga size and child count; bulk-inserted step rows match single-row creates |
+| `tests/postgres/test_terminal_notifications.py` | Terminal notifications are emitted; ingesting them takes no lock / dedup row; a `SAGA_COMPLETED` for an unfinished saga is rejected |
+| `tests/postgres/test_compensation_walk.py` | LIFO walk selects candidates in SQL (one locked row per hop, undo-status probes inside the candidate query); an undo dispatch is one candidate query + two INSERTs; a re-walk past compensated rows is one query |
+| `tests/postgres/test_spawn_compensation.py` | Spawn compensation waits are recorded as in-flight undo rows and resumed exactly there (several spawn steps, LIFO with a worker undo in flight, upgrade of sagas parked by the previous engine) |
+| `tests/postgres/test_context_key_writes.py` | Step completion writes only its `context.steps` entry (key-level `jsonb_set`) with an identical resulting document |
+| `tests/postgres/test_when_skip_chain.py` | Steps skipped by `when.cel` cost a constant number of statements; hooks still fire per skip, in order, after the rows are written |
+| `tests/postgres/test_saga_blueprint_reads.py` | The saga lock (ingest and operator recovery) never reads the blueprint (`frozen_steps`, `loop_definitions`); loop steps read only their own loop's definition, spawn / join only the parent's `frozen_steps`; join completion costs the same whatever the child count; loop control and recovery never rewrite frozen saga / step columns |
+| `tests/postgres/test_engine_concurrency.py` | Sagas advance concurrently: racing / duplicate events on one saga, children waking one parent join, and the real engine consumer at `ENGINE_MAX_IN_FLIGHT` > 1 |
 
 ORM-level reap and operator recovery are still covered in SQLite under `tests/unit/test_outbox_reap.py` and `tests/unit/test_recovery.py`. Add new Postgres-only behavior under `tests/postgres/`, mark `@pytest.mark.postgres`, and call production helpers rather than duplicating SQL in the test. If a test rebuilds schema, also mark `@pytest.mark.schema_migration` so teardown skips truncate.
 

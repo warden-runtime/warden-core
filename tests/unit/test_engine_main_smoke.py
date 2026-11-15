@@ -44,9 +44,9 @@ def engine_boot_mocks(mocker):
 
     mock_consumer.start = AsyncMock(side_effect=_block_consumer)
     mock_consumer.stop = AsyncMock()
-    mocker.patch(
-        "engine.main.get_registry"
-    ).return_value.messaging.create_consumer.return_value = mock_consumer
+    registry = mocker.patch("engine.main.get_registry").return_value
+    registry.messaging.create_consumer.return_value = mock_consumer
+    mock_consumer.registry = registry
 
     mock_reap = mocker.patch(
         "common.outbox_reap_loop.run_outbox_reap_loop",
@@ -57,7 +57,10 @@ def engine_boot_mocks(mocker):
 
 
 @pytest.mark.asyncio
-async def test_engine_main_wires_consumer_and_reap_after_api_listen(engine_boot_mocks):
+async def test_engine_main_wires_consumer_and_reap_after_api_listen(engine_boot_mocks, monkeypatch):
+    from common.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "engine_max_in_flight", 7)
     mock_consumer, mock_reap = engine_boot_mocks
     task = asyncio.create_task(main())
     await asyncio.wait_for(api_listening.wait(), timeout=2.0)
@@ -68,6 +71,9 @@ async def test_engine_main_wires_consumer_and_reap_after_api_listen(engine_boot_
     mock_consumer.start.assert_awaited()
     mock_reap.assert_awaited_once()
     mock_consumer.stop.assert_awaited()
+    # the engine consumer runs ENGINE_MAX_IN_FLIGHT events concurrently
+    create_consumer = mock_consumer.registry.messaging.create_consumer
+    assert create_consumer.call_args.kwargs["max_in_flight"] == 7
 
 
 @pytest.mark.asyncio

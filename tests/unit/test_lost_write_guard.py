@@ -56,3 +56,32 @@ async def test_in_place_json_mutation_is_detected(violations):
         row = await SagaInstance.filter(trace_id=saga.trace_id).using_db(conn).first()
         row.context["steps"]["x"] = {"output": {}}  # nested in-place mutation, no reassignment
     assert any(".context changed in memory" in v for v in violations)
+
+
+async def test_partial_model_without_changes_is_not_a_violation(violations):
+    """Unloaded fields of a partial (``.only()``) row are not "changed" (sentinel identity)."""
+    saga, _ = await create_saga_with_steps(step_count=1, status=SagaStatus.RUNNING)
+    async with engine.logic.in_transaction() as conn:
+        row = (
+            await SagaInstance.filter(trace_id=saga.trace_id)
+            .using_db(conn)
+            .only("trace_id", "status")
+            .first()
+        )
+        assert not hasattr(row, "frozen_steps")
+    assert violations == []
+
+
+async def test_field_refresh_does_not_hide_other_unsaved_changes(violations):
+    """``refresh_from_db(fields=[...])`` re-snapshots only those fields."""
+    saga, _ = await create_saga_with_steps(step_count=1, status=SagaStatus.RUNNING)
+    async with engine.logic.in_transaction() as conn:
+        row = (
+            await SagaInstance.filter(trace_id=saga.trace_id)
+            .using_db(conn)
+            .only("trace_id", "status")
+            .first()
+        )
+        row.status = SagaStatus.COMPLETED  # never saved
+        await row.refresh_from_db(fields=["frozen_steps"], using_db=conn)
+    assert len(violations) == 1 and ".status changed in memory" in violations[0]
