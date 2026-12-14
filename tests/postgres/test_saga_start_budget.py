@@ -23,7 +23,7 @@ from common.models import (
 from engine.api.saga_errors import StartIdempotencyConflictError
 from engine.api.saga_start import start_saga
 from engine.logic import process_saga_event
-from tests.factories import step_definition_body, worker_definition_body
+from tests.factories import pin_catalog_step_body, step_definition_body, worker_definition_body
 from tests.postgres.engine_harness import (
     deploy_parent_child_definitions,
     ingest_pending_concurrently,
@@ -46,12 +46,14 @@ async def _deploy(n_steps: int, *, name: str = "sz", distinct: int | None = None
             namespace="default",
             name=f"s{i}",
             version="1.0.0",
-            body=step_definition_body(
-                name=f"s{i}",
-                worker="w",
-                prompt="noop.j2",
-                tools={"allow": []},
-                **{"agent-adapter": "simple", "timeout_seconds": 600},
+            body=await pin_catalog_step_body(
+                step_definition_body(
+                    name=f"s{i}",
+                    worker="w",
+                    prompt="noop.j2",
+                    tools={"allow": []},
+                    **{"agent-adapter": "simple", "timeout_seconds": 600},
+                )
             ),
         )
     steps = [

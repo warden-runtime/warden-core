@@ -4,7 +4,7 @@ kind: worker
 name: mock-mcp-worker
 namespace: default
 version: "0.1.0"
-description: Demo worker using provider mock and a local stdio MCP echo server.
+description: Demo worker using provider mock and a local stdio MCP echo/ack server.
 provider: mock
 model_name: demo-greet
 temperature: 0.0

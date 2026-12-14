@@ -27,6 +27,7 @@ TRUNCATE TABLE
   worker_definitions,
   saga_definitions,
   step_definitions,
+  catalog_artifacts,
   saga_children,
   processed_operator_recoveries
 RESTART IDENTITY CASCADE;

@@ -8,7 +8,6 @@ import uuid
 from collections.abc import Iterable
 from typing import Any, NamedTuple
 
-from common.config import get_settings
 from common.contracts import SagaEventPayload
 from common.loops import (
     build_loop_definitions,
@@ -151,14 +150,10 @@ async def _hydrate_definition(
     namespace: str,
     name: str,
     version: str,
-    schemas_root: str | None,
-    policies_root: str | None = None,
-    prompts_root: str | None = None,
-    skills_root: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Executable ``frozen_steps`` for ``definition`` (catalog refs resolved, assets frozen).
+    """Executable ``frozen_steps`` for ``definition`` (catalog refs and artifact pins).
 
-    Depends only on the definition and the asset roots — not on the start input — so one
+    Depends only on the definition — not on start input or local ``*_ROOT`` mounts — so one
     result can seed several instances (child spawn hydrates once per spawn).
     """
     if not isinstance(definition.body, dict):
@@ -171,10 +166,6 @@ async def _hydrate_definition(
         name=name,
         version=version,
         description=str(definition.body.get("description") or ""),
-        policies_root=policies_root,
-        schemas_root=schemas_root,
-        prompts_root=prompts_root,
-        skills_root=skills_root,
     )
 
 
@@ -187,10 +178,6 @@ async def _create_saga_and_steps(
     version: str,
     input: dict[str, Any],
     idempotency_key: str | None,
-    schemas_root: str | None,
-    policies_root: str | None = None,
-    prompts_root: str | None = None,
-    skills_root: str | None = None,
     parent_trace_id: str | None = None,
     frozen_steps: list[dict[str, Any]] | None = None,
 ) -> str:
@@ -205,10 +192,6 @@ async def _create_saga_and_steps(
             namespace=namespace,
             name=name,
             version=version,
-            schemas_root=schemas_root,
-            policies_root=policies_root,
-            prompts_root=prompts_root,
-            skills_root=skills_root,
         )
     segment, loop_state = take_initial_materialization_segment(frozen_steps)
     loop_definitions = build_loop_definitions(frozen_steps)
@@ -291,8 +274,6 @@ async def start_saga(
     The definition and idempotency lookups run once, inside the transaction (an idempotent
     replay costs two indexed reads and no writes).
     """
-    settings = get_settings()
-
     async with in_transaction() as conn:
         definition = await _require_saga_definition(
             namespace=namespace,
@@ -319,10 +300,6 @@ async def start_saga(
             version=version,
             input=input,
             idempotency_key=idempotency_key,
-            schemas_root=settings.schemas_root,
-            policies_root=settings.policies_root,
-            prompts_root=settings.prompts_root,
-            skills_root=settings.skills_root,
         )
 
     logger.info("Started saga %s (namespace=%s, definition=%s)", trace_id, namespace, name)

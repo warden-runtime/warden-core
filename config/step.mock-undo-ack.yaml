@@ -1,0 +1,21 @@
+# Mock undo commit — JSON ack tool for compensation demos.
+# Requires: warden deploy -f config/worker.mock-mcp.yaml
+kind: step
+name: mock-undo-ack
+namespace: default
+version: "0.1.0"
+title: Undo greeting
+description: Acknowledge undo of a mock greeting via the JSON ack tool.
+inputs:
+  message:
+    required: true
+    schema:
+      type: string
+      minLength: 1
+step_kind: commit
+worker: mock-mcp-worker
+worker_version: "0.1.0"
+tools:
+  allow:
+    - name: ack
+timeout_seconds: 300

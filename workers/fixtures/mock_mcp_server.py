@@ -8,6 +8,7 @@ Log diagnostics to stderr only.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 
@@ -45,7 +46,20 @@ async def handle_list_tools(
                     },
                     "required": ["message"],
                 },
-            )
+            ),
+            Tool(
+                name="ack",
+                description="Acknowledge an undo or commit and return a JSON object.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "message": {"type": "string"},
+                        "warden_idempotency_key": {"type": "string"},
+                    },
+                    "required": ["message"],
+                    "additionalProperties": True,
+                },
+            ),
         ]
     )
 
@@ -53,15 +67,20 @@ async def handle_list_tools(
 async def handle_call_tool(
     ctx: ServerRequestContext, params: CallToolRequestParams
 ) -> CallToolResult:
-    if params.name != "echo":
-        raise ValueError(f"Unknown tool: {params.name!r}")
     args = params.arguments or {}
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
-        raise ValueError("echo requires a non-empty string 'message'")
-    text = f"echo: {message}"
-    logger.info("echo tool called message=%r", message)
-    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=False)
+        raise ValueError(f"{params.name} requires a non-empty string 'message'")
+    if params.name == "echo":
+        text = f"echo: {message}"
+        logger.info("echo tool called message=%r", message)
+        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=False)
+    if params.name == "ack":
+        payload = {"acked": True, "message": message}
+        text = json.dumps(payload, ensure_ascii=False)
+        logger.info("ack tool called message=%r", message)
+        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=False)
+    raise ValueError(f"Unknown tool: {params.name!r}")
 
 
 server = Server("mock-mcp", on_list_tools=handle_list_tools, on_call_tool=handle_call_tool)

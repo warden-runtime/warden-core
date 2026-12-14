@@ -90,7 +90,7 @@ def resolve_step_prompt(
 ) -> Any:
     """Render a reason-step prompt from the frozen ``prompt_template`` string.
 
-    Start hydrate inlines static ``{% include %}`` into ``prompt_definition``; execution
+    Step deploy inlines static ``{% include %}`` into the interned catalog prompt; execution
     never re-reads ``PROMPTS_ROOT``. Both paths use ``SandboxedEnvironment``.
     """
     return resolve_input(template_structure=prompt_template, context=template_context)

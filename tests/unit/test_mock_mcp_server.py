@@ -24,6 +24,13 @@ async def test_mock_mcp_server_echo_tool_over_stdio():
         tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert "echo" in names
+        assert "ack" in names
         result = await session.call_tool("echo", arguments={"message": "hello demo"})
         texts = [block.text for block in result.content if block.type == "text"]
         assert texts == ["echo: hello demo"]
+        ack = await session.call_tool(
+            "ack",
+            arguments={"message": "Hello, Ada!", "warden_idempotency_key": "comp-demo"},
+        )
+        ack_texts = [block.text for block in ack.content if block.type == "text"]
+        assert ack_texts == ['{"acked": true, "message": "Hello, Ada!"}']

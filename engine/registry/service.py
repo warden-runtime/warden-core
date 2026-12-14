@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import yaml
+from common.catalog_artifacts import intern_step_blueprint_artifacts
 from common.config import get_settings
 from common.loops import validate_until_cel_compile
 from common.manifest_validation import manifest_validation_error
@@ -14,6 +15,7 @@ from common.policy.cel_eval import PolicyEvaluationError, compile_cel_program
 from common.policy.loader import load_policy_artifact
 from common.saga_assets import assert_output_schema_readable
 from common.schemas.saga import (
+    CommitSagaStep,
     HydratedSagaBlueprint,
     JoinSagasStep,
     LoopSagaStep,
@@ -38,6 +40,8 @@ from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
 from engine.saga_hydrate import (
+    assert_catalog_step_artifact_pins,
+    assert_hydrated_step_pins,
     load_catalog_for_authoring,
     load_step_blueprint,
 )
@@ -255,34 +259,10 @@ async def _validate_one_saga_step_at_registration(
     *,
     index: int | str,
     step: SagaStep,
-    settings: Any,
 ) -> None:
     step_label = f"Saga step {index} (id={step.id!r})"
-    try:
-        await _validate_step_assets(
-            schemas_root=settings.schemas_root,
-            step=step,
-        )
-    except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{step_label} output_schema is invalid: {e}") from e
-    if isinstance(step, ReasonSagaStep):
-        await _validate_reason_prompt(
-            prompts_root=settings.prompts_root,
-            prompt_ref=step.prompt,
-            param_keys=set(step.with_spec.keys()),
-            label=step_label,
-        )
-        await _validate_step_skills(
-            skills_root=settings.skills_root,
-            worker=step.worker,
-            skills_allow=step.skills.allow if step.skills else [],
-            label=step_label,
-        )
-    await _validate_step_policy(
-        policies_root=settings.policies_root,
-        policy_ref=step.policy,
-        label=step_label,
-    )
+    if isinstance(step, (ReasonSagaStep, CommitSagaStep)):
+        assert_hydrated_step_pins(step, label=step_label)
     if step.when is not None:
         try:
             validate_when_cel_compile(step.when.cel)
@@ -394,7 +374,6 @@ async def _assert_child_saga_definitions_registered(blueprint: HydratedSagaBluep
 
 async def _collect_saga_registration_workers(
     blueprint: HydratedSagaBlueprint,
-    settings: Any,
 ) -> set[WorkerIdentity]:
     required_workers: set[WorkerIdentity] = set()
 
@@ -403,7 +382,6 @@ async def _collect_saga_registration_workers(
         await _validate_one_saga_step_at_registration(
             index=index_label,
             step=step,
-            settings=settings,
         )
         comp_d = getattr(step, "compensation_definition", None)
         if isinstance(comp_d, dict) and comp_d:
@@ -624,6 +602,20 @@ class RegistryService:
         await _assert_compensation_pin_registered(blueprint)
         await _validate_step_blueprint_at_registration(blueprint=blueprint, settings=settings)
         body_payload = _definition_body_payload(blueprint)
+        pins = await intern_step_blueprint_artifacts(
+            blueprint=blueprint,
+            prompts_root=settings.prompts_root,
+            skills_root=settings.skills_root,
+            policies_root=settings.policies_root,
+            schemas_root=settings.schemas_root,
+            persist=not dry_run,
+        )
+        body_payload.update(pins)
+        if not dry_run:
+            pinned = parse_step_blueprint(body_payload)
+            assert_catalog_step_artifact_pins(
+                pinned, label=f"Step {blueprint.name!r}@{blueprint.version}"
+            )
 
         if dry_run:
             logger.debug(
@@ -666,6 +658,10 @@ class RegistryService:
             authoring=authoring,
             namespace=authoring.namespace,
         )
+        for (step_name, step_version), blueprint_row in loaded.items():
+            assert_catalog_step_artifact_pins(
+                blueprint_row, label=f"Step {step_name!r}@{step_version}"
+            )
 
         def _resolve(name: str, version: str) -> ReasonStepBlueprint | CommitStepBlueprint:
             return loaded[(name, version)]
@@ -678,8 +674,7 @@ class RegistryService:
         except ValueError as e:
             raise ValueError(str(e)) from e
 
-        settings = get_settings()
-        required_workers = await _collect_saga_registration_workers(hydrated, settings)
+        required_workers = await _collect_saga_registration_workers(hydrated)
         await _assert_saga_workers_registered(hydrated, required_workers)
         await _assert_child_saga_definitions_registered(hydrated)
 

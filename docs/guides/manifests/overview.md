@@ -16,13 +16,13 @@ Now that you've run the basic demos, this guide helps you write your own workflo
 
 See [Component identity](../../concepts/terminology.md#component-identity) for how identity fields line up across deploy, start, steps, and runtime.
 
-Prompts, policies, schemas, and skill files must be visible to the **engine** at the `*_ROOT` paths — see [Artifact paths](#artifact-paths) below and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots) for host vs container mounts. Workers execute from start-frozen embeds.
+Prompts, policies, schemas, and skill files must be visible to the **engine** at the `*_ROOT` paths at **step deploy intern** — see [Artifact paths](#artifact-paths) below and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots) for host vs container mounts. Workers load those interned documents by pin.
 
 ## Deploy order matters
 
 Deploy **workers → undo commit steps → forward steps → sagas**. At deploy time, Warden checks every `worker` pin on a step definition, every compensation pin against a commit step, and every `use:` + `version` on a saga, against what's already in Postgres. Missing or mistyped names fail at deploy instead of at runtime.
 
-Workers declare LLM and MCP capacity. Step manifests declare reusable capabilities (prompt, tools, policy, input ports). Sagas compose those steps into a workflow; deploy link-checks refs and start freezes hydrated steps on the instance:
+Workers declare LLM and MCP capacity. Step manifests declare reusable capabilities (prompt, tools, policy, input ports) and intern disk artifacts at deploy. Sagas compose those steps into a workflow; deploy link-checks refs and start copies hydrated pins onto the instance:
 
 ```bash
 warden deploy -f config/worker.github-demo.yaml
@@ -39,7 +39,7 @@ warden deploy -f config/saga.github-demo.yaml
 | `kind: step` | `step_definitions` | Reusable capability: `step_kind`, inputs, worker pin, tools/prompt/policy/HITL |
 | `kind: saga` | `saga_definitions` | Composition via `use:` + `version` + `with` + `when` (authoring AST; hydrate at start) |
 
-Everything else — Jinja prompts, skill playbooks, CEL policies, and JSON Schema — is referenced by path from step or worker fields (and validated when those manifests deploy) and resolved from disk at register / saga start. Compensation pins are link-checked against the catalog. Details and examples are in [Artifact paths](#artifact-paths).
+Everything else — Jinja prompts, skill playbooks, CEL policies, and JSON Schema — is referenced by path from step or worker fields, interned at step deploy, and loaded at runtime by artifact pin. Compensation pins are link-checked against the catalog. Details and examples are in [Artifact paths](#artifact-paths).
 
 ## Artifact paths
 
@@ -56,7 +56,7 @@ Step and worker manifests point at on-disk files by **path relative to a `*_ROOT
 
 Always use paths **with file extensions** as shown in the table (skill ids map to `{id}.md`). Subdirectories are allowed (`teams/marketing/gate.yaml`). How the **engine** resolves `*_ROOT` on the host vs in Compose: [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots).
 
-When you deploy a **step** (or a saga that link-checks those fields), the engine checks that referenced prompt, policy, schema, and skill files exist on disk, and that compensation pins resolve to an active commit step. At saga **start**, the engine freezes prompts, skills, policies, schemas, and the hydrated undo capability into the instance; workers execute against those embeds.
+When you deploy a **step** (or a saga that link-checks those fields), the engine checks that referenced prompt, policy, schema, and skill files exist on disk, interns those documents, and checks that compensation pins resolve to an active commit step. At saga **start**, the engine copies artifact IDs, readable refs, and the hydrated undo capability onto the instance; workers load interned documents by pin.
 
 ## Authoring pipeline
 

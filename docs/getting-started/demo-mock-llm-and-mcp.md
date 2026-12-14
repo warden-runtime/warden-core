@@ -12,7 +12,7 @@ This is the first hands-on demo in getting started — no API keys required. You
 
 You need a running stack from [Installation](installation.md) — `warden ping` should already succeed. No extra `.env` beyond what Installation set up.
 
-This demo focuses on the core orchestration loop. Policy rules and human-in-the-loop review appear in the later [GitHub MCP](demo-github-mcp.md) demo.
+This demo focuses on the core orchestration loop. After it, the mock stack can also run interned policy and compensation without API keys — see [Compensation](../guides/manifests/compensation.md#mock-compensation-walkthrough) and the smoke sagas `mock-policy-allow-saga` / `smoke-hold-saga`. Policy rules and human-in-the-loop review on a live GitHub write appear in the later [GitHub MCP](demo-github-mcp.md) demo.
 
 ## What you'll use
 

@@ -65,6 +65,30 @@ The undo step is a normal commit capability: exactly one tool, declared `inputs`
 
 Warden link-checks the pin when you deploy the forward step (and again when a saga hydrates that step). At saga **start**, the engine freezes the pin plus the hydrated undo commit capability onto each forward step row. Later catalog edits do not change **running sagas**.
 
+## Mock compensation walkthrough
+
+The mock stack can finish a live LIFO undo without API keys. The mock MCP `ack` tool returns a JSON object, which `run_commit` requires for `output.data`.
+
+Deploy order:
+
+```bash
+warden deploy -f config/worker.mock-mcp.yaml
+warden deploy -f config/step.mock-undo-ack.yaml
+warden deploy -f config/step.mock-greet-undo.yaml
+warden deploy -f config/step.mock-policy-deny.yaml
+warden deploy -f config/saga.mock-compensate.yaml
+```
+
+Start:
+
+```bash
+warden start saga -n mock-compensate-saga -v 0.1.0 --input '{"name":"Ada"}'
+```
+
+Expect `greet` `COMPLETED`, `deny` `FAILED` with `POLICY_REASON_DENIED`, a compensation child row for `greet` (`compensates_span_id` set) `COMPENSATED`, and the saga `COMPENSATED`.
+
+Related mock policy smokes: `config/saga.mock-policy-allow.yaml` completes after interned `always-allow.yaml`; `config/saga.smoke-hold.yaml` holds at `AWAITING_RECOVERY` after interned `always-deny.yaml`.
+
 ## Which steps get undone
 
 When a forward step fails, Warden walks completed steps in reverse (last first). Where that walk **starts** depends on how the step failed:

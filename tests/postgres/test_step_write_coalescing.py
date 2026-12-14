@@ -28,6 +28,17 @@ pytestmark = pytest.mark.postgres
 STEP_TABLE, SAGA_TABLE = "saga_step_instances", "saga_instances"
 
 
+async def _intern_deny_policy():
+    from common.catalog_artifacts import intern_artifact
+
+    return await intern_artifact(
+        namespace="default",
+        kind="policy",
+        ref="deny.yaml",
+        body={"name": "deny", "version": "1", "cel": "false"},
+    )
+
+
 def _event(saga, event_type: str, step=None, **extra) -> dict:
     ev = {"event_type": event_type, "saga_trace_id": saga.trace_id, "namespace": saga.namespace}
     if step is not None:
@@ -136,7 +147,8 @@ async def test_before_commit_policy_denial_writes_step_once(sql_recorder, monkey
         steps[1],
         step_kind="commit",
         tools_allow=[{"name": "post_comment"}],
-        policy_definition={"name": "deny", "version": "1", "cel": "false"},
+        policy_name="deny.yaml",
+        policy_artifact_id=await _intern_deny_policy(),
     )
     async with sql_recorder.recording():
         await process_saga_event(_completed(saga, steps[0]))
@@ -152,7 +164,11 @@ async def test_before_commit_policy_denial_writes_step_once(sql_recorder, monkey
 
 async def test_after_reason_policy_denial_writes_step_once(sql_recorder):
     saga, steps = await _saga()
-    await _set(steps[0], policy_definition={"name": "deny", "version": "1", "cel": "false"})
+    await _set(
+        steps[0],
+        policy_name="deny.yaml",
+        policy_artifact_id=await _intern_deny_policy(),
+    )
     async with sql_recorder.recording():
         await process_saga_event(_completed(saga, steps[0]))
 

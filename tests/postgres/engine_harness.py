@@ -26,7 +26,12 @@ from common.models import (
 from common.outbox import emit_saga_event
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
 from engine.logic import process_saga_event
-from tests.factories import create_saga_with_steps, step_definition_body, worker_definition_body
+from tests.factories import (
+    create_saga_with_steps,
+    pin_catalog_step_body,
+    step_definition_body,
+    worker_definition_body,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -124,12 +129,14 @@ async def deploy_parent_child_definitions(*, children: int) -> None:
         namespace="default",
         name=STEP,
         version="1.0.0",
-        body=step_definition_body(
-            name=STEP,
-            worker=WORKER,
-            prompt="noop.j2",
-            tools={"allow": []},
-            **{"agent-adapter": "simple", "timeout_seconds": 600},
+        body=await pin_catalog_step_body(
+            step_definition_body(
+                name=STEP,
+                worker=WORKER,
+                prompt="noop.j2",
+                tools={"allow": []},
+                **{"agent-adapter": "simple", "timeout_seconds": 600},
+            )
         ),
     )
     use = {"use": STEP, "version": "1.0.0", "with": {}}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from common.catalog_artifacts import parse_artifact_id
 from common.loops import forward_idempotency_key, parse_executable_step
 from common.models import SagaInstance, SagaStepInstance, StepStatus
 from common.plugins.registry import get_registry
@@ -34,23 +35,33 @@ def _frozen_dict_asset(step_model: Any, clean: dict[str, Any], field: str) -> di
     return raw if isinstance(raw, dict) else None
 
 
-def _frozen_list_asset(clean: dict[str, Any], field: str) -> list[Any] | None:
-    raw = clean.get(field)
-    return raw if isinstance(raw, list) else None
+def _pin_id(step_model: Any, clean: dict[str, Any], field: str) -> Any:
+    pinned = parse_artifact_id(getattr(step_model, field, None))
+    if pinned is not None:
+        return pinned
+    return parse_artifact_id(clean.get(field))
 
 
-def _frozen_str_asset(clean: dict[str, Any], field: str) -> str | None:
-    raw = clean.get(field)
-    if isinstance(raw, str) and raw.strip():
-        return raw
-    return None
+def _skill_pin_ids(step_model: Any, clean: dict[str, Any]) -> list[str] | None:
+    raw = getattr(step_model, "skills_artifact_ids", None)
+    if not isinstance(raw, list):
+        raw = clean.get("skills_artifact_ids")
+    if not isinstance(raw, list):
+        return None
+    pins: list[str] = []
+    for item in raw:
+        parsed = parse_artifact_id(item)
+        if parsed is None:
+            continue
+        pins.append(str(parsed))
+    return pins
 
 
 def _reason_fields(
     step_model: ReasonSagaStep | Any,
     *,
-    prompt_definition: str | None = None,
-    skills_definition: list[Any] | None = None,
+    prompt_artifact_id: Any = None,
+    skills_artifact_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(step_model, ReasonSagaStep):
         return {
@@ -58,20 +69,20 @@ def _reason_fields(
             "max_completion_tokens": None,
             "agent_adapter": "react",
             "prompt_ref": None,
-            "prompt_definition": None,
+            "prompt_artifact_id": None,
             "facts_extractors": [],
-            "skills_definition": None,
+            "skills_artifact_ids": None,
         }
     return {
         "max_step_tokens": step_model.max_step_tokens,
         "max_completion_tokens": step_model.max_completion_tokens,
         "agent_adapter": step_model.agent_adapter,
         "prompt_ref": step_model.prompt,
-        "prompt_definition": prompt_definition,
+        "prompt_artifact_id": prompt_artifact_id,
         "facts_extractors": (
             [f.model_dump() for f in step_model.facts] if step_model.facts else []
         ),
-        "skills_definition": skills_definition,
+        "skills_artifact_ids": skills_artifact_ids,
     }
 
 
@@ -102,9 +113,13 @@ def _step_create_fields(
         pin_version = (
             raw_version if isinstance(raw_version, str) and raw_version.strip() else pin_version
         )
-    output_schema = _frozen_dict_asset(step_model, clean, "output_schema_definition")
-    skills_definition = _frozen_list_asset(clean, "skills_definition")
-    prompt_definition = _frozen_str_asset(clean, "prompt_definition")
+    output_schema_ref = getattr(step_model, "output_schema", None)
+    if not isinstance(output_schema_ref, str) or not output_schema_ref.strip():
+        raw_ref = clean.get("output_schema")
+        output_schema_ref = raw_ref if isinstance(raw_ref, str) and raw_ref.strip() else None
+    output_schema_artifact_id = _pin_id(step_model, clean, "output_schema_artifact_id")
+    skills_artifact_ids = _skill_pin_ids(step_model, clean)
+    prompt_artifact_id = _pin_id(step_model, clean, "prompt_artifact_id")
     base = {
         "span_id": uuid.uuid4().hex[:16],
         "saga_trace_id": saga.trace_id,
@@ -131,7 +146,8 @@ def _step_create_fields(
         "compensation_definition": compensation_definition,
         "compensation_definition_name": pin_name,
         "compensation_definition_version": pin_version,
-        "output_schema": output_schema,
+        "output_schema_ref": output_schema_ref,
+        "output_schema_artifact_id": output_schema_artifact_id,
         "hitl_retry_count": 0,
         "pending_review_payload": None,
         "when_cel": step_model.when.cel if step_model.when else None,
@@ -149,7 +165,7 @@ def _step_create_fields(
                 "skills_allow": [],
                 "parameters_spec": {},
                 "policy_name": None,
-                "policy_definition": None,
+                "policy_artifact_id": None,
                 "hitl_required": False,
                 "hitl_max_retries": None,
                 "hitl_retry_guidance": None,
@@ -179,7 +195,7 @@ def _step_create_fields(
         if isinstance(step_model, ReasonSagaStep) and step_model.skills is not None
         else SkillsSpec()
     )
-    policy_definition = _frozen_dict_asset(step_model, clean, "policy_definition")
+    policy_artifact_id = _pin_id(step_model, clean, "policy_artifact_id")
     base.update(
         {
             "max_turns": step_model.max_turns,
@@ -191,7 +207,7 @@ def _step_create_fields(
             "skills_allow": [s.model_dump(mode="json") for s in skills_spec.allow],
             "parameters_spec": clean.get("with") or {},
             "policy_name": step_model.policy,
-            "policy_definition": policy_definition,
+            "policy_artifact_id": policy_artifact_id,
             "hitl_required": step_model.hitl,
             "hitl_max_retries": step_model.hitl_max_retries if step_model.hitl else None,
             "hitl_retry_guidance": step_model.hitl_retry_guidance if step_model.hitl else None,
@@ -200,8 +216,8 @@ def _step_create_fields(
     base.update(
         _reason_fields(
             step_model,
-            prompt_definition=prompt_definition,
-            skills_definition=skills_definition,
+            prompt_artifact_id=prompt_artifact_id,
+            skills_artifact_ids=skills_artifact_ids,
         )
     )
     return base
@@ -218,8 +234,8 @@ async def materialize_executable_steps(
     """Persist forward step rows for ``step_specs`` with contiguous forward_seq.
 
     ``step_specs`` may include ``_loop_id`` / ``_loop_iteration`` annotations from
-    loop materialization helpers. Compensation, policy, and output_schema must already
-    be embedded on each frozen step dict (start hydrate).
+    loop materialization helpers. Compensation, policy, and output-schema pins must
+    already be on each frozen step dict (start hydrate copies catalog deploy pins).
 
     All rows are written in one bulk INSERT (not one per step); ``on_step_created`` then
     fires per step, in ``forward_seq`` order, once every row exists.

@@ -14,7 +14,7 @@ Copy `.env.example` to `.env` at the repo root and set the variables in the tabl
 
 Warden splits work across processes that may not share the same filesystem view. Under `make up`, engine and worker run in containers while you typically run the CLI on the host.
 
-**Rule of thumb:** The **CLI** needs access to **manifest YAML** (paths you pass to `warden deploy -f …`). The **engine** needs access to **prompts, policies, schemas, and skills** via `*_ROOT` inside its process environment for register and saga-start freeze—not your host `./config/...` paths unless Compose mounts those files at the container roots below. Workers execute from frozen embeds and do not need those roots at runtime.
+**Rule of thumb:** The **CLI** needs access to **manifest YAML** (paths you pass to `warden deploy -f …`). The **engine** needs access to **prompts, policies, schemas, and skills** via `*_ROOT` inside its process environment at **step deploy intern**—not your host `./config/...` paths unless Compose mounts those files at the container roots below. Saga start copies artifact pins from Postgres. Workers load those interned documents and do not need those roots at runtime.
 
 ### Dev stack (`make up`)
 
@@ -34,8 +34,8 @@ Compose mounts your repo's `./config/` tree into the **engine** container. The h
 
 | Repo path (host disk) | Mount inside container | Read by |
 |-----------------------|------------------------|---------|
-| `./config/prompts/` | `/app/prompts` | engine (register + start freeze) |
-| `./config/skills/` | `/app/skills` | engine (register + start freeze) |
+| `./config/prompts/` | `/app/prompts` | engine (step deploy intern) |
+| `./config/skills/` | `/app/skills` | engine (step deploy intern) |
 | `./config/policies/` | `/app/policies` | engine |
 | `./config/schemas/` | `/app/schemas` | engine |
 
@@ -43,7 +43,7 @@ Compose mounts your repo's `./config/` tree into the **engine** container. The h
 If you set `PROMPTS_ROOT=./config/prompts` in `.env`, Compose injects that value into containers via `env_file` — but `./config/prompts` does not exist *inside* the container filesystem. The compose file already sets `PROMPTS_ROOT=/app/prompts` (and the other `*_ROOT`s) on the **engine** and mounts `./config/…` there. **Leave `PROMPTS_ROOT`, `SKILLS_ROOT`, `POLICIES_ROOT`, and `SCHEMAS_ROOT` unset in `.env` for standard `make up` workflows** so the engine uses those compose-defined paths instead of a host-relative path that does not resolve inside the image.
 :::
 
-`warden deploy -f config/saga.minimal.yaml` reads YAML from your host working tree. After deploy, manifest bodies live in Postgres; prompt, policy, schema, and skill **files** stay on disk and must be visible at the container `*_ROOT` paths above. Compensation is a catalog commit-step pin, not a disk file.
+`warden deploy -f config/saga.minimal.yaml` reads YAML from your host working tree. After deploy, manifest bodies and interned prompt/skill/policy/schema documents live in Postgres; the engine still reads `*_ROOT` files at **step deploy**. Compensation is a catalog commit-step pin, not a disk file.
 
 ### Minimal template (`docker-compose.example.yml`)
 
@@ -220,14 +220,14 @@ After changing `.env` or Compose networking, restart the worker (`docker compose
 
 ## Disk artifact roots
 
-Worker, step, and saga **manifest YAML** is stored in Postgres when you `warden deploy`. Prompts, policies, output schemas, and skills stay on disk as authoring artifacts. Deploy link-checks those paths and compensation pins; saga **start** (and child spawn) freezes policy CEL, the hydrated undo commit capability, `output_schema` JSON, Jinja prompts (static includes inlined), and skill payloads onto the instance. Runtime gates, materialize, and workers use those embeds:
+Worker, step, and saga **manifest YAML** is stored in Postgres when you `warden deploy`. Prompts, policies, output schemas, and skills are authoring files the engine reads at **step deploy**, then interns into `catalog_artifacts`. Step bodies keep readable refs plus artifact IDs. Saga start copies those pins onto the instance; runtime gates and workers load documents by pin.
 
 | Variable | Resolves | Consumer |
 |----------|----------|----------|
-| `PROMPTS_ROOT` | `prompt: foo.j2` → `{root}/foo.j2` | engine (register + saga start freeze) |
-| `SKILLS_ROOT` | `skills.allow: [{name: triage}]` → `{root}/<worker>/triage.md` | engine (register + saga start freeze) |
-| `POLICIES_ROOT` | `policy: gate.yaml` → `{root}/gate.yaml` | engine (register + saga start freeze) |
-| `SCHEMAS_ROOT` | `output_schema: triage.json` → `{root}/triage.json` | engine (register + saga start freeze) |
+| `PROMPTS_ROOT` | `prompt: foo.j2` → `{root}/foo.j2` | engine (step deploy intern) |
+| `SKILLS_ROOT` | `skills.allow: [{name: triage}]` → `{root}/<worker>/triage.md` | engine (step deploy intern) |
+| `POLICIES_ROOT` | `policy: gate.yaml` → `{root}/gate.yaml` | engine (step deploy intern) |
+| `SCHEMAS_ROOT` | `output_schema: triage.json` → `{root}/triage.json` | engine (step deploy intern) |
 
 Each value is a path relative to the root — subdirectories are allowed (e.g. `policy: teams/marketing/gate.yaml`). Use paths **with file extensions**.
 

@@ -7,6 +7,12 @@ from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from common.catalog_artifacts import (
+    load_output_schema_for_step,
+    load_policy_definition_for_step,
+    load_prompt_template,
+    load_skills_definitions,
+)
 from common.command_specs import slim_tool_specs
 from common.compensation import (
     compensation_candidate_q,
@@ -62,7 +68,6 @@ from common.policy_gate import (
     PolicyGateOutcome,
     run_policy_gate,
     step_has_policy_gate,
-    step_policy_definition,
 )
 from common.processed_command_reap import release_worker_claim_for_retry
 from common.schemas.engine_events import AuditEngineEventType
@@ -1227,6 +1232,10 @@ async def _fail_reason_on_policy(
     await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
 
 
+def _step_declares_policy(step: SagaStepInstance, policy_name: str) -> bool:
+    return bool(policy_name) or bool(getattr(step, "policy_artifact_id", None))
+
+
 async def _maybe_stop_reason_on_policy(
     *,
     saga: SagaInstance,
@@ -1239,7 +1248,9 @@ async def _maybe_stop_reason_on_policy(
     if step.step_kind != "reason":
         return False
     pn = str(step.policy_name or "").strip()
-    pd = step_policy_definition(step)
+    if not _step_declares_policy(step, pn):
+        return False
+    pd = await load_policy_definition_for_step(step, conn=db_conn)
     if not step_has_policy_gate(policy_name=pn, policy_definition=pd):
         return False
     policy_start = time.perf_counter()
@@ -1332,12 +1343,15 @@ async def _fail_step_completed_on_output_schema(
     db_conn: BaseDBAsyncClient,
 ) -> bool:
     """Validate output_schema when present; on failure run lifecycle and return True."""
-    if not step.output_schema:
+    if not getattr(step, "output_schema_artifact_id", None):
+        return False
+    schema = await load_output_schema_for_step(step, conn=db_conn)
+    if not schema:
         return False
     try:
         validate_business_data_schema(
             event.output,
-            step.output_schema,
+            schema,
             f"Step {step.step_id} output",
         )
     except Exception as e:
@@ -1599,11 +1613,16 @@ async def handle_hitl_approved(
         logger.error("Ignored HUMAN_APPROVED for step %s: no output to approve", event.step_span_id)
         return
 
-    if step.output_schema:
+    schema = (
+        await load_output_schema_for_step(step, conn=db_conn)
+        if getattr(step, "output_schema_artifact_id", None)
+        else None
+    )
+    if schema:
         try:
             validate_business_data_schema(
                 output,
-                step.output_schema,
+                schema,
                 f"Step {step.step_id} output",
             )
         except Exception as e:
@@ -2433,7 +2452,9 @@ async def _commit_policy_stopped_step(
     schedule_acc: EngineTimingAccumulator | None = None,
 ) -> bool:
     pn = (step.policy_name or "").strip()
-    pd = step_policy_definition(step)
+    if not _step_declares_policy(step, pn):
+        return False
+    pd = await load_policy_definition_for_step(step, conn=db_conn)
     if not step_has_policy_gate(policy_name=pn, policy_definition=pd):
         return False
     policy_start = time.perf_counter()
@@ -2564,18 +2585,13 @@ async def _build_commit_worker_command(
     return cmd, CommandType.DO_COMMIT.value
 
 
-def _require_frozen_prompt_definition(step: SagaStepInstance) -> None:
+async def _require_frozen_prompt_definition(step: SagaStepInstance) -> None:
     if not step.prompt_ref:
         raise ValueError(
             f"Step {step.span_id} has no prompt_ref; "
             "file-based prompts are required for reason steps."
         )
-    prompt_def = getattr(step, "prompt_definition", None)
-    if not isinstance(prompt_def, str) or not prompt_def.strip():
-        raise ValueError(
-            f"Step {step.span_id} has no prompt_definition; "
-            "saga start must freeze the prompt template onto the step row."
-        )
+    await load_prompt_template(step)
 
 
 def _skill_ids_from_specs(skill_specs: list[dict[str, Any]]) -> list[str]:
@@ -2586,17 +2602,22 @@ def _skill_ids_from_specs(skill_specs: list[dict[str, Any]]) -> list[str]:
     ]
 
 
-def _require_frozen_skills_definition(
+async def _require_frozen_skills_definition(
     step: SagaStepInstance, skill_specs: list[dict[str, Any]]
 ) -> None:
     skill_ids = _skill_ids_from_specs(skill_specs)
     if not skill_ids:
         return
-    skills_def = getattr(step, "skills_definition", None)
-    if not isinstance(skills_def, list):
+    try:
+        skills_def = await load_skills_definitions(step)
+    except ValueError as e:
         raise ValueError(
-            f"Step {step.span_id} has skills.allow but no skills_definition; "
-            "saga start must freeze skill payloads onto the step row."
+            f"Step {step.span_id} has skills.allow but interned skill artifacts are missing: {e}"
+        ) from e
+    if not skills_def:
+        raise ValueError(
+            f"Step {step.span_id} has skills.allow but no skills_artifact_ids; "
+            "step deploy must intern skill payloads."
         )
     missing, invalid = skills_coverage_gaps(skill_ids, skills_definition_by_name(skills_def))
     if not missing and not invalid:
@@ -2609,7 +2630,7 @@ def _require_frozen_skills_definition(
             f"incomplete embeds for {invalid!r} (need non-empty string body and allowed_tools list)"
         )
     raise ValueError(
-        f"Step {step.span_id} skills_definition does not cover skills.allow: " + "; ".join(parts)
+        f"Step {step.span_id} interned skills do not cover skills.allow: " + "; ".join(parts)
     )
 
 
@@ -2621,8 +2642,8 @@ async def _build_reason_worker_command(
     resource_specs: list[Any],
     skill_specs: list[dict[str, Any]],
 ) -> tuple[DoStepCommand, str]:
-    _require_frozen_prompt_definition(step)
-    _require_frozen_skills_definition(step, skill_specs)
+    await _require_frozen_prompt_definition(step)
+    await _require_frozen_skills_definition(step, skill_specs)
     cmd = DoStepCommand(
         type=CommandType.DO_STEP,
         namespace=saga.namespace,
@@ -3309,7 +3330,8 @@ async def _schedule_compensation_for_forward(
         compensation_definition=forward.compensation_definition,
         compensation_definition_name=undo_name,
         compensation_definition_version=undo_version,
-        output_schema=None,
+        output_schema_ref=None,
+        output_schema_artifact_id=None,
         policy_name=None,
         pending_review_payload=None,
         pending_engine_timing=merge_pending_engine(

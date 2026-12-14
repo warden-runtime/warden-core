@@ -6,7 +6,7 @@ pagination_next: guides/manifests/mcp-and-tools
 
 # Prompts
 
-A `reason` step uses a [Jinja2](https://jinja.palletsprojects.com/en/stable/templates/) template to build the user prompt that goes to the LLM. Prompt **files** live on disk under `PROMPTS_ROOT`; your **step** manifest points at a relative path (`prompt: triage.j2`). At saga **start**, the engine freezes the template (with static `{% include %}` inlined) onto the instance as `prompt_definition`. The worker renders that frozen string with resolved `with` bindings.
+A `reason` step uses a [Jinja2](https://jinja.palletsprojects.com/en/stable/templates/) template to build the user prompt that goes to the LLM. Prompt **files** live on disk under `PROMPTS_ROOT`; your **step** manifest points at a relative path (`prompt: triage.j2`). At **step deploy**, the engine interns the template (with static `{% include %}` inlined) into `catalog_artifacts` and pins `prompt_artifact_id` on the step definition. Saga start copies that pin onto the instance; the worker loads the interned string and renders it with resolved `with` bindings.
 
 Commit steps never use prompt files — they call one MCP tool with resolved `with` arguments. Compensation undo is a catalog commit step (not a saga prompt template) — see [Compensation](compensation.md).
 
@@ -60,15 +60,15 @@ For JSONPath syntax, resolution timing, and binding to prior step output, see [S
 
 ## Where prompt files live
 
-Prompt **refs** stay as paths on disk. At saga start the engine copies the resolved template text onto `frozen_steps` / the step row as `prompt_definition` (same freeze pattern as policy and compensation). Disk edits after start do not affect **running** instances:
+Prompt **refs** stay as readable paths. At step deploy the engine interns the resolved template into `catalog_artifacts` and stores `prompt_artifact_id` on the step body. Saga start copies the pin and `prompt` ref onto `frozen_steps` / the step row. Disk edits after deploy do not change an already deployed step version.
 
 | Consumer | When | What |
 |----------|------|------|
-| Engine | Step registration | Read file body; validate `{{ var }}` ⊆ step `inputs` keys |
-| Engine | Saga start / child spawn | Freeze template (+ static includes) into `prompt_definition` |
-| Worker | Step execution | Render frozen `prompt_definition` with resolved bindings |
+| Engine | Step registration | Read file body; validate `{{ var }}` ⊆ step `inputs` keys; intern template |
+| Engine | Saga start / child spawn | Copy `prompt_artifact_id` and `prompt` ref from the catalog step |
+| Worker | Step execution | Load interned prompt by pin; render with resolved bindings |
 
-The **engine** needs `PROMPTS_ROOT` at register and start. In Compose, `./config/prompts` mounts at `/app/prompts` on the engine — leave `PROMPTS_ROOT` unset in `.env` so container paths win. On the host CLI, export `PROMPTS_ROOT=./config/prompts`. See [Manifests and artifacts](overview.md) and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots).
+The **engine** needs `PROMPTS_ROOT` at **step deploy**. Saga start does not read disk. In Compose, `./config/prompts` mounts at `/app/prompts` on the engine — leave `PROMPTS_ROOT` unset in `.env` so container paths win. On the host CLI, export `PROMPTS_ROOT=./config/prompts`. See [Manifests and artifacts](overview.md) and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots).
 
 When `PROMPTS_ROOT` is set, the engine fails fast at startup if the path is not a readable directory.
 
@@ -138,14 +138,14 @@ Owner: {{ user.email }} ({{ user.name }})
 
 The worker renders the prompt when the step runs — not when you deploy the saga.
 
-1. Read the start-frozen `prompt_definition` from the step row (already includes static `{% include %}` text).
+1. Load the interned prompt from `catalog_artifacts` via the step row `prompt_artifact_id` (already includes static `{% include %}` text).
 2. Render that template with resolved `with` values + `allowed_tools`.
 3. Send the worker manifest's **`system_prompt`** as the system message.
 4. Send the **rendered step prompt** (the Jinja output from step 2) as the human message. String templates (Jinja / inline) are sent as **plain text**. Structured dict/list prompt inputs are JSON-encoded so the model still receives a parseable object.
 
-Editing prompt files on disk does **not** change already-started saga instances — they keep the freeze from start. New starts pick up the current files (after you redeploy the step if registration validation must see new `{{ variables }}`). Registration already validated variable names against step `inputs`.
+Editing prompt files on disk does **not** change an already deployed step version or a running saga. Redeploy a new step version so intern can pin the new template. Registration already validated variable names against step `inputs`.
 
-If you add new `{{ variables }}`, update the step's `inputs` / saga `with` and bump the **step** `version` (append-only), then update saga `use:` pins. Prefer a new saga `version` in production when composition changes so new runs pick up the contract and **running sagas** keep the freeze they started with. See [Manifests and artifacts → Deploy and identity](overview.md#deploy-and-identity).
+If you add new `{{ variables }}`, update the step's `inputs` / saga `with` and bump the **step** `version` (append-only), then update saga `use:` pins. Prefer a new saga `version` in production when composition changes so new runs pick up the contract and **running sagas** keep the pins they started with. See [Manifests and artifacts → Deploy and identity](overview.md#deploy-and-identity).
 
 For Jinja syntax (conditionals, loops, filters), see the [Jinja template designer docs](https://jinja.palletsprojects.com/en/stable/templates/).
 
@@ -178,7 +178,7 @@ The full GitHub demo template documents the **`react`** `_submit` JSON contract 
 
 ## Includes (`{% include %}`)
 
-File prompts under `PROMPTS_ROOT` support Jinja [`{% include %}`](https://jinja.palletsprojects.com/en/stable/templates/#include). At saga **start**, the engine inlines **bare** static string includes (`{% include 'partial.j2' %}`) into `prompt_definition` via the Jinja lexer/AST — includes inside `{# comments #}` and `{% raw %}` are left intact. Dynamic includes and modifiers (`ignore missing`, `with context`, `without context`) are rejected at freeze. Partials must stay under the same root — absolute paths and `..` segments are rejected. Include cycles fail freeze.
+File prompts under `PROMPTS_ROOT` support Jinja [`{% include %}`](https://jinja.palletsprojects.com/en/stable/templates/#include). At **step deploy**, the engine inlines **bare** static string includes (`{% include 'partial.j2' %}`) into the interned prompt via the Jinja lexer/AST — includes inside `{# comments #}` and `{% raw %}` are left intact. Dynamic includes and modifiers (`ignore missing`, `with context`, `without context`) are rejected at intern. Partials must stay under the same root — absolute paths and `..` segments are rejected. Include cycles fail intern.
 
 Rendering at execute time uses Jinja’s [`SandboxedEnvironment`](https://jinja.palletsprojects.com/en/stable/api/#jinja2.sandbox.SandboxedEnvironment) on the frozen string (no disk loader): attribute escapes / SSTI-style constructs are blocked, and built-in helpers that expose object graphs (`cycler`, `joiner`, `namespace`, `lipsum`) are removed. Keep templates to variables, filters, conditionals, loops, and static includes.
 
@@ -194,7 +194,7 @@ Summarize the claim for {{ claim_id }}.
 Standing profile: {{ profile_summary }}
 ```
 
-Inline / `with` string templates still use a string Jinja loader and do **not** resolve includes — only prompt **files** under `PROMPTS_ROOT` are expanded at start freeze. Both paths share the same sandbox.
+Inline / `with` string templates still use a string Jinja loader and do **not** resolve includes — only prompt **files** under `PROMPTS_ROOT` are expanded at deploy intern. Both paths share the same sandbox.
 
 ## The `noop` prompt
 
@@ -205,7 +205,7 @@ The minimal saga uses a one-line smoke-test template to verify engine registrati
 | Symptom | Likely fix |
 |---------|------------|
 | Registration 400: prompt file not found | Engine `PROMPTS_ROOT` or mount; see [Troubleshooting](../../getting-started/troubleshooting.md) |
-| Start fails: `prompts_root is not configured` / freeze error | Set/mount `PROMPTS_ROOT` on the **engine** before saga start |
+| Step deploy fails: `prompts_root is not configured` / intern error | Set/mount `PROMPTS_ROOT` on the **engine** before step deploy |
 | Step fails: `Jinja render failed` | Missing `with` key or wrong type at schedule time (often a JSONPath to a step that has not completed) |
 | Step fails: `Jinja render blocked unsafe construct` | Template used a sandboxed-forbidden attribute or helper; remove SSTI-style / introspection syntax |
 | Agent ignores tools | Check `tools.allow` on the step and worker MCP config — not the prompt file alone |

@@ -59,7 +59,7 @@ class Settings(BaseSettings):
         validation_alias="PROMPTS_ROOT",
         description=(
             "Base directory for reason-step Jinja templates; required on the engine "
-            "when steps set prompt (register + saga-start freeze into prompt_definition)."
+            "when steps set prompt (register intern into catalog_artifacts)."
         ),
     )
 
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
         description=(
             "Base directory for worker-scoped skill markdown files "
             "(SKILLS_ROOT/<worker_name>/<skill_id>.md); required on the engine "
-            "when steps use skills.allow (register + saga-start freeze)."
+            "when steps use skills.allow (register intern)."
         ),
     )
 
@@ -96,7 +96,7 @@ class Settings(BaseSettings):
         validation_alias="POLICIES_ROOT",
         description=(
             "Base directory for policy YAML files (CEL); required on the engine "
-            "when a step sets policy (register + saga-start freeze)."
+            "when a step sets policy (register intern)."
         ),
     )
     schemas_root: str | None = Field(
@@ -104,7 +104,7 @@ class Settings(BaseSettings):
         validation_alias="SCHEMAS_ROOT",
         description=(
             "Base directory for step output_schema JSON files; required on the engine "
-            "when a step sets output_schema (register + saga-start freeze)."
+            "when a step sets output_schema (register intern)."
         ),
     )
     env: str = Field(

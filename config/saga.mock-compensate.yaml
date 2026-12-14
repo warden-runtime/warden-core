@@ -1,0 +1,18 @@
+# Mock compensation demo — greet succeeds, policy deny fails, LIFO undo completes.
+# Requires: worker.mock-mcp.yaml, step.mock-undo-ack.yaml, step.mock-greet-undo.yaml, step.mock-policy-deny.yaml
+kind: saga
+name: mock-compensate-saga
+namespace: default
+version: "0.1.0"
+description: Greet with undo pin, then fail always-deny so compensation can finish as COMPENSATED.
+steps:
+  - id: greet
+    use: mock-greet-undo
+    version: "0.1.0"
+    with:
+      name:
+        from: $.input.name
+  - id: deny
+    use: mock-policy-deny
+    version: "0.1.0"
+    with: {}

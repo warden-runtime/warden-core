@@ -42,7 +42,7 @@ FROZEN_SAGA_COLUMNS = {
 }  # fmt: skip
 # A realistic-looking blueprint, so a stray read would be visible in size, not just in SQL.
 BLUEPRINT = [
-    {"id": f"step_{i}", "kind": "reason", "prompt_definition": "You are careful. " * 200}
+    {"id": f"step_{i}", "kind": "reason", "prompt": "careful.j2", "prompt_artifact_id": "0" * 32}
     for i in range(4)
 ]
 
@@ -429,8 +429,9 @@ async def test_join_completion_cost_is_independent_of_child_count(sql_recorder):
 # --- operator recovery: no blueprint reads, no whole-row writes ------------------------------
 
 FROZEN_STEP_COLUMNS = {
-    "prompt_definition", "skills_definition", "policy_definition", "input_ports", "tools_allow",
-    "tools_bind", "resources_allow", "skills_allow", "parameters_spec", "output_schema",
+    "prompt_artifact_id", "skills_artifact_ids", "policy_artifact_id", "input_ports", "tools_allow",
+    "tools_bind", "resources_allow", "skills_allow", "parameters_spec", "output_schema_artifact_id",
+    "output_schema_ref",
     "compensation_definition", "compensation_definition_name", "compensation_definition_version",
     "facts_extractors", "when_cel", "prompt_ref", "step_kind",
     "worker", "worker_version", "step_id", "step_name", "forward_seq", "order_index",

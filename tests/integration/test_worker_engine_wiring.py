@@ -195,11 +195,13 @@ async def _seed_integration_step_catalog(*, with_compensation: bool = False) -> 
             namespace="default", name=name, version="1.0.0"
         ).first()
         if existing is None:
+            from tests.factories import pin_catalog_step_body
+
             await StepDefinition.create(
                 namespace="default",
                 name=name,
                 version="1.0.0",
-                body=body,
+                body=await pin_catalog_step_body(body),
                 is_active=True,
             )
 

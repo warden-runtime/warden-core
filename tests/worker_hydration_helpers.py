@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from common.catalog_artifacts import intern_artifact
 from common.models import SagaInstance, SagaStatus, SagaStepInstance, StepStatus
 
 
@@ -30,6 +31,24 @@ async def seed_forward_step(
         status=SagaStatus.RUNNING,
         context={"input": {}, "steps": {}},
     )
+    prompt_id = None
+    schema_id = None
+    schema_ref = None
+    if step_kind == "reason" and prompt_definition:
+        prompt_id = await intern_artifact(
+            namespace=namespace,
+            kind="prompt",
+            ref=prompt_ref or "p.j2",
+            body=prompt_definition,
+        )
+    if output_schema is not None:
+        schema_ref = "test-output.json"
+        schema_id = await intern_artifact(
+            namespace=namespace,
+            kind="schema",
+            ref=schema_ref,
+            body=output_schema,
+        )
     step = await SagaStepInstance.create(
         span_id=step_span_id,
         saga_trace_id=saga_trace_id,
@@ -51,8 +70,9 @@ async def seed_forward_step(
         parameters_spec={},
         resolved_arguments={},
         prompt_ref=prompt_ref,
-        prompt_definition=prompt_definition if step_kind == "reason" else None,
-        output_schema=output_schema,
+        prompt_artifact_id=prompt_id,
+        output_schema_ref=schema_ref,
+        output_schema_artifact_id=schema_id,
         output_payload=output_payload,
         error_details=error_details,
     )
@@ -77,6 +97,12 @@ async def seed_compensation_steps(
         status=SagaStatus.COMPENSATING,
         context={"input": {}, "steps": {}},
     )
+    prompt_id = await intern_artifact(
+        namespace=namespace,
+        kind="prompt",
+        ref="p.j2",
+        body="frozen prompt {{ name }}",
+    )
     forward = await SagaStepInstance.create(
         span_id=forward_span_id,
         saga_trace_id=saga_trace_id,
@@ -98,6 +124,7 @@ async def seed_compensation_steps(
         parameters_spec={},
         resolved_arguments={},
         prompt_ref="p.j2",
+        prompt_artifact_id=prompt_id,
         output_payload=forward_output,
         error_details={"error": "timeout"},
     )

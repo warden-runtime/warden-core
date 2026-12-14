@@ -1,0 +1,18 @@
+# Mock simple reason step that succeeds JSON output and passes always-allow.
+# Requires: worker.mock-mcp.yaml
+kind: step
+name: mock-policy-allow
+namespace: default
+version: "0.1.0"
+title: allow
+description: Structured mock output that passes the interned always-allow policy.
+inputs: {}
+step_kind: reason
+agent-adapter: simple
+worker: mock-mcp-worker
+worker_version: "0.1.0"
+prompt: noop.j2
+tools:
+  allow: []
+policy: always-allow.yaml
+timeout_seconds: 300

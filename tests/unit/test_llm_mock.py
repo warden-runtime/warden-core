@@ -8,6 +8,7 @@ import pytest
 from common.llm import ChatMessage, ToolCall
 from workers.llm.mock import (
     MockChatAdapter,
+    MockStructuredChatAdapter,
     _human_content_as_text,
     extract_name_from_messages,
 )
@@ -108,3 +109,28 @@ async def test_mock_adapter_summarize_turn2_calls_submit():
     response = await adapter.ainvoke(messages)
     assert response.tool_calls[0].name == "_submit"
     assert response.tool_calls[0].args["result"]["summary"] == "Greeting was: Hello, Ada!"
+
+
+@pytest.mark.asyncio
+async def test_mock_adapter_json_mode_returns_summary_object():
+    adapter = MockChatAdapter()
+    response = await adapter.ainvoke(
+        [
+            ChatMessage(
+                role="system",
+                content=(
+                    "You are a governed workflow agent.\n\n"
+                    "Respond with a single JSON object matching the required output schema."
+                ),
+            ),
+            ChatMessage(
+                role="human",
+                content="This is a minimal connectivity check.",
+            ),
+        ]
+    )
+    assert response.tool_calls == []
+    payload = json.loads(response.content)
+    assert payload == {"summary": "Mock model is reachable."}
+    bound = adapter.bind_json_schema({"type": "object"})
+    assert isinstance(bound, MockStructuredChatAdapter)

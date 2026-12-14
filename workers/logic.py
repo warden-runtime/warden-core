@@ -118,21 +118,22 @@ async def _prepare_compensation_command(
 
 
 async def _load_do_step_prompt(cmd: DoStepCommand, step: Any) -> str:
-    """Return frozen prompt text from the step row (no live PROMPTS_ROOT read)."""
-    frozen = getattr(step, "prompt_definition", None)
-    if isinstance(frozen, str) and frozen.strip():
-        return frozen
-    raise ValueError(
-        f"Step {cmd.step_span_id} has no prompt_definition; "
-        "cannot execute reason step without a start-frozen prompt template."
-    )
+    """Return interned prompt text from the step pin (no live PROMPTS_ROOT read)."""
+    from common.catalog_artifacts import load_prompt_template
+
+    try:
+        return await load_prompt_template(step)
+    except ValueError as e:
+        raise ValueError(
+            f"Step {cmd.step_span_id} has no interned prompt artifact; "
+            f"cannot execute reason step: {e}"
+        ) from e
 
 
-def _skills_definition_from_step(step: Any) -> list[dict[str, Any]]:
-    raw = getattr(step, "skills_definition", None)
-    if not isinstance(raw, list):
-        return []
-    return [entry for entry in raw if isinstance(entry, dict)]
+async def _skills_definition_from_step(step: Any) -> list[dict[str, Any]]:
+    from common.catalog_artifacts import load_skills_definitions
+
+    return await load_skills_definitions(step)
 
 
 def _facts_extractors_from_step(step: Any) -> list[dict[str, Any]]:
@@ -155,14 +156,19 @@ async def _prepare_forward_command(
     prompt_template: str | None = None
     if isinstance(cmd, DoStepCommand):
         prompt_template = await _load_do_step_prompt(cmd, step)
-    output_schema = step.output_schema if isinstance(step.output_schema, dict) else None
+    from common.catalog_artifacts import load_output_schema_for_step
+
+    output_schema = await load_output_schema_for_step(step)
     skill_wire = getattr(cmd, "skill_specs", None) if isinstance(cmd, DoStepCommand) else None
     skill_full = getattr(step, "skills_allow", None)
+    skills_definition = (
+        await _skills_definition_from_step(step) if isinstance(cmd, DoStepCommand) else []
+    )
     return _PreparedExecution(
         tool_specs=merge_tool_specs(cmd.tool_specs, step.tools_allow),
         resource_specs=merge_resource_specs(cmd.resource_specs, step.resources_allow),
         skill_specs=merge_skill_specs(skill_wire, skill_full),
-        skills_definition=_skills_definition_from_step(step),
+        skills_definition=skills_definition,
         output_schema=output_schema,
         prompt_template=prompt_template,
         step_output=None,

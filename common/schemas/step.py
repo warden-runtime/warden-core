@@ -71,7 +71,15 @@ class _StepBlueprintShared(BaseModel):
     compensation: CompensationPin | None = None
     timeout_seconds: int = 600
     output_schema: str | None = None
+    output_schema_artifact_id: str | None = Field(
+        default=None,
+        description="Catalog schema artifact pin stored at step deploy; omit in author YAML.",
+    )
     policy: str | None = None
+    policy_artifact_id: str | None = Field(
+        default=None,
+        description="Catalog policy artifact pin stored at step deploy; omit in author YAML.",
+    )
     hitl: bool = False
     hitl_max_retries: int | None = Field(default=None, ge=0)
     hitl_retry_guidance: str | None = Field(default=None, max_length=4096)
@@ -134,22 +142,36 @@ class _StepBlueprintShared(BaseModel):
                 for key, spec in self.inputs.items()
             },
         }
-        if self.compensation is not None:
-            data["compensation"] = self.compensation.model_dump(by_alias=True, exclude_none=True)
-        if self.output_schema is not None:
-            data["output_schema"] = self.output_schema
-        if self.policy is not None:
-            data["policy"] = self.policy
-        if self.hitl_max_retries is not None:
-            data["hitl_max_retries"] = self.hitl_max_retries
-        if self.hitl_retry_guidance is not None:
-            data["hitl_retry_guidance"] = self.hitl_retry_guidance
-        if self.resources is not None:
-            data["resources"] = self.resources.model_dump(by_alias=True, exclude_none=True)
+        data.update(self._optional_capability_fields())
         strategy = (
             self.on_failure.strategy if self.on_failure is not None else DEFAULT_ON_FAILURE_STRATEGY
         )
         data["on_failure"] = {"strategy": strategy}
+        return data
+
+    def _optional_capability_fields(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        optional = {
+            "compensation": (
+                self.compensation.model_dump(by_alias=True, exclude_none=True)
+                if self.compensation is not None
+                else None
+            ),
+            "output_schema": self.output_schema,
+            "output_schema_artifact_id": self.output_schema_artifact_id,
+            "policy": self.policy,
+            "policy_artifact_id": self.policy_artifact_id,
+            "hitl_max_retries": self.hitl_max_retries,
+            "hitl_retry_guidance": self.hitl_retry_guidance,
+            "resources": (
+                self.resources.model_dump(by_alias=True, exclude_none=True)
+                if self.resources is not None
+                else None
+            ),
+        }
+        for key, value in optional.items():
+            if value is not None:
+                data[key] = value
         return data
 
 
@@ -162,6 +184,14 @@ class ReasonStepBlueprint(_StepBlueprintShared):
 
     step_kind: Literal["reason"]
     prompt: str
+    prompt_artifact_id: str | None = Field(
+        default=None,
+        description="Catalog prompt artifact pin stored at step deploy; omit in author YAML.",
+    )
+    skills_artifact_ids: list[str] | None = Field(
+        default=None,
+        description="Catalog skill artifact pins stored at step deploy; omit in author YAML.",
+    )
     agent_adapter: AgentAdapterMode = Field(
         default=DEFAULT_AGENT_ADAPTER,
         alias="agent-adapter",
@@ -186,6 +216,10 @@ class ReasonStepBlueprint(_StepBlueprintShared):
         """Fields for a hydrated reason saga step (no id/with/when)."""
         data = self._shared_capability_dict(step_kind="reason")
         data["prompt"] = self.prompt
+        if self.prompt_artifact_id is not None:
+            data["prompt_artifact_id"] = self.prompt_artifact_id
+        if self.skills_artifact_ids is not None:
+            data["skills_artifact_ids"] = list(self.skills_artifact_ids)
         data["agent-adapter"] = self.agent_adapter
         data["max_turns"] = self.max_turns
         if self.max_step_tokens is not None:
