@@ -136,7 +136,7 @@ class DoCompensationCommand(BaseSagaMessage):
         min_length=16,
         max_length=16,
         pattern=r"^[a-f0-9]{16}$",
-        description="Span id of the forward step being compensated; worker hydrates output/context from DB.",
+        description="Span id of the forward step being compensated.",
     )
     original_input: dict[str, Any] = Field(default_factory=dict)
     tool_specs: list[dict[str, Any]] = Field(

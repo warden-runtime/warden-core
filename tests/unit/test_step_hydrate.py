@@ -311,3 +311,65 @@ def test_hydrate_applies_tighten_overrides():
 
     with pytest.raises(ValueError, match="cannot clear catalog hitl"):
         hydrate_step_ref(_ref(hitl=False), _reason_step_def(hitl=True))
+
+
+def test_hydrate_freezes_compensation_pin_and_undo_capability():
+    undo = _commit_step_def(
+        name="cancel-payment",
+        version="1.0.0",
+        title="Cancel payment",
+        inputs={"payment_id": {"required": True}},
+        tools={"allow": [{"name": "cancel_payment"}]},
+    )
+    forward = _commit_step_def(
+        compensation={
+            "use": "cancel-payment",
+            "version": "1.0.0",
+            "with": {"payment_id": {"from": "$.steps.post.output.data.payment_id"}},
+        }
+    )
+    ref = _ref(
+        id="post",
+        use="post-comment",
+        version="2.1.0",
+        **{"with": {"issue_number": {"value": 1}}},
+    )
+
+    def _resolve(name: str, version: str):
+        assert (name, version) == ("cancel-payment", "1.0.0")
+        return undo
+
+    step = hydrate_step_ref(ref, forward, resolve_step=_resolve)
+    assert step.compensation is not None
+    assert step.compensation.use == "cancel-payment"
+    assert step.compensation_definition is not None
+    assert step.compensation_definition["step_definition_name"] == "cancel-payment"
+    assert step.compensation_definition["tools"]["allow"][0]["name"] == "cancel_payment"
+    assert step.compensation_definition["with"]["payment_id"]["from"].startswith("$.steps.post")
+
+
+def test_hydrate_compensation_requires_resolve_step():
+    forward = _commit_step_def(
+        compensation={"use": "cancel-payment", "version": "1.0.0", "with": {}}
+    )
+    ref = _ref(
+        id="post",
+        use="post-comment",
+        version="2.1.0",
+        **{"with": {"issue_number": {"value": 1}}},
+    )
+    with pytest.raises(ValueError, match="catalog resolution"):
+        hydrate_step_ref(ref, forward)
+
+
+def test_hydrate_rejects_reason_undo_target():
+    undo = _reason_step_def(name="not-commit", inputs={})
+    forward = _commit_step_def(compensation={"use": "not-commit", "version": "1.0.0", "with": {}})
+    ref = _ref(
+        id="post",
+        use="post-comment",
+        version="2.1.0",
+        **{"with": {"issue_number": {"value": 1}}},
+    )
+    with pytest.raises(ValueError, match="must pin a commit step"):
+        hydrate_step_ref(ref, forward, resolve_step=lambda name, version: undo)

@@ -54,7 +54,15 @@ INTEGRATION_HITL_STEP = "integration-hitl-step"
 INTEGRATION_COMP_STEP = "integration-comp-step"
 
 
-def _plain_step_body(*, name: str, hitl: bool = False, compensation: str | None = None) -> dict:
+INTEGRATION_UNDO_STEP = "integration-undo-step"
+
+
+def _plain_step_body(
+    *,
+    name: str,
+    hitl: bool = False,
+    compensation: dict | None = None,
+) -> dict:
     from tests.factories import step_definition_body
 
     body = step_definition_body(
@@ -72,6 +80,23 @@ def _plain_step_body(*, name: str, hitl: bool = False, compensation: str | None 
     if compensation is not None:
         body["compensation"] = compensation
     return body
+
+
+def _undo_step_body() -> dict:
+    from tests.factories import step_definition_body
+
+    return step_definition_body(
+        name=INTEGRATION_UNDO_STEP,
+        step_kind="commit",
+        inputs={},
+        worker=INTEGRATION_WORKER,
+        worker_version=INTEGRATION_WORKER_VERSION,
+        tools={"allow": [{"name": "undo_tool"}]},
+        timeout_seconds=600,
+    )
+
+
+_UNDO_PIN = {"use": INTEGRATION_UNDO_STEP, "version": "1.0.0", "with": {}}
 
 
 def _use_ref(step_id: str, *, use: str, message: str, hitl: bool | None = None) -> dict:
@@ -133,7 +158,7 @@ HITL_ONE_STEP_SAGA_BODY = {
 }
 
 
-def compensating_two_step_saga_body(*, compensation_ref: str) -> dict:
+def compensating_two_step_saga_body() -> dict:
     return {
         "kind": "saga",
         "name": INTEGRATION_COMP_SAGA_NAME,
@@ -147,7 +172,7 @@ def compensating_two_step_saga_body(*, compensation_ref: str) -> dict:
     }
 
 
-def dirty_compensating_two_step_saga_body(*, compensation_ref: str) -> dict:
+def dirty_compensating_two_step_saga_body() -> dict:
     """Both steps carry compensation: dirty failure on step two undoes itself, then step one."""
     return {
         "kind": "saga",
@@ -162,7 +187,7 @@ def dirty_compensating_two_step_saga_body(*, compensation_ref: str) -> dict:
     }
 
 
-async def _seed_integration_step_catalog(*, compensation_ref: str | None = None) -> None:
+async def _seed_integration_step_catalog(*, with_compensation: bool = False) -> None:
     from common.models import StepDefinition
 
     async def _ensure(name: str, body: dict) -> None:
@@ -180,10 +205,11 @@ async def _seed_integration_step_catalog(*, compensation_ref: str | None = None)
 
     await _ensure(INTEGRATION_PLAIN_STEP, _plain_step_body(name=INTEGRATION_PLAIN_STEP))
     await _ensure(INTEGRATION_HITL_STEP, _plain_step_body(name=INTEGRATION_HITL_STEP, hitl=True))
-    if compensation_ref is not None:
+    if with_compensation:
+        await _ensure(INTEGRATION_UNDO_STEP, _undo_step_body())
         await _ensure(
             INTEGRATION_COMP_STEP,
-            _plain_step_body(name=INTEGRATION_COMP_STEP, compensation=compensation_ref),
+            _plain_step_body(name=INTEGRATION_COMP_STEP, compensation=_UNDO_PIN),
         )
 
 
@@ -387,20 +413,14 @@ async def compensating_two_step_saga_definition(
     from common.config import get_settings
     from common.models import SagaDefinition
 
-    (tmp_path / "undo.yaml").write_text(
-        "worker: integration-worker\nworker_version: 1.0.0\nwith: {}\n"
-        "tools:\n  allow:\n    - name: undo_tool\n",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("SCHEMAS_ROOT", str(tmp_path))
-    monkeypatch.setenv("COMPENSATIONS_ROOT", str(tmp_path))
     get_settings.cache_clear()
-    await _seed_integration_step_catalog(compensation_ref="undo.yaml")
+    await _seed_integration_step_catalog(with_compensation=True)
     await SagaDefinition.create(
         namespace="default",
         name=INTEGRATION_COMP_SAGA_NAME,
         version=INTEGRATION_COMP_SAGA_VERSION,
-        body=compensating_two_step_saga_body(compensation_ref="undo.yaml"),
+        body=compensating_two_step_saga_body(),
     )
     yield
     get_settings.cache_clear()
@@ -428,20 +448,14 @@ async def dirty_compensating_two_step_saga_definition(
     from common.config import get_settings
     from common.models import SagaDefinition
 
-    (tmp_path / "undo.yaml").write_text(
-        "worker: integration-worker\nworker_version: 1.0.0\nwith: {}\n"
-        "tools:\n  allow:\n    - name: undo_tool\n",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("SCHEMAS_ROOT", str(tmp_path))
-    monkeypatch.setenv("COMPENSATIONS_ROOT", str(tmp_path))
     get_settings.cache_clear()
-    await _seed_integration_step_catalog(compensation_ref="undo.yaml")
+    await _seed_integration_step_catalog(with_compensation=True)
     await SagaDefinition.create(
         namespace="default",
         name=INTEGRATION_DIRTY_COMP_SAGA_NAME,
         version=INTEGRATION_DIRTY_COMP_SAGA_VERSION,
-        body=dirty_compensating_two_step_saga_body(compensation_ref="undo.yaml"),
+        body=dirty_compensating_two_step_saga_body(),
     )
     yield
     get_settings.cache_clear()

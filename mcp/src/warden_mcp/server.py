@@ -21,8 +21,9 @@ mcp = FastMCP(
     "warden",
     instructions=(
         "Control the Warden durable saga runtime via its engine HTTP API. "
-        "Catalog deploy order is workers → steps → sagas (kind: step is a first-class "
-        "capability; sagas compose with use:/version). Call warden_ready before "
+        "Catalog deploy order is workers → undo commit steps → forward steps → sagas "
+        "(kind: step is a first-class capability; sagas compose with use:/version). "
+        "Call warden_ready before "
         "deploy/start. Mutating saga operations enqueue work asynchronously (HTTP 202); "
         "poll saga/runtime-step endpoints until terminal status or AWAITING_HUMAN. "
         "warden_list_step_definitions is the catalog; warden_list_saga_steps is runtime."

@@ -14,7 +14,7 @@ Copy `.env.example` to `.env` at the repo root and set the variables in the tabl
 
 Warden splits work across processes that may not share the same filesystem view. Under `make up`, engine and worker run in containers while you typically run the CLI on the host.
 
-**Rule of thumb:** The **CLI** needs access to **manifest YAML** (paths you pass to `warden deploy -f …`). The **engine** needs access to **prompts, policies, schemas, skills, and compensations** via `*_ROOT` inside its process environment for register and saga-start freeze—not your host `./config/...` paths unless Compose mounts those files at the container roots below. Workers execute from frozen embeds and do not need those roots at runtime.
+**Rule of thumb:** The **CLI** needs access to **manifest YAML** (paths you pass to `warden deploy -f …`). The **engine** needs access to **prompts, policies, schemas, and skills** via `*_ROOT` inside its process environment for register and saga-start freeze—not your host `./config/...` paths unless Compose mounts those files at the container roots below. Workers execute from frozen embeds and do not need those roots at runtime.
 
 ### Dev stack (`make up`)
 
@@ -29,7 +29,6 @@ Engine and worker run in containers; you run `warden` on the host.
 | `SKILLS_ROOT` | **Leave unset** in `.env` | `/app/skills` (engine) |
 | `POLICIES_ROOT` | **Leave unset** in `.env` | `/app/policies` |
 | `SCHEMAS_ROOT` | **Leave unset** in `.env` | `/app/schemas` |
-| `COMPENSATIONS_ROOT` | **Leave unset** in `.env` | `/app/compensations` |
 
 Compose mounts your repo's `./config/` tree into the **engine** container. The host path and container path are different names for the same files:
 
@@ -39,13 +38,12 @@ Compose mounts your repo's `./config/` tree into the **engine** container. The h
 | `./config/skills/` | `/app/skills` | engine (register + start freeze) |
 | `./config/policies/` | `/app/policies` | engine |
 | `./config/schemas/` | `/app/schemas` | engine |
-| `./config/compensations/` | `/app/compensations` | engine |
 
 :::warning[Do not mix host paths into `.env` for Compose]
-If you set `PROMPTS_ROOT=./config/prompts` in `.env`, Compose injects that value into containers via `env_file` — but `./config/prompts` does not exist *inside* the container filesystem. The compose file already sets `PROMPTS_ROOT=/app/prompts` (and the other `*_ROOT`s) on the **engine** and mounts `./config/…` there. **Leave `PROMPTS_ROOT`, `SKILLS_ROOT`, `POLICIES_ROOT`, `SCHEMAS_ROOT`, and `COMPENSATIONS_ROOT` unset in `.env` for standard `make up` workflows** so the engine uses those compose-defined paths instead of a host-relative path that does not resolve inside the image.
+If you set `PROMPTS_ROOT=./config/prompts` in `.env`, Compose injects that value into containers via `env_file` — but `./config/prompts` does not exist *inside* the container filesystem. The compose file already sets `PROMPTS_ROOT=/app/prompts` (and the other `*_ROOT`s) on the **engine** and mounts `./config/…` there. **Leave `PROMPTS_ROOT`, `SKILLS_ROOT`, `POLICIES_ROOT`, and `SCHEMAS_ROOT` unset in `.env` for standard `make up` workflows** so the engine uses those compose-defined paths instead of a host-relative path that does not resolve inside the image.
 :::
 
-`warden deploy -f config/saga.minimal.yaml` reads YAML from your host working tree. After deploy, manifest bodies live in Postgres; prompt, policy, schema, and compensation **files** stay on disk and must be visible at the container `*_ROOT` paths above.
+`warden deploy -f config/saga.minimal.yaml` reads YAML from your host working tree. After deploy, manifest bodies live in Postgres; prompt, policy, schema, and skill **files** stay on disk and must be visible at the container `*_ROOT` paths above. Compensation is a catalog commit-step pin, not a disk file.
 
 ### Minimal template (`docker-compose.example.yml`)
 
@@ -61,7 +59,6 @@ Same host `DB_URL`, in-compose `postgres:5432`, and container `*_ROOT` paths as 
 | `SKILLS_ROOT` | leave unset in `.env` | `/app/skills` (engine) |
 | `POLICIES_ROOT` | leave unset in `.env` | `/app/policies` |
 | `SCHEMAS_ROOT` | leave unset in `.env` | `/app/schemas` |
-| `COMPENSATIONS_ROOT` | leave unset in `.env` | `/app/compensations` |
 | `ENGINE_URL` | `http://127.0.0.1:8000` (host CLI + control-plane MCP) | not set |
 
 ### Database (Compose)
@@ -223,7 +220,7 @@ After changing `.env` or Compose networking, restart the worker (`docker compose
 
 ## Disk artifact roots
 
-Worker and saga **manifest YAML** is stored in Postgres when you `warden deploy`. Prompts, policies, output schemas, skills, and compensation files stay on disk as authoring artifacts. Deploy link-checks paths; saga **start** (and child spawn) freezes policy CEL, compensation blocks, `output_schema` JSON, Jinja prompts (static includes inlined), and skill payloads onto the instance. Runtime gates, materialize, and workers use those embeds:
+Worker, step, and saga **manifest YAML** is stored in Postgres when you `warden deploy`. Prompts, policies, output schemas, and skills stay on disk as authoring artifacts. Deploy link-checks those paths and compensation pins; saga **start** (and child spawn) freezes policy CEL, the hydrated undo commit capability, `output_schema` JSON, Jinja prompts (static includes inlined), and skill payloads onto the instance. Runtime gates, materialize, and workers use those embeds:
 
 | Variable | Resolves | Consumer |
 |----------|----------|----------|
@@ -231,11 +228,10 @@ Worker and saga **manifest YAML** is stored in Postgres when you `warden deploy`
 | `SKILLS_ROOT` | `skills.allow: [{name: triage}]` → `{root}/<worker>/triage.md` | engine (register + saga start freeze) |
 | `POLICIES_ROOT` | `policy: gate.yaml` → `{root}/gate.yaml` | engine (register + saga start freeze) |
 | `SCHEMAS_ROOT` | `output_schema: triage.json` → `{root}/triage.json` | engine (register + saga start freeze) |
-| `COMPENSATIONS_ROOT` | `compensation: disburse_undo.yaml` → `{root}/disburse_undo.yaml` | engine (register + saga start freeze) |
 
 Each value is a path relative to the root — subdirectories are allowed (e.g. `policy: teams/marketing/gate.yaml`). Use paths **with file extensions**.
 
-Repo defaults under `./config/` are `prompts`, `skills`, `policies`, `schemas`, and `compensations`.
+Repo defaults under `./config/` are `prompts`, `skills`, `policies`, and `schemas`.
 
 ## Worker tuning
 

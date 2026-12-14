@@ -7,6 +7,7 @@ from common.models import StepStatus
 def _forward_stub(**kwargs):
     stub = MagicMock()
     stub.compensation_definition = kwargs.get("compensation_definition")
+    stub.compensation_definition_name = kwargs.get("compensation_definition_name")
     stub.status = kwargs.get("status", StepStatus.COMPLETED)
     stub.step_kind = kwargs.get("step_kind", "reason")
     return stub
@@ -20,6 +21,17 @@ def test_forward_step_has_compensation_true_when_declared() -> None:
     assert (
         forward_step_has_compensation(
             _forward_stub(compensation_definition={"worker": "w", "worker_version": "1"})
+        )
+        is True
+    )
+
+
+def test_forward_step_has_compensation_true_when_pin_set() -> None:
+    assert (
+        forward_step_has_compensation(
+            _forward_stub(
+                compensation_definition=None, compensation_definition_name="cancel-payment"
+            )
         )
         is True
     )

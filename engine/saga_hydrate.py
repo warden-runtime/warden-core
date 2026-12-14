@@ -15,7 +15,7 @@ from common.manifest_validation import manifest_validation_error
 from common.models import StepDefinition
 from common.policy.loader import load_policy_artifact
 from common.prompts import freeze_prompt_definition
-from common.saga_assets import load_compensation_definition, load_output_schema
+from common.saga_assets import load_output_schema
 from common.schemas.saga import (
     CommitSagaStep,
     ExecutableSagaStep,
@@ -107,25 +107,17 @@ async def _embed_resolved_assets_on_step_dict(
     *,
     step_dict: dict[str, Any],
     step: ExecutableSagaStep,
-    compensations_root: str | None,
     policies_root: str | None,
     schemas_root: str | None,
     prompts_root: str | None,
     skills_root: str | None,
 ) -> None:
-    """Freeze compensation, policy, schema, prompt, and skills onto one step dict."""
+    """Freeze policy, schema, prompt, and skills onto one step dict."""
     if isinstance(step, (SpawnSagasStep, JoinSagasStep)):
         return
     try:
         if not isinstance(step, (ReasonSagaStep, CommitSagaStep)):
             return
-
-        comp = await load_compensation_definition(
-            compensations_root=compensations_root,
-            ref=step.compensation,
-        )
-        if comp:
-            step_dict["compensation_definition"] = comp
 
         policy_ref = (step.policy or "").strip()
         if policy_ref:
@@ -250,7 +242,6 @@ async def embed_resolved_step_assets(
     *,
     blueprint: HydratedSagaBlueprint,
     body_payload: dict[str, Any],
-    compensations_root: str | None,
     policies_root: str | None,
     schemas_root: str | None,
     prompts_root: str | None = None,
@@ -290,7 +281,6 @@ async def embed_resolved_step_assets(
                 await _embed_resolved_assets_on_step_dict(
                     step_dict=nested,
                     step=body_step,
-                    compensations_root=compensations_root,
                     policies_root=policies_root,
                     schemas_root=schemas_root,
                     prompts_root=prompts_root,
@@ -300,7 +290,6 @@ async def embed_resolved_step_assets(
         await _embed_resolved_assets_on_step_dict(
             step_dict=step_dict,
             step=step,
-            compensations_root=compensations_root,
             policies_root=policies_root,
             schemas_root=schemas_root,
             prompts_root=prompts_root,
@@ -349,18 +338,46 @@ def _authoring_data_from_body(
     return authoring_data
 
 
-async def load_catalog_for_authoring(
+def _raise_catalog_step_errors(
     *,
-    authoring: SagaAuthoringBlueprint,
     namespace: str,
-) -> dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint]:
-    """Load active step blueprints for every ``use:`` ref in the authoring graph (one query)."""
-    loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint] = {}
+    missing: list[str],
+    inactive: list[str],
+    missing_prefix: str,
+    inactive_prefix: str,
+) -> None:
+    if missing:
+        label = sorted(set(missing))[0]
+        name, version = label.split("@", 1)
+        raise CatalogDefinitionNotFoundError(
+            kind="step",
+            namespace=namespace,
+            name=name,
+            version=version,
+            message=f"{missing_prefix}{sorted(set(missing))}",
+        )
+    if inactive:
+        label = sorted(set(inactive))[0]
+        name, version = label.split("@", 1)
+        raise InactiveCatalogDefinitionError(
+            kind="step",
+            namespace=namespace,
+            name=name,
+            version=version,
+            message=f"{inactive_prefix}{sorted(set(inactive))}",
+        )
+
+
+async def _ingest_catalog_step_refs(
+    *,
+    namespace: str,
+    step_refs: list[tuple[str, str]],
+    loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint],
+) -> tuple[list[str], list[str]]:
     missing: list[str] = []
     inactive: list[str] = []
-    refs = collect_authoring_step_refs(authoring)
-    rows = await _load_step_rows(namespace=namespace, refs=list(dict.fromkeys(refs)))
-    for step_name, step_version in refs:
+    rows = await _load_step_rows(namespace=namespace, refs=list(dict.fromkeys(step_refs)))
+    for step_name, step_version in step_refs:
         row = rows.get((step_name, step_version))
         if row is None:
             missing.append(f"{step_name}@{step_version}")
@@ -374,34 +391,83 @@ async def load_catalog_for_authoring(
             )
         except InactiveCatalogDefinitionError:
             inactive.append(f"{step_name}@{step_version}")
-    if missing:
-        label = sorted(set(missing))[0]
-        name, version = label.split("@", 1)
-        raise CatalogDefinitionNotFoundError(
-            kind="step",
-            namespace=namespace,
-            name=name,
-            version=version,
-            message=(
-                "This saga requires steps that are not registered. "
-                "Please register these step manifests first: "
-                f"{sorted(set(missing))}"
-            ),
-        )
-    if inactive:
-        label = sorted(set(inactive))[0]
-        name, version = label.split("@", 1)
-        raise InactiveCatalogDefinitionError(
-            kind="step",
-            namespace=namespace,
-            name=name,
-            version=version,
-            message=(
-                "This saga requires steps that are inactive. "
-                "Re-activate them or pin an active version: "
-                f"{sorted(set(inactive))}"
-            ),
-        )
+    return missing, inactive
+
+
+def _pending_compensation_refs(
+    loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint],
+    seen: set[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    pending: list[tuple[str, str]] = []
+    for blueprint in loaded.values():
+        pin = blueprint.compensation
+        if pin is None:
+            continue
+        key = (pin.use, pin.version)
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(key)
+    return pending
+
+
+def _assert_undo_targets_are_commit_steps(
+    loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint],
+    pending_comp: list[tuple[str, str]],
+) -> None:
+    for name, version in pending_comp:
+        undo = loaded.get((name, version))
+        if undo is not None and undo.step_kind != "commit":
+            raise ValueError(f"compensation step {name!r}@{version} must be a commit step")
+        if undo is not None and undo.compensation is not None:
+            raise ValueError(f"compensation step {name!r}@{version} must not declare compensation")
+
+
+async def load_catalog_for_authoring(
+    *,
+    authoring: SagaAuthoringBlueprint,
+    namespace: str,
+) -> dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint]:
+    """Load active step blueprints for saga ``use:`` refs and compensation undo pins."""
+    loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint] = {}
+    refs = collect_authoring_step_refs(authoring)
+    missing, inactive = await _ingest_catalog_step_refs(
+        namespace=namespace, step_refs=refs, loaded=loaded
+    )
+    _raise_catalog_step_errors(
+        namespace=namespace,
+        missing=missing,
+        inactive=inactive,
+        missing_prefix=(
+            "This saga requires steps that are not registered. "
+            "Please register these step manifests first: "
+        ),
+        inactive_prefix=(
+            "This saga requires steps that are inactive. "
+            "Re-activate them or pin an active version: "
+        ),
+    )
+
+    pending_comp = _pending_compensation_refs(loaded, set(refs))
+    if not pending_comp:
+        return loaded
+    missing, inactive = await _ingest_catalog_step_refs(
+        namespace=namespace, step_refs=pending_comp, loaded=loaded
+    )
+    _raise_catalog_step_errors(
+        namespace=namespace,
+        missing=missing,
+        inactive=inactive,
+        missing_prefix=(
+            "This saga requires compensation steps that are not registered. "
+            "Please register these step manifests first: "
+        ),
+        inactive_prefix=(
+            "This saga requires compensation steps that are inactive. "
+            "Re-activate them or pin an active version: "
+        ),
+    )
+    _assert_undo_targets_are_commit_steps(loaded, pending_comp)
     return loaded
 
 
@@ -412,7 +478,6 @@ async def hydrate_authoring_body_to_frozen_steps(
     name: str,
     version: str,
     description: str = "",
-    compensations_root: str | None,
     policies_root: str | None = None,
     schemas_root: str | None = None,
     prompts_root: str | None = None,
@@ -445,7 +510,6 @@ async def hydrate_authoring_body_to_frozen_steps(
     await embed_resolved_step_assets(
         blueprint=hydrated,
         body_payload=payload,
-        compensations_root=compensations_root,
         policies_root=policies_root,
         schemas_root=schemas_root,
         prompts_root=prompts_root,

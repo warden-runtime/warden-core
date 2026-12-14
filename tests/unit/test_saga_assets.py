@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
-from common.saga_assets import load_compensation_definition, load_output_schema
+from common.saga_assets import load_output_schema
 
 pytestmark = pytest.mark.asyncio
 
@@ -76,23 +75,3 @@ async def test_load_output_schema_allows_nullable_and_constraints(tmp_path: Path
     (tmp_path / "ok.json").write_text(json.dumps(schema), encoding="utf-8")
     loaded = await load_output_schema(schemas_root=str(tmp_path), ref="ok.json")
     assert loaded == schema
-
-
-async def test_load_compensation_requires_root_when_ref_set(tmp_path: Path) -> None:
-    (tmp_path / "c.yaml").write_text('worker: w1\nworker_version: "1.0.0"\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="COMPENSATIONS_ROOT"):
-        await load_compensation_definition(compensations_root=None, ref="c.yaml")
-
-
-async def test_load_compensation_yaml_round_trip(tmp_path: Path) -> None:
-    body = {
-        "worker": "w1",
-        "worker_version": "1.0.0",
-        "with": {"x": {"from": "$.input.x"}},
-        "tools": {"allow": [{"name": "t1"}]},
-    }
-    (tmp_path / "c.yaml").write_text(yaml.dump(body), encoding="utf-8")
-    loaded = await load_compensation_definition(compensations_root=str(tmp_path), ref="c.yaml")
-    assert loaded["worker"] == "w1"
-    assert "with" in loaded
-    assert loaded["tools"]["allow"][0]["name"] == "t1"

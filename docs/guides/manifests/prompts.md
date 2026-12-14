@@ -8,7 +8,7 @@ pagination_next: guides/manifests/mcp-and-tools
 
 A `reason` step uses a [Jinja2](https://jinja.palletsprojects.com/en/stable/templates/) template to build the user prompt that goes to the LLM. Prompt **files** live on disk under `PROMPTS_ROOT`; your **step** manifest points at a relative path (`prompt: triage.j2`). At saga **start**, the engine freezes the template (with static `{% include %}` inlined) onto the instance as `prompt_definition`. The worker renders that frozen string with resolved `with` bindings.
 
-Commit steps never use prompt files — they call one MCP tool with resolved `with` arguments. Compensation undo steps use YAML under `COMPENSATIONS_ROOT` (not saga prompt templates) — see [Compensation](compensation.md).
+Commit steps never use prompt files — they call one MCP tool with resolved `with` arguments. Compensation undo is a catalog commit step (not a saga prompt template) — see [Compensation](compensation.md).
 
 For how `with` bindings work, see [Saga manifests → Bindings](saga-manifests.md#bindings-with) and [Step manifests](step-manifests.md).
 

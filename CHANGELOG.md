@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Breaking
+
+- Forward step `compensation` is a catalog pin (`use`, `version`, `with`) to a commit step in the same namespace. String paths (`compensation: foo.yaml`), disk compensation documents, and `COMPENSATIONS_ROOT` are rejected. Deploy order is workers, undo commit steps, forward steps, then sagas. Migration `019_compensation_step_pins.sql` adds `compensation_definition_name` / `compensation_definition_version` on `saga_step_instances`. Drain or stop in-flight sagas, apply the migration, convert compensation YAML into commit-step manifests, redeploy, then start new runs. Undo rows are materialized as commit steps; the worker runs resolved arguments on the existing `run_commit` path.
+
 ### Added
 
 - ``ENGINE_MAX_IN_FLIGHT`` (default ``4``): the engine ingests events of different sagas concurrently instead of one event at a time across the whole deployment. The ``engine-events`` consumer claims a row only when no earlier row of the same saga is pending or in progress, so each saga's events are still applied one at a time in ``created_at`` order (also across engine replicas). Engine and worker warn at startup when the DB pool (``?maxsize=`` on ``DB_URL``, Tortoise default 5) is too small for the configured in-flight limit.

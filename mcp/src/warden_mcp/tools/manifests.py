@@ -28,8 +28,9 @@ def register(mcp: FastMCP) -> None:
         Set dry_run=true to validate and link-check without persisting
         (POST /v1/manifests?dry_run=true).
 
-        Deploy order for first-class steps: workers → steps → sagas. Saga manifests
-        compose catalog steps via use:/version; deploy referenced workers and steps first.
+        Deploy order for first-class steps: workers → undo commit steps → forward steps
+        → sagas. Saga manifests compose catalog steps via use:/version; deploy
+        referenced workers and steps first.
         """
         if not yaml_content or not yaml_content.strip():
             return tool_validation_error("Provide non-empty yaml_content.")

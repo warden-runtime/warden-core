@@ -115,7 +115,7 @@ For Streamable HTTP instead:
 
 **Catalog vs runtime:** `*_step_definitions` tools inspect reusable `kind: step` manifests. `warden_list_saga_steps` / `warden_get_step_detail` inspect instances on a running saga.
 
-**Deploy order:** workers → steps → sagas. Saga YAMLs compose catalog steps with `use:` / `version`; deploy referenced workers and steps first. Pass `dry_run=true` on `warden_deploy_manifest` to validate/link-check without persisting (same as `warden deploy --dry-run`).
+**Deploy order:** workers → undo commit steps → forward steps → sagas. Saga YAMLs compose catalog steps with `use:` / `version`; deploy referenced workers, undo steps, and forward steps first. Pass `dry_run=true` on `warden_deploy_manifest` to validate/link-check without persisting (same as `warden deploy --dry-run`).
 
 Prefer `warden_ready` before deploy/start. Saga mutations return **202 Accepted** and enqueue work asynchronously; poll status (or `warden_wait_for_saga`). Manifest deploy remains **200** synchronous.
 

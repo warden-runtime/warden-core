@@ -44,6 +44,8 @@ REQUIRED_CORE_COLUMNS: dict[str, tuple[str, ...]] = {
         "prompt_definition",
         "skills_definition",
         "on_failure_strategy",
+        "compensation_definition_name",
+        "compensation_definition_version",
     ),
     "saga_instances": (
         "frozen_steps",

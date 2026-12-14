@@ -182,7 +182,8 @@ async def test_human_retry_loads_the_held_step_once(sql_recorder):
 FROZEN_STEP_COLUMNS = {
     "prompt_definition", "skills_definition", "policy_definition", "input_ports", "tools_allow",
     "tools_bind", "resources_allow", "skills_allow", "parameters_spec", "output_schema",
-    "compensation_definition", "facts_extractors", "when_cel", "prompt_ref", "step_kind",
+    "compensation_definition", "compensation_definition_name", "compensation_definition_version",
+    "facts_extractors", "when_cel", "prompt_ref", "step_kind",
     "worker", "worker_version", "step_id", "step_name", "forward_seq", "order_index",
 }  # fmt: skip
 FROZEN_SAGA_COLUMNS = {

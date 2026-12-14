@@ -13,6 +13,10 @@ from common.compensation import (
     compensation_tool_resource_specs,
     forward_eligible_for_compensation,
     forward_step_has_compensation,
+    undo_catalog_pin,
+    undo_max_turns,
+    undo_spec_from_forward,
+    undo_timeout_seconds,
 )
 from common.compensation_context import (
     compensation_parameter_context,
@@ -3182,7 +3186,7 @@ async def _schedule_compensation_for_forward(
     schedule_acc = EngineTimingAccumulator()
     schedule_acc.start("comp_schedule")
 
-    comp_def = forward.compensation_definition or {}
+    comp_def = undo_spec_from_forward(forward)
     with_spec = comp_def.get("with") or {}
     resolve_ctx = compensation_parameter_context(
         saga,
@@ -3197,7 +3201,10 @@ async def _schedule_compensation_for_forward(
         forward_worker_version=forward.worker_version,
     )
     comp_tool_specs, comp_resource_specs = compensation_tool_resource_specs(comp_def)
-    undo_max_turns = forward.max_turns
+    undo_name, undo_version = undo_catalog_pin(forward, comp_def)
+    undo_timeout = undo_timeout_seconds(comp_def, fallback=forward.timeout_seconds)
+    undo_turns = undo_max_turns(comp_def)
+    undo_input_ports = comp_def.get("inputs") if isinstance(comp_def.get("inputs"), dict) else {}
 
     try:
         command = DoCompensationCommand(
@@ -3281,21 +3288,27 @@ async def _schedule_compensation_for_forward(
         loop_id=forward.loop_id,
         iteration=forward.iteration,
         idempotency_key=cmd_idempotency_key,
-        timeout_seconds=forward.timeout_seconds,
-        max_turns=undo_max_turns,
+        timeout_seconds=undo_timeout,
+        max_turns=undo_turns,
         status=StepStatus.COMPENSATING,
         worker=comp_worker,
         worker_version=comp_worker_version,
-        step_kind=forward.step_kind,
+        step_kind="commit",
+        step_definition_name=undo_name,
+        step_definition_version=undo_version,
+        input_ports=undo_input_ports,
         tools_allow=comp_tool_specs,
+        tools_bind=[],
         resources_allow=comp_resource_specs,
         skills_allow=[],
-        parameters_spec={},
-        resolved_arguments={},
+        parameters_spec=with_spec if isinstance(with_spec, dict) else {},
+        resolved_arguments=resolved_comp_input if isinstance(resolved_comp_input, dict) else {},
         prompt_ref=None,
         output_payload=None,
         error_details=None,
         compensation_definition=forward.compensation_definition,
+        compensation_definition_name=undo_name,
+        compensation_definition_version=undo_version,
         output_schema=None,
         policy_name=None,
         pending_review_payload=None,

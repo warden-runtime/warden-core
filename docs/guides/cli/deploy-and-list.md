@@ -8,7 +8,7 @@ pagination_next: guides/cli/start-and-monitor
 
 Before you can start a saga, the engine must have your worker, step, and saga definitions registered. `warden deploy` validates each manifest and stores the result in Postgres — runtime credentials and MCP connectivity are checked later when steps actually run.
 
-This page covers `warden deploy` and `warden list definitions`. Deploy order is **workers → steps → sagas**: step manifests pin `(worker, worker_version)`; saga `use:` refs pin catalog steps. The engine rejects a deploy if a referenced row is missing.
+This page covers `warden deploy` and `warden list definitions`. Deploy order is **workers → undo commit steps → forward steps → sagas**: step manifests pin `(worker, worker_version)`; a forward step `compensation` pin targets a registered commit step; saga `use:` refs pin catalog steps. The engine rejects a deploy if a referenced row is missing.
 
 ## Deploy a manifest
 
@@ -34,7 +34,8 @@ On success, the CLI prints a confirmation message. **Sagas** may redeploy the sa
 
 - YAML structure and required fields
 - Worker references on step manifests; step `use:` + `version` on sagas
-- Prompt, policy, `output_schema`, and compensation file paths (policy CEL is compile-checked)
+- Prompt, policy, and `output_schema` file paths (policy CEL is compile-checked)
+- Compensation pins (`use` / `version` / `with`) against an active commit step
 - CEL expression syntax in `when` conditions
 - `with` keys against step `inputs` (required ports, unknown keys)
 - Tighten-only overrides (cannot widen catalog budgets / HITL)

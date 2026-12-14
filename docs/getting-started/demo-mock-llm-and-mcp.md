@@ -37,7 +37,7 @@ From the repo root with `ENGINE_URL` set. Run commands with `source .venv/bin/ac
 
 ### 1. Deploy the manifests
 
-Deploy workers → steps → sagas. Warden rejects the saga deploy if a referenced worker or step is not registered yet.
+Deploy workers → undo commit steps → forward steps → sagas. Warden rejects the saga deploy if a referenced worker or step is not registered yet.
 
 ```bash
 warden deploy -f config/worker.mock-mcp.yaml

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from common.schemas.saga import (
     CommitSagaStep,
+    CompensationPin,
     HydratedSagaBlueprint,
     JoinSagasStep,
     LoopAuthoringStep,
@@ -56,7 +57,43 @@ def validate_with_against_inputs(
     )
 
 
-def hydrate_step_ref(ref: SagaStepRef, step_def: StepBlueprint) -> ReasonSagaStep | CommitSagaStep:
+def _hydrate_compensation_pin(
+    *,
+    step_id: str,
+    pin: CompensationPin,
+    resolve_step: Callable[[str, str], StepBlueprint],
+) -> dict[str, Any]:
+    """Validate an undo pin and return the frozen commit capability plus ``with``."""
+    undo = resolve_step(pin.use, pin.version)
+    if undo.step_kind != "commit":
+        raise ValueError(
+            f"step {step_id!r} compensation {pin.use!r}@{pin.version} must pin a commit step"
+        )
+    if undo.compensation is not None:
+        raise ValueError(
+            f"step {step_id!r} compensation {pin.use!r}@{pin.version} must not declare compensation"
+        )
+    validate_with_against_inputs(
+        step_id=f"{step_id}.compensation",
+        with_spec=pin.with_spec,
+        inputs=undo.inputs,
+    )
+    capability = undo.to_capability_dict()
+    capability["with"] = {
+        key: spec.model_dump(by_alias=True, exclude_none=True)
+        for key, spec in pin.with_spec.items()
+    }
+    capability["step_definition_name"] = undo.name
+    capability["step_definition_version"] = undo.version
+    return capability
+
+
+def hydrate_step_ref(
+    ref: SagaStepRef,
+    step_def: StepBlueprint,
+    *,
+    resolve_step: Callable[[str, str], StepBlueprint] | None = None,
+) -> ReasonSagaStep | CommitSagaStep:
     """Merge a saga ``use:`` node with a step blueprint into a concrete executable step."""
     validate_with_against_inputs(
         step_id=ref.id,
@@ -81,6 +118,17 @@ def hydrate_step_ref(ref: SagaStepRef, step_def: StepBlueprint) -> ReasonSagaSte
     }
     if ref.when is not None:
         payload["when"] = ref.when.model_dump(by_alias=True, exclude_none=True)
+    if step_def.compensation is not None:
+        if resolve_step is None:
+            raise ValueError(
+                f"step {ref.id!r} compensation pin requires catalog resolution of the undo step"
+            )
+        payload["compensation"] = step_def.compensation.model_dump(by_alias=True, exclude_none=True)
+        payload["compensation_definition"] = _hydrate_compensation_pin(
+            step_id=ref.id,
+            pin=step_def.compensation,
+            resolve_step=resolve_step,
+        )
 
     if step_def.step_kind == "reason":
         return ReasonSagaStep.model_validate(payload)
@@ -93,10 +141,16 @@ def _hydrate_authoring_node(
     resolve_step: Callable[[str, str], StepBlueprint],
 ) -> Any:
     if isinstance(node, SagaStepRef):
-        return hydrate_step_ref(node, resolve_step(node.use, node.version))
+        return hydrate_step_ref(
+            node, resolve_step(node.use, node.version), resolve_step=resolve_step
+        )
     if isinstance(node, LoopAuthoringStep):
         body = [
-            hydrate_step_ref(body_ref, resolve_step(body_ref.use, body_ref.version))
+            hydrate_step_ref(
+                body_ref,
+                resolve_step(body_ref.use, body_ref.version),
+                resolve_step=resolve_step,
+            )
             for body_ref in node.steps
         ]
         return LoopSagaStep(

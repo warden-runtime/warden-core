@@ -270,7 +270,6 @@ steps:
             input={},
             idempotency_key=None,
             schemas_root=None,
-            compensations_root=None,
             prompts_root=settings.prompts_root,
             skills_root=settings.skills_root,
             parent_trace_id="a" * 32,

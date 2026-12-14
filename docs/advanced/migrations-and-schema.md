@@ -86,6 +86,8 @@ Core SQL in `db/migrations/` is designed to be **additive** where possible — n
 1. Apply pending SQL (`make migrate` or your pipeline equivalent).
 2. Roll out engine/worker versions that depend on new columns or tables.
 
+Breaking catalog changes that alter how in-flight sagas execute (for example compensation as catalog commit-step pins in `019_compensation_step_pins.sql`) need a drain first: stop starting new instances, let running sagas finish or cancel them, migrate, convert manifests, redeploy, then start new runs. There is no dual-read of the previous compensation YAML shape.
+
 :::info[Production migration policy]
 - Prefer **backward-compatible** DDL: new nullable columns, new tables, new indexes — avoid in-place renames of live columns under running code.
 - **Heavy DDL** on hot tables (`saga_step_instances`, `outbox_events`) can block writers. Schedule disruptive changes in a maintenance window — the kernel does not drain in-flight sagas automatically.

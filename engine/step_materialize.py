@@ -89,6 +89,19 @@ def _step_create_fields(
     loop_id_str = str(loop_id) if loop_id else None
     iteration_int = int(iteration) if iteration is not None else None
     compensation_definition = _frozen_dict_asset(step_model, clean, "compensation_definition")
+    pin = getattr(step_model, "compensation", None)
+    pin_name = None
+    pin_version = None
+    if pin is not None:
+        pin_name = getattr(pin, "use", None)
+        pin_version = getattr(pin, "version", None)
+    if not pin_name and isinstance(compensation_definition, dict):
+        raw_name = compensation_definition.get("step_definition_name")
+        raw_version = compensation_definition.get("step_definition_version")
+        pin_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else pin_name
+        pin_version = (
+            raw_version if isinstance(raw_version, str) and raw_version.strip() else pin_version
+        )
     output_schema = _frozen_dict_asset(step_model, clean, "output_schema_definition")
     skills_definition = _frozen_list_asset(clean, "skills_definition")
     prompt_definition = _frozen_str_asset(clean, "prompt_definition")
@@ -116,6 +129,8 @@ def _step_create_fields(
         "output_payload": None,
         "error_details": None,
         "compensation_definition": compensation_definition,
+        "compensation_definition_name": pin_name,
+        "compensation_definition_version": pin_version,
         "output_schema": output_schema,
         "hitl_retry_count": 0,
         "pending_review_payload": None,

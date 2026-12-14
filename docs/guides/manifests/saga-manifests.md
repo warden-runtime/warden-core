@@ -59,7 +59,7 @@ steps:
 | `when` | Optional CEL skip — see [Conditional branching](when-cel.md) |
 | Tighten-only overrides | Narrow catalog `timeout_seconds`, `max_turns`, HITL, token caps |
 
-Deploy **workers → steps → sagas**. See [Step manifests](step-manifests.md) for capability authoring and [Manifests and artifacts → Deploy order](overview.md#deploy-order-matters).
+Deploy **workers → undo commit steps → forward steps → sagas**. See [Step manifests](step-manifests.md) for capability authoring and [Manifests and artifacts → Deploy order](overview.md#deploy-order-matters).
 
 Even though individual steps can be skipped, paused, or failed by human reviews and conditional logic, the **hydrated** structure of your workflow stays stable: forward order, which worker handles which step, and the rule that commit steps handle exactly one tool call. The sections below document that runtime shape.
 

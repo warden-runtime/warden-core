@@ -1,82 +1,41 @@
-"""Sync unit tests for compensation definition validation (no asyncio)."""
+"""Compensation pin schema (forward step ``compensation: {use, version, with}``)."""
 
 import pytest
-from common.saga_assets import validate_compensation_definition_dict
+from common.schemas.saga import CompensationPin
+from common.schemas.step import parse_step_blueprint
 from pydantic import ValidationError
+from tests.factories import step_definition_body
 
 
-def _valid_compensation(**overrides: object) -> dict:
-    base: dict = {
-        "worker": "payments-worker",
-        "worker_version": "1.0.0",
-        "with": {},
-        "tools": {"allow": [{"name": "cancel_payment"}]},
-    }
-    base.update(overrides)
-    return base
+def test_compensation_pin_requires_use_and_version() -> None:
+    pin = CompensationPin.model_validate(
+        {"use": "cancel-payment", "version": "1.0.0", "with": {"id": {"value": "p1"}}}
+    )
+    assert pin.use == "cancel-payment"
+    assert pin.version == "1.0.0"
+    assert "id" in pin.with_spec
 
 
-def test_validate_compensation_definition_dict_rejects_missing_worker() -> None:
+def test_compensation_pin_rejects_blank_use() -> None:
     with pytest.raises(ValidationError):
-        validate_compensation_definition_dict({"with": {}, "tools": {"allow": [{"name": "undo"}]}})
+        CompensationPin.model_validate({"use": "  ", "version": "1.0.0"})
 
 
-def test_validate_compensation_accepts_exactly_one_tool() -> None:
-    out = validate_compensation_definition_dict(_valid_compensation())
-    assert out["tools"]["allow"] == [{"name": "cancel_payment"}]
-    assert "max_turns" not in out
-
-
-def test_validate_compensation_rejects_zero_tools() -> None:
-    with pytest.raises(ValidationError, match="exactly one tool"):
-        validate_compensation_definition_dict(_valid_compensation(tools={"allow": []}))
-
-
-def test_validate_compensation_rejects_multi_tool() -> None:
-    with pytest.raises(ValidationError, match="exactly one tool"):
-        validate_compensation_definition_dict(
-            _valid_compensation(tools={"allow": [{"name": "a"}, {"name": "b"}]})
+def test_step_blueprint_accepts_compensation_pin() -> None:
+    step = parse_step_blueprint(
+        step_definition_body(
+            step_kind="commit",
+            compensation={
+                "use": "cancel-payment",
+                "version": "1.0.0",
+                "with": {"payment_id": {"from": "$.input.payment_id"}},
+            },
         )
+    )
+    assert step.compensation is not None
+    assert step.compensation.use == "cancel-payment"
 
 
-def test_validate_compensation_rejects_missing_tools() -> None:
+def test_step_blueprint_rejects_compensation_yaml_path() -> None:
     with pytest.raises(ValidationError):
-        validate_compensation_definition_dict(
-            {
-                "worker": "payments-worker",
-                "worker_version": "1.0.0",
-                "with": {},
-            }
-        )
-
-
-def test_validate_compensation_rejects_max_turns() -> None:
-    with pytest.raises(ValidationError, match="max_turns"):
-        validate_compensation_definition_dict(_valid_compensation(max_turns=15))
-
-
-def test_validate_compensation_rejects_timeout_seconds() -> None:
-    with pytest.raises(ValidationError, match="timeout_seconds"):
-        validate_compensation_definition_dict(_valid_compensation(timeout_seconds=30))
-
-
-def test_validate_compensation_rejects_load_skill() -> None:
-    with pytest.raises(ValidationError, match="load_skill"):
-        validate_compensation_definition_dict(
-            _valid_compensation(tools={"allow": [{"name": "load_skill"}]})
-        )
-
-
-def test_validate_compensation_rejects_tools_bind() -> None:
-    with pytest.raises(ValidationError, match="tools.bind"):
-        validate_compensation_definition_dict(
-            _valid_compensation(
-                **{
-                    "with": {"container_id": {"value": "c1"}},
-                    "tools": {
-                        "bind": ["container_id"],
-                        "allow": [{"name": "cancel_payment"}],
-                    },
-                }
-            )
-        )
+        parse_step_blueprint(step_definition_body(compensation="disburse_undo.yaml"))

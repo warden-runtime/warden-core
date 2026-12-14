@@ -12,10 +12,7 @@ from common.models import SagaDefinition, StepDefinition, WorkerDefinition
 from common.plugins.registry import get_registry
 from common.policy.cel_eval import PolicyEvaluationError, compile_cel_program
 from common.policy.loader import load_policy_artifact
-from common.saga_assets import (
-    assert_output_schema_readable,
-    load_compensation_definition,
-)
+from common.saga_assets import assert_output_schema_readable
 from common.schemas.saga import (
     HydratedSagaBlueprint,
     JoinSagasStep,
@@ -32,7 +29,7 @@ from common.schemas.step import (
 )
 from common.schemas.worker import WorkerBlueprint
 from common.step_facts import validate_facts_extractors
-from common.step_hydrate import hydrate_authoring_blueprint
+from common.step_hydrate import hydrate_authoring_blueprint, validate_with_against_inputs
 from common.step_when import validate_when_cel_compile
 from common.worker_ref import WorkerIdentity, resolve_worker_from_compensation
 from pydantic import BaseModel, ValidationError
@@ -42,6 +39,7 @@ from tortoise.transactions import in_transaction
 
 from engine.saga_hydrate import (
     load_catalog_for_authoring,
+    load_step_blueprint,
 )
 from engine.utils import assert_reason_step_prompt
 
@@ -164,15 +162,34 @@ async def _validate_step_assets(
     )
 
 
-async def _validate_step_compensation(
-    *,
-    compensations_root: str | None,
-    step: SagaStep | ReasonStepBlueprint | CommitStepBlueprint,
-) -> dict[str, Any] | None:
-    return await load_compensation_definition(
-        compensations_root=compensations_root,
-        ref=step.compensation,
+async def _assert_compensation_pin_registered(
+    blueprint: ReasonStepBlueprint | CommitStepBlueprint,
+) -> None:
+    """Undo pin must target an active commit step whose worker is still registered."""
+    pin = blueprint.compensation
+    if pin is None:
+        return
+    undo = await load_step_blueprint(
+        namespace=blueprint.namespace,
+        name=pin.use,
+        version=pin.version,
     )
+    if undo.step_kind != "commit":
+        raise ValueError(
+            f"Step {blueprint.name!r}@{blueprint.version} compensation "
+            f"{pin.use!r}@{pin.version} must pin a commit step"
+        )
+    if undo.compensation is not None:
+        raise ValueError(
+            f"Step {blueprint.name!r}@{blueprint.version} compensation "
+            f"{pin.use!r}@{pin.version} must not declare compensation"
+        )
+    validate_with_against_inputs(
+        step_id=f"{blueprint.name}.compensation",
+        with_spec=pin.with_spec,
+        inputs=undo.inputs,
+    )
+    await _assert_step_worker_registered(undo)
 
 
 async def _validate_reason_prompt(
@@ -239,19 +256,15 @@ async def _validate_one_saga_step_at_registration(
     index: int | str,
     step: SagaStep,
     settings: Any,
-) -> dict[str, Any] | None:
+) -> None:
     step_label = f"Saga step {index} (id={step.id!r})"
     try:
         await _validate_step_assets(
             schemas_root=settings.schemas_root,
             step=step,
         )
-        comp_d = await _validate_step_compensation(
-            compensations_root=settings.compensations_root,
-            step=step,
-        )
     except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{step_label} output_schema or compensation is invalid: {e}") from e
+        raise ValueError(f"{step_label} output_schema is invalid: {e}") from e
     if isinstance(step, ReasonSagaStep):
         await _validate_reason_prompt(
             prompts_root=settings.prompts_root,
@@ -280,14 +293,13 @@ async def _validate_one_saga_step_at_registration(
             validate_facts_extractors(step.facts)
         except ValueError as e:
             raise ValueError(f"{step_label} facts extractors are invalid: {e}") from e
-    return comp_d
 
 
 async def _validate_step_blueprint_at_registration(
     *,
     blueprint: ReasonStepBlueprint | CommitStepBlueprint,
     settings: Any,
-) -> dict[str, Any] | None:
+) -> None:
     """Validate on-disk artifacts for a catalog step (commit invariants already on blueprint)."""
     label = f"Step {blueprint.name!r}@{blueprint.version}"
     try:
@@ -295,12 +307,8 @@ async def _validate_step_blueprint_at_registration(
             schemas_root=settings.schemas_root,
             step=blueprint,
         )
-        comp_d = await _validate_step_compensation(
-            compensations_root=settings.compensations_root,
-            step=blueprint,
-        )
     except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{label} output_schema or compensation is invalid: {e}") from e
+        raise ValueError(f"{label} output_schema is invalid: {e}") from e
     if isinstance(blueprint, ReasonStepBlueprint):
         await _validate_reason_prompt(
             prompts_root=settings.prompts_root,
@@ -330,7 +338,6 @@ async def _validate_step_blueprint_at_registration(
         validate_step_blueprint_input_schemas(blueprint.inputs)
     except ValueError as e:
         raise ValueError(f"{label} inputs are invalid: {e}") from e
-    return comp_d
 
 
 async def _assert_child_saga_definitions_registered(blueprint: HydratedSagaBlueprint) -> None:
@@ -393,12 +400,13 @@ async def _collect_saga_registration_workers(
 
     async def _register_executable(index_label: str, step: SagaStep) -> None:
         required_workers.add((step.worker, step.worker_version))
-        comp_d = await _validate_one_saga_step_at_registration(
+        await _validate_one_saga_step_at_registration(
             index=index_label,
             step=step,
             settings=settings,
         )
-        if comp_d:
+        comp_d = getattr(step, "compensation_definition", None)
+        if isinstance(comp_d, dict) and comp_d:
             required_workers.add(
                 resolve_worker_from_compensation(
                     comp_d,
@@ -613,6 +621,7 @@ class RegistryService:
 
         settings = get_settings()
         await _assert_step_worker_registered(blueprint)
+        await _assert_compensation_pin_registered(blueprint)
         await _validate_step_blueprint_at_registration(blueprint=blueprint, settings=settings)
         body_payload = _definition_body_payload(blueprint)
 

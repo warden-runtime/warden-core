@@ -107,14 +107,6 @@ class Settings(BaseSettings):
             "when a step sets output_schema (register + saga-start freeze)."
         ),
     )
-    compensations_root: str | None = Field(
-        default=None,
-        validation_alias="COMPENSATIONS_ROOT",
-        description=(
-            "Base directory for compensation YAML files; required on the engine "
-            "when a step sets compensation (register + saga-start freeze)."
-        ),
-    )
     env: str = Field(
         default="development",
         description="Deployment environment (e.g. development, production).",

@@ -9,10 +9,6 @@ from typing import Any
 
 from common.agent_adapter import StepResult
 from common.catalog_errors import CatalogError
-from common.compensation_context import (
-    compensation_parameter_context,
-    effective_forward_step_output,
-)
 from common.contracts import (
     CommandType,
     CompensationFailedEvent,
@@ -53,7 +49,6 @@ from tortoise.transactions import in_transaction
 from workers.adapter_resolver import resolve_adapter
 from workers.step_context import (
     load_forward_step,
-    load_saga_instance,
     merge_resource_specs,
     merge_skill_specs,
     merge_tool_specs,
@@ -96,22 +91,11 @@ async def _prepare_compensation_command(
     saga_trace_id: str,
     step_span_id: str,
 ) -> _PreparedExecution:
+    """Load the undo commit row and use resolved arguments already on the command."""
     comp_step = await load_forward_step(
         namespace=namespace,
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
-    )
-    forward = await load_forward_step(
-        namespace=namespace,
-        saga_trace_id=saga_trace_id,
-        step_span_id=cmd.forward_step_span_id,
-    )
-    saga = await load_saga_instance(namespace=namespace, saga_trace_id=saga_trace_id)
-    context_snapshot = compensation_parameter_context(
-        saga,
-        forward,
-        undo_span_id=step_span_id,
-        idempotency_key=cmd.idempotency_key,
     )
     return _PreparedExecution(
         tool_specs=merge_tool_specs(cmd.tool_specs, comp_step.tools_allow),
@@ -120,9 +104,9 @@ async def _prepare_compensation_command(
         skills_definition=[],
         output_schema=None,
         prompt_template=None,
-        step_output=effective_forward_step_output(forward),
-        context_snapshot=context_snapshot,
-        saga_vars=dict(context_snapshot),
+        step_output=None,
+        context_snapshot=None,
+        saga_vars=dict(cmd.original_input or {}),
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
         max_step_tokens=None,

@@ -170,26 +170,22 @@ class StepFactsExtractor(BaseModel):
         return v
 
 
-class CompensationStep(BaseModel):
-    """Compensation (undo) definition: exactly one MCP tool, deterministic like a commit."""
-
-    worker: str
-    worker_version: str
-    with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
-    tools: ToolsSpec
-    resources: ResourcesSpec | None = None
+class CompensationPin(BaseModel):
+    """Forward-step pin to a catalog commit step used as undo."""
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    @model_validator(mode="after")
-    def validate_exactly_one_tool(self) -> "CompensationStep":
-        if len(self.tools.allow) != 1:
-            raise ValueError("compensation requires exactly one tool in tools.allow")
-        if self.tools.allow[0].name == "load_skill":
-            raise ValueError("tools.allow must not include reserved virtual tool name 'load_skill'")
-        if self.tools.bind:
-            raise ValueError("tools.bind is not supported on compensation steps")
-        return self
+    use: str = Field(description="Commit step definition name in the same namespace.")
+    version: str = Field(description="Commit step definition version pin.")
+    with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
+
+    @field_validator("use", "version")
+    @classmethod
+    def non_empty_pin_fields(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("must be non-empty")
+        return stripped
 
 
 class _SagaStepBase(BaseModel):
@@ -215,18 +211,18 @@ class _SagaStepBase(BaseModel):
         ),
     )
     with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
-    compensation: str | None = Field(
+    compensation: CompensationPin | None = Field(
         default=None,
         description=(
-            "Relative path under COMPENSATIONS_ROOT to a YAML file for the compensation (undo) block "
-            "(worker, with, tools)."
+            "Catalog pin to a commit step used as undo: use, version, and with bindings "
+            "against that step's input ports."
         ),
     )
     compensation_definition: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "Resolved compensation block (worker, with, tools). Populated at saga start "
-            "hydration from COMPENSATIONS_ROOT; omit in author YAML."
+            "Hydrated undo commit capability (worker, tools, with, timeout). Populated at "
+            "saga start from the pinned catalog step; omit in author YAML."
         ),
     )
     timeout_seconds: int = 600

@@ -8,7 +8,7 @@ pagination_next: guides/api/start-and-monitor
 
 Before you can start a saga over HTTP, register worker, step, and saga definitions with the engine. `POST /v1/manifests` validates each manifest and stores the result in Postgres — runtime credentials and MCP connectivity are checked later when steps actually run.
 
-Deploy order is **workers → steps → sagas**. Step manifests pin `(worker, worker_version)` in the saga namespace; saga `use:` refs must resolve to registered steps or deploy fails.
+Deploy order is **workers → undo commit steps → forward steps → sagas**. Step manifests pin `(worker, worker_version)` in the saga namespace; compensation pins must resolve to registered commit steps; saga `use:` refs must resolve to registered steps or deploy fails.
 
 Each definition is tracked by `namespace`, `name`, and `version`. Leave out `namespace` in deploy YAML and the engine defaults to `"default"`.
 

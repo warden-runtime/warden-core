@@ -226,7 +226,20 @@ class SagaStepInstance(models.Model):
     )
     compensation_definition = fields.JSONField(
         null=True,
-        description="Resolved compensation block dict (worker, with, tools) from COMPENSATIONS_ROOT YAML.",
+        description=(
+            "Hydrated undo commit capability (worker, with, tools, timeout) frozen at saga "
+            "start from the pinned catalog commit step."
+        ),
+    )
+    compensation_definition_name = fields.CharField(
+        max_length=128,
+        null=True,
+        description="Catalog undo commit step name pin (human-readable compensation.use).",
+    )
+    compensation_definition_version = fields.CharField(
+        max_length=50,
+        null=True,
+        description="Catalog undo commit step version pin (compensation.version).",
     )
     output_schema = fields.JSONField(
         null=True,

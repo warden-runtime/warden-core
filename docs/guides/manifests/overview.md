@@ -6,7 +6,7 @@ pagination_next: guides/manifests/worker-manifests
 
 # Manifests and artifacts
 
-Worker, step, and saga **manifests** are how you declare workflows — they deploy to Postgres. **Artifacts** are the on-disk files your manifests reference: Jinja prompts, CEL policies, JSON Schema, and compensation YAML under `*_ROOT` paths.
+Worker, step, and saga **manifests** are how you declare workflows — they deploy to Postgres. **Artifacts** are the on-disk files your manifests reference: Jinja prompts, CEL policies, JSON Schema, and skill playbooks under `*_ROOT` paths. Compensation is a pin to a catalog commit step, not a disk file.
 
 Now that you've run the basic demos, this guide helps you write your own workflows. We'll cover how manifests deploy, how artifact paths resolve, and the order to build your first real configuration. Examples match the [GitHub MCP demo](../../getting-started/demo-github-mcp.md) when you want a full walkthrough.
 
@@ -16,11 +16,11 @@ Now that you've run the basic demos, this guide helps you write your own workflo
 
 See [Component identity](../../concepts/terminology.md#component-identity) for how identity fields line up across deploy, start, steps, and runtime.
 
-Prompts, policies, schemas, and compensation files must be visible to **both** engine and worker at the same `*_ROOT` paths — see [Artifact paths](#artifact-paths) below and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots) for host vs container mounts.
+Prompts, policies, schemas, and skill files must be visible to the **engine** at the `*_ROOT` paths — see [Artifact paths](#artifact-paths) below and [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots) for host vs container mounts. Workers execute from start-frozen embeds.
 
 ## Deploy order matters
 
-Deploy **workers → steps → sagas**. At deploy time, Warden checks every `worker` pin on a step definition, and every `use:` + `version` on a saga, against what's already in Postgres. Missing or mistyped names fail at deploy instead of at runtime.
+Deploy **workers → undo commit steps → forward steps → sagas**. At deploy time, Warden checks every `worker` pin on a step definition, every compensation pin against a commit step, and every `use:` + `version` on a saga, against what's already in Postgres. Missing or mistyped names fail at deploy instead of at runtime.
 
 Workers declare LLM and MCP capacity. Step manifests declare reusable capabilities (prompt, tools, policy, input ports). Sagas compose those steps into a workflow; deploy link-checks refs and start freezes hydrated steps on the instance:
 
@@ -39,7 +39,7 @@ warden deploy -f config/saga.github-demo.yaml
 | `kind: step` | `step_definitions` | Reusable capability: `step_kind`, inputs, worker pin, tools/prompt/policy/HITL |
 | `kind: saga` | `saga_definitions` | Composition via `use:` + `version` + `with` + `when` (authoring AST; hydrate at start) |
 
-Everything else — Jinja prompts, skill playbooks, CEL policies, JSON Schema, compensation YAML — is referenced by path from step or worker fields (and validated when those manifests deploy) and resolved from disk at register / saga start. Details and examples are in [Artifact paths](#artifact-paths).
+Everything else — Jinja prompts, skill playbooks, CEL policies, and JSON Schema — is referenced by path from step or worker fields (and validated when those manifests deploy) and resolved from disk at register / saga start. Compensation pins are link-checked against the catalog. Details and examples are in [Artifact paths](#artifact-paths).
 
 ## Artifact paths
 
@@ -51,18 +51,19 @@ Step and worker manifests point at on-disk files by **path relative to a `*_ROOT
 | `skills.allow` | `SKILLS_ROOT` | `name: triage` | `{root}/<worker>/triage.md` |
 | `policy` | `POLICIES_ROOT` | `github-issue-comment.yaml` | `{root}/github-issue-comment.yaml` |
 | `output_schema` | `SCHEMAS_ROOT` | `github-triage-output.json` | `{root}/github-triage-output.json` |
-| `compensation` | `COMPENSATIONS_ROOT` | `disburse_undo.yaml` | `{root}/disburse_undo.yaml` |
+
+`compensation` is not a disk artifact. It is a catalog pin to a commit step (`use` / `version` / `with`) — see [Compensation](compensation.md).
 
 Always use paths **with file extensions** as shown in the table (skill ids map to `{id}.md`). Subdirectories are allowed (`teams/marketing/gate.yaml`). How the **engine** resolves `*_ROOT` on the host vs in Compose: [Configuration → Disk artifact roots](../../getting-started/configuration.md#disk-artifact-roots).
 
-When you deploy a **step** (or a saga that link-checks those fields), the engine checks that referenced prompt, policy, schema, skill, and compensation files exist on disk. At saga **start**, the engine freezes prompts, skills, policies, schemas, and compensation into the instance; workers execute against those embeds.
+When you deploy a **step** (or a saga that link-checks those fields), the engine checks that referenced prompt, policy, schema, and skill files exist on disk, and that compensation pins resolve to an active commit step. At saga **start**, the engine freezes prompts, skills, policies, schemas, and the hydrated undo capability into the instance; workers execute against those embeds.
 
 ## Authoring pipeline
 
 Here's the order we recommend:
 
 1. **[Worker manifests](worker-manifests.md)** — Set up your LLM provider, MCP tool sources, and base system prompts.
-2. **[Step manifests](step-manifests.md)** — Declare reusable reason/commit capabilities and input ports.
+2. **[Step manifests](step-manifests.md)** — Declare reusable reason/commit capabilities, input ports, and undo commit-step pins.
 3. **[Saga manifests](saga-manifests.md)** — Compose catalog steps with `use:`, `with`, and `when`.
 4. **[Prompts](prompts.md)** — Write Jinja templates for reason steps.
 5. **[MCP and tools](mcp-and-tools.md)** — Configure transports, tool allowlists, and resource reads.

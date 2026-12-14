@@ -19,6 +19,7 @@ from common.schemas.saga import (
     DEFAULT_MAX_TURNS,
     MAX_TURNS_LIMIT,
     AgentAdapterMode,
+    CompensationPin,
     ResourcesSpec,
     SkillsSpec,
     StepFactsExtractor,
@@ -67,7 +68,7 @@ class _StepBlueprintShared(BaseModel):
 
     worker: str
     worker_version: str
-    compensation: str | None = None
+    compensation: CompensationPin | None = None
     timeout_seconds: int = 600
     output_schema: str | None = None
     policy: str | None = None
@@ -134,7 +135,7 @@ class _StepBlueprintShared(BaseModel):
             },
         }
         if self.compensation is not None:
-            data["compensation"] = self.compensation
+            data["compensation"] = self.compensation.model_dump(by_alias=True, exclude_none=True)
         if self.output_schema is not None:
             data["output_schema"] = self.output_schema
         if self.policy is not None:
