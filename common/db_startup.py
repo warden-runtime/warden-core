@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+from urllib.parse import parse_qs, urlparse
+
 from tortoise import connections
+
+logger = logging.getLogger(__name__)
+
+# Tortoise's asyncpg pool default when ``DB_URL`` has no ``?maxsize=``.
+TORTOISE_DEFAULT_POOL_MAXSIZE = 5
 
 REQUIRED_CORE_TABLES: tuple[str, ...] = (
     "saga_definitions",
@@ -112,3 +120,37 @@ async def assert_core_schema_ready() -> None:
             "Database schema is out of date (missing columns: "
             f"{detail}). Run `make migrate` before startup."
         )
+
+
+def db_pool_maxsize(db_url: str) -> int:
+    """Connection-pool max size Tortoise uses for ``db_url`` (``?maxsize=`` or its default)."""
+    raw = parse_qs(urlparse(db_url).query).get("maxsize", [""])[-1]
+    try:
+        return int(raw) if raw else TORTOISE_DEFAULT_POOL_MAXSIZE
+    except ValueError:
+        return TORTOISE_DEFAULT_POOL_MAXSIZE
+
+
+def warn_if_pool_too_small(*, db_url: str, max_in_flight: int, setting: str) -> bool:
+    """Log a warning when ``max_in_flight`` handlers cannot all hold a pooled connection.
+
+    Every in-flight outbox handler holds one connection for its transaction, and the process
+    also needs connections for its API / reap loops — so the pool must be *larger* than
+    ``max_in_flight``. An undersized pool is not a deadlock (handlers wait for a connection),
+    but the extra concurrency is wasted and the API stalls behind ingest. Returns True when
+    it warned.
+    """
+    pool = db_pool_maxsize(db_url)
+    if max_in_flight < pool:
+        return False
+    logger.warning(
+        "%s=%d but the DB connection pool allows only %d connection(s); in-flight handlers "
+        "and API / reap traffic will queue for connections. Add ?maxsize=%d (or more) to "
+        "DB_URL, or lower %s.",
+        setting,
+        max_in_flight,
+        pool,
+        max_in_flight + 2,
+        setting,
+    )
+    return True

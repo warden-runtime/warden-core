@@ -2,6 +2,7 @@ import asyncio
 import atexit
 import contextlib
 import contextvars
+import copy
 import inspect
 import json
 import logging
@@ -77,6 +78,12 @@ _log_listener: logging.handlers.QueueListener | None = None
 _logging_instrumented = False
 _fastapi_instrumented = False
 _OTEL_LOG_KEYS = ("otelTraceID", "otelSpanID", "otelServiceName", "otelTraceSampled")
+# Attributes every ``LogRecord`` carries; anything else on a record came from ``extra=``.
+_STANDARD_RECORD_ATTRS = frozenset(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
+# Set by Warden's own filters / the OTel logging instrumentation; emitted as top-level keys.
+_CONTEXT_RECORD_ATTRS = frozenset(
+    {"service_name", "warden_trace_id", "warden_span_id", "warden_step_id", *_OTEL_LOG_KEYS}
+)
 
 TIMING_WORKER_ATTR_PREFIX = "timing.worker."
 TIMING_ENGINE_ATTR_PREFIX = "timing.engine."
@@ -303,7 +310,42 @@ class _WardenLogContextFilter(logging.Filter):
         return True
 
 
+def _record_attributes(record: logging.LogRecord) -> dict[str, object]:
+    """Structured fields passed with ``extra=`` (OpenTelemetry: log record attributes)."""
+    return {
+        key: value
+        for key, value in record.__dict__.items()
+        if key not in _STANDARD_RECORD_ATTRS
+        and key not in _CONTEXT_RECORD_ATTRS
+        and not key.startswith("_")
+    }
+
+
+class _StructuredQueueHandler(logging.handlers.QueueHandler):
+    """Hand records to the listener thread without flattening them into text.
+
+    The stdlib ``QueueHandler.prepare`` formats the record — appending any traceback to
+    ``msg`` — so the JSON ``message`` field would carry multi-line tracebacks. Here only the
+    message is resolved (``msg % args``, on the emitting thread); the traceback goes to
+    ``exc_text`` (the formatter emits it as ``exception``) and ``extra=`` attributes are kept.
+    """
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        record = copy.copy(record)
+        record.message = record.getMessage()
+        record.msg = record.message
+        record.args = None
+        if record.exc_info:
+            if not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None  # do not carry traceback frames to another thread
+        return record
+
+
 class _JsonLogFormatter(logging.Formatter):
+    """One JSON object per line: fixed envelope, correlation ids, ``attributes`` (from
+    ``extra=``), ``exception``. Field names are stable: log pipelines key on them."""
+
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, object] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
@@ -319,8 +361,15 @@ class _JsonLogFormatter(logging.Formatter):
             value = getattr(record, key, None)
             if value:
                 payload[key] = value
-        if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+        attributes = _record_attributes(record)
+        if attributes:
+            payload["attributes"] = attributes
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self.formatException(record.exc_info)
+        if record.exc_text:
+            payload["exception"] = record.exc_text
+        if record.stack_info:
+            payload["stack"] = record.stack_info
         return json.dumps(payload, default=str)
 
 
@@ -345,6 +394,11 @@ def configure_logging(service_name: str, *, level: int | str | None = None) -> N
     third-party libraries cannot emit raw text to stderr alongside JSON lines.
     Uses a ``QueueHandler`` so emitters on the asyncio event loop do not block on
     stderr I/O. Safe to call once per process; subsequent calls only refresh level.
+
+    Records keep their structure up to the listener (``_StructuredQueueHandler``): fields
+    passed with ``extra=`` come out under ``attributes``. Another sink — e.g. an OpenTelemetry
+    ``LoggingHandler`` exporting over OTLP — can be added as a second listener handler and
+    receives the same records, already carrying trace / span correlation.
     """
     global _log_listener
     resolved_level = resolve_logging_level(level)
@@ -362,7 +416,7 @@ def configure_logging(service_name: str, *, level: int | str | None = None) -> N
             handler.close()
 
     log_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
-    queue_handler = logging.handlers.QueueHandler(log_queue)
+    queue_handler = _StructuredQueueHandler(log_queue)
     # Filter runs on the emitting task so contextvars are still correct before
     # the record is formatted on the QueueListener thread.
     queue_handler.addFilter(_WardenLogContextFilter())
@@ -564,6 +618,12 @@ def _apply_tag_slots(
             _tag_bound_argument(span, slot.kind, val)
 
 
+def _fill_found_ids(fields: dict[str, str | None], found: dict[str, str | None]) -> None:
+    """Set only the ids a payload-like value actually carries: a ``trace_context`` argument is
+    usually just the OTel carrier and must not blank ids found on saga / step arguments."""
+    fields.update({key: value for key, value in found.items() if value})
+
+
 def _merge_log_fields_from_value(
     fields: dict[str, str | None], kind: _SpanTagKind, val: object
 ) -> None:
@@ -578,10 +638,10 @@ def _merge_log_fields_from_value(
         fields["step_id"] = _as_optional_str(step.step_id)
         return
     if kind is _SpanTagKind.EVENT and isinstance(val, BaseModel):
-        fields.update(_log_fields_from_payload(val.model_dump(mode="json")))
+        _fill_found_ids(fields, _log_fields_from_payload(val.model_dump(mode="json")))
         return
     if kind is _SpanTagKind.TRACE_CONTEXT and isinstance(val, dict):
-        fields.update(_log_fields_from_payload(val))
+        _fill_found_ids(fields, _log_fields_from_payload(val))
 
 
 def _log_fields_from_tag_slots(
@@ -595,12 +655,30 @@ def _log_fields_from_tag_slots(
     return fields
 
 
+def _nested_log_fields(found: dict[str, str | None]) -> dict[str, str | None]:
+    """Log ids for a nested scope: refine the enclosing context, do not replace it.
+
+    Ids found on the call's arguments win; missing ones are inherited — unless the call is
+    about another saga (e.g. a parent's join handled inside a child's event), in which case
+    the enclosing step ids belong to the other saga and are not carried over.
+    """
+    outer = get_bound_log_context()
+    other_saga = bool(found["trace_id"]) and found["trace_id"] != outer["trace_id"]
+    inherited = {"span_id": None, "step_id": None} if other_saga else outer
+    return {
+        "trace_id": found["trace_id"] or outer["trace_id"],
+        "span_id": found["span_id"] or inherited["span_id"],
+        "step_id": found["step_id"] or inherited["step_id"],
+    }
+
+
 def trace_step(span_name: str | None = None):
     """Decorator for internal async functions: child span with auto-tagging.
 
     Creates a child span (inherits OTel context). Inspects args/kwargs for
     saga/step/worker IDs and event_type and sets span attributes. Binds Warden
-    log context for the duration of the call.
+    log context for the duration of the call, refining the enclosing one
+    (``_nested_log_fields``).
 
     Args:
         span_name: Name for the span; if None, uses the wrapped function name.
@@ -620,7 +698,7 @@ def trace_step(span_name: str | None = None):
             with tracer.start_as_current_span(name) as span:
                 if tag_slots:
                     _apply_tag_slots(span, tag_slots, args, kwargs)
-                log_fields = (
+                log_fields = _nested_log_fields(
                     _log_fields_from_tag_slots(tag_slots, args, kwargs)
                     if tag_slots
                     else {"trace_id": None, "span_id": None, "step_id": None}

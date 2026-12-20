@@ -3,7 +3,14 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from common.db_startup import REQUIRED_CORE_COLUMNS, REQUIRED_CORE_TABLES, assert_core_schema_ready
+from common.db_startup import (
+    REQUIRED_CORE_COLUMNS,
+    REQUIRED_CORE_TABLES,
+    TORTOISE_DEFAULT_POOL_MAXSIZE,
+    assert_core_schema_ready,
+    db_pool_maxsize,
+    warn_if_pool_too_small,
+)
 from tortoise import Tortoise
 
 
@@ -80,3 +87,34 @@ async def test_assert_core_schema_ready_raises_when_column_missing(mocker) -> No
     mocker.patch("common.db_startup.connections.get", return_value=conn)
     with pytest.raises(RuntimeError, match="missing columns"):
         await assert_core_schema_ready()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("postgres://u:p@h:5432/db", TORTOISE_DEFAULT_POOL_MAXSIZE),
+        ("postgres://u:p@h:5432/db?maxsize=20", 20),
+        ("postgres://u:p@h:5432/db?minsize=2&maxsize=12", 12),
+        ("postgres://u:p@h:5432/db?maxsize=oops", TORTOISE_DEFAULT_POOL_MAXSIZE),
+    ],
+)
+def test_db_pool_maxsize(url: str, expected: int) -> None:
+    assert db_pool_maxsize(url) == expected
+
+
+def test_warn_if_pool_too_small(caplog) -> None:
+    url = "postgres://u:p@h/db"  # default pool of 5
+    assert (
+        warn_if_pool_too_small(db_url=url, max_in_flight=4, setting="ENGINE_MAX_IN_FLIGHT") is False
+    )
+    assert (
+        warn_if_pool_too_small(db_url=url, max_in_flight=5, setting="ENGINE_MAX_IN_FLIGHT") is True
+    )
+    assert "ENGINE_MAX_IN_FLIGHT=5" in caplog.text
+    assert "maxsize=7" in caplog.text
+    assert (
+        warn_if_pool_too_small(
+            db_url=url + "?maxsize=16", max_in_flight=8, setting="WORKER_MAX_IN_FLIGHT"
+        )
+        is False
+    )

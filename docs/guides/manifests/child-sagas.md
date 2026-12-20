@@ -106,6 +106,7 @@ When the parent compensates:
 
 - `join_sagas` is skipped (no side effects).
 - `spawn_sagas` **blocks** until all of its children are terminal, then continues LIFO. v1 does **not** cancel in-flight children; it waits for them to finish on their own.
+- While it blocks, the spawn's undo row shows `COMPENSATING` (like a worker undo in flight); it becomes `COMPENSATED` when the last child finishes, and the unwind continues from there. No worker command is sent for it, and `warden saga retry-compensation` does not apply to it.
 
 ## Recovery
 

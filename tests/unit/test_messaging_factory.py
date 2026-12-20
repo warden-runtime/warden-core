@@ -89,3 +89,27 @@ def test_default_factory_passes_poll_and_wake_from_settings(monkeypatch):
     assert consumer._poll_interval == 0.5
     assert consumer._wake_enabled is True
     get_settings.cache_clear()
+
+
+def test_default_factory_orders_engine_events_per_saga_only():
+    """Engine ingest keeps per-saga FIFO; worker commands (and other topics) do not."""
+    from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
+
+    messaging = get_registry().messaging
+    engine = messaging.create_consumer(TOPIC_ORCHESTRATOR_EVENTS, "g", _noop_handler)
+    worker = messaging.create_consumer(TOPIC_WORKER_COMMANDS, "g", _noop_handler)
+    other = messaging.create_consumer("some-topic", "g", _noop_handler)
+    assert engine._per_saga_fifo is True
+    assert worker._per_saga_fifo is False
+    assert other._per_saga_fifo is False
+
+
+def test_engine_max_in_flight_defaults_above_one_and_reads_env(monkeypatch):
+    from common.config import Settings
+
+    assert Settings().engine_max_in_flight == 4
+    monkeypatch.setenv("ENGINE_MAX_IN_FLIGHT", "9")
+    assert Settings().engine_max_in_flight == 9
+    monkeypatch.setenv("ENGINE_MAX_IN_FLIGHT", "0")
+    with pytest.raises(ValueError):
+        Settings()

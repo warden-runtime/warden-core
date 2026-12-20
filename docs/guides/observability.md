@@ -115,6 +115,10 @@ Engine and worker emit one JSON object per line on **stderr**. Set `LOGGING_LEVE
 | `timestamp`, `level`, `logger`, `message`, `service` | Standard envelope |
 | `trace_id`, `span_id`, `step_id` | Warden ledger / manifest IDs when a handler has bound context |
 | `otelTraceID`, `otelSpanID`, … | Present when an OTel span is active (not the Postgres ids) |
+| `attributes` | Structured fields of the record (e.g. `event_type`, `command`, `forward_seq`, `saga_status`), when it has any |
+| `exception` | Traceback, when the record carries one (`message` stays a single line) |
+
+At `INFO` the engine logs one line per ingested event (`Ingesting STEP_COMPLETED`, with `attributes.event_type`) and one per lifecycle milestone (command queued, step held for review, step failed, saga completed / compensated / failed). Event payloads — step output, tool arguments — are logged only at `DEBUG`. Redeliveries and late events, which at-least-once delivery makes routine, are logged at `INFO` as `Ignored …`; `WARNING` and `ERROR` are reserved for failures and inconsistencies.
 
 ReAct full transcripts are **not** written to Postgres. At `INFO`, the worker logs a short summary (`ReAct completed outcome=…`). Full turn lines go to logger `warden.react.transcript` at `DEBUG` — set `LOGGING_LEVEL=DEBUG` for local replay without a UI.
 

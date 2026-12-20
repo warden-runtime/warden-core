@@ -340,6 +340,8 @@ class SagaInstance(models.Model):
             ("namespace", "trace_id"),
             ("namespace", "definition_id", "start_idempotency_key"),
         )
+        # Start idempotency lookup (migration 018 creates it partial: key IS NOT NULL).
+        indexes = (("namespace", "start_idempotency_key"),)
 
 
 class SagaChild(models.Model):

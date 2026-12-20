@@ -1,11 +1,15 @@
+import hashlib
 import logging
 import time
 import uuid
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from common.command_specs import slim_tool_specs
 from common.compensation import (
+    compensation_candidate_q,
     compensation_tool_resource_specs,
     forward_eligible_for_compensation,
     forward_step_has_compensation,
@@ -15,7 +19,6 @@ from common.compensation_context import (
     step_output_for_saga_context,
     worker_snapshot_for_compensation,
 )
-from common.config import get_settings
 from common.contracts import (
     CommandType,
     CompensationFailedIngestEvent,
@@ -34,7 +37,7 @@ from common.contracts import (
     coerce_saga_ingest_dict,
 )
 from common.exceptions import UnrecoverableError
-from common.execution_timing import EngineTimingAccumulator, elapsed_ms
+from common.execution_timing import EngineTimingAccumulator, elapsed_ms, merge_pending_engine
 from common.hitl_retry import (
     HitlRetryLimitError,
     assert_hitl_retry_allowed,
@@ -48,7 +51,6 @@ from common.models import (
     SagaStatus,
     SagaStepInstance,
     StepStatus,
-    WorkerDefinition,
 )
 from common.outbox import emit_saga_event
 from common.plugins.registry import get_registry
@@ -82,22 +84,25 @@ from common.worker_ref import resolve_worker_from_compensation
 from opentelemetry import trace
 from pydantic import TypeAdapter, ValidationError
 from tortoise.backends.base.client import BaseDBAsyncClient
-from tortoise.exceptions import DoesNotExist, IntegrityError
-from tortoise.query_utils import Prefetch
+from tortoise.exceptions import DoesNotExist
+from tortoise.expressions import F, RawSQL, Subquery
+from tortoise.functions import Coalesce, Min, Trim
 from tortoise.transactions import in_transaction
 
 from engine.execution_timing import (
     add_engine_bucket_ms,
+    apply_pending_engine_timing,
+    apply_schedule_engine_timing_on_policy_denial,
     clear_step_timing_fields,
     finalize_step_execution_timing,
     merge_step_timing_if_needed,
-    persist_pending_engine_timing,
-    persist_schedule_engine_timing_on_policy_denial,
 )
 from engine.execution_usage import (
     finalize_step_execution_usage,
     merge_step_usage_if_needed,
 )
+from engine.saga_rows import lock_saga, set_saga_step_entry
+from engine.step_writes import flush_staged, save_fields, save_many, stage_fields
 from engine.utils import resolve_parameters_spec
 
 if TYPE_CHECKING:
@@ -113,41 +118,67 @@ async def _forward_step_count(*, saga_trace_id: str, db_conn: BaseDBAsyncClient)
     )
 
 
-async def _mark_step_skipped_when_false(
-    saga: SagaInstance,
-    step: SagaStepInstance,
-    *,
-    db_conn: BaseDBAsyncClient,
-    trace_context: dict[str, Any] | None,
-    when_cel_ms: int = 0,
-) -> None:
-    """Mark a forward step SKIPPED because ``when.cel`` evaluated to false."""
-    from_status = status_value(step.status)
-    step.status = StepStatus.SKIPPED
-    step.end_time = datetime.now(UTC)
-    if when_cel_ms > 0:
-        from common.execution_timing import merge_execution_timing
+_WHEN_SKIP_FIELDS = ("status", "end_time", "execution_timing")
 
-        step.execution_timing = merge_execution_timing(engine={"when_cel_ms": when_cel_ms})
-    await step.save(using_db=db_conn)
-    # Loop body reuse of step ids: clear latest-wins so until.cel cannot see a
-    # prior iteration's output after this iteration skipped the step.
-    if step.loop_id:
-        context = dict(saga.context) if saga.context else {"input": {}, "steps": {}, "loops": {}}
-        steps_map = dict(context.get("steps") or {})
-        steps_map[step.step_id] = step_context_entry_for_saga(None)
-        context["steps"] = steps_map
-        saga.context = context
-        await saga.save(using_db=db_conn)
-    await get_registry().engine.on_step_transition(
-        saga=saga,
-        step=step,
-        from_status=from_status,
-        to_status=status_value(StepStatus.SKIPPED),
-        conn=db_conn,
-        trace_context=trace_context,
-        reason="when_false",
-    )
+
+class _WhenSkips:
+    """Forward rows skipped by ``when.cel`` in one scheduling pass, written together.
+
+    :meth:`add` marks a row ``SKIPPED`` in memory (and, for a loop-body step, stages its
+    cleared ``context.steps`` entry on the saga). :meth:`flush` writes every pending row in
+    one statement (``save_many``), then fires each row's ``on_step_transition`` in skip order,
+    so each hook still runs after its row is persisted. Callers flush before anything that may
+    read those rows or act on the saga: dispatch, failure, completion, loop control.
+    """
+
+    def __init__(
+        self,
+        saga: SagaInstance,
+        *,
+        db_conn: BaseDBAsyncClient,
+        trace_context: dict[str, Any] | None,
+    ) -> None:
+        self.saga = saga
+        self.db_conn = db_conn
+        self.trace_context = trace_context
+        self.count = 0
+        self._pending: list[tuple[SagaStepInstance, str]] = []
+
+    def add(self, step: SagaStepInstance, *, when_cel_ms: int) -> None:
+        from_status = status_value(step.status)
+        step.status = StepStatus.SKIPPED
+        step.end_time = datetime.now(UTC)
+        if when_cel_ms > 0:
+            from common.execution_timing import merge_execution_timing
+
+            step.execution_timing = merge_execution_timing(engine={"when_cel_ms": when_cel_ms})
+        if step.loop_id:
+            # Loop body reuse of step ids: clear latest-wins so until.cel cannot see a
+            # prior iteration's output after this iteration skipped the step.
+            set_saga_step_entry(
+                self.saga,
+                step.step_id,
+                step_context_entry_for_saga(None),
+                empty_context={"input": {}, "steps": {}, "loops": {}},
+            )
+        self._pending.append((step, from_status))
+        self.count += 1
+
+    async def flush(self) -> None:
+        if not self._pending:
+            return
+        pending, self._pending = self._pending, []
+        await save_many([step for step, _ in pending], conn=self.db_conn, fields=_WHEN_SKIP_FIELDS)
+        for step, from_status in pending:
+            await get_registry().engine.on_step_transition(
+                saga=self.saga,
+                step=step,
+                from_status=from_status,
+                to_status=status_value(StepStatus.SKIPPED),
+                conn=self.db_conn,
+                trace_context=self.trace_context,
+                reason="when_false",
+            )
 
 
 async def _notify_when_skipped_summary(
@@ -159,6 +190,12 @@ async def _notify_when_skipped_summary(
 ) -> None:
     if skipped_count <= 0:
         return
+    logger.info(
+        "Skipped %s step(s) of saga %s: when.cel is false",
+        skipped_count,
+        saga.trace_id,
+        extra={"skipped_count": skipped_count},
+    )
     await get_registry().engine.on_steps_skipped_summary(
         namespace=saga.namespace,
         saga_trace_id=saga.trace_id,
@@ -167,6 +204,205 @@ async def _notify_when_skipped_summary(
         trace_context=trace_context,
         saga=saga,
         reason="when_false",
+    )
+
+
+def _forward_rows(saga: SagaInstance, after_seq: int, db_conn: BaseDBAsyncClient):
+    return (
+        SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            compensates_span_id__isnull=True,
+            forward_seq__gt=after_seq,
+        )
+        .using_db(db_conn)
+        .select_for_update()
+        .order_by("forward_seq")
+    )
+
+
+async def _lock_next_forward_candidate(
+    saga: SagaInstance,
+    after_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+) -> SagaStepInstance | None:
+    """Lock the first forward row with ``forward_seq > after_seq`` (one row, index-ordered)."""
+    return await _forward_rows(saga, after_seq, db_conn).first()
+
+
+# Upper bound on rows fetched per query while walking a run of ``when.cel`` skips.
+_FORWARD_RUN_LIMIT = 50
+
+
+async def _lock_forward_run(
+    saga: SagaInstance,
+    after_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+) -> list[SagaStepInstance]:
+    """Lock forward rows after ``after_seq`` up to and including the next one without
+    ``when.cel`` (all remaining rows when none is left), at most ``_FORWARD_RUN_LIMIT``.
+
+    Past a skipped step the scheduler visits rows until one runs; a row without ``when.cel``
+    always runs, so rows beyond it are never needed. A SQL-side "unconditional" row (NULL or
+    blank after ``TRIM``) is also unconditional in Python (``str.strip`` trims more), so the
+    bound never cuts a run short; a whitespace-only condition SQL does not trim only makes the
+    run longer than needed.
+    """
+    next_unconditional = Subquery(
+        SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            compensates_span_id__isnull=True,
+            forward_seq__gt=after_seq,
+        )
+        .using_db(db_conn)
+        .annotate(when_trimmed=Coalesce(Trim("when_cel"), ""))
+        .filter(when_trimmed="")
+        .annotate(run_end=Min("forward_seq"))
+        .values("run_end")
+    )
+    return (
+        await _forward_rows(saga, after_seq, db_conn)
+        .annotate(run_end=Coalesce(next_unconditional, 2**31 - 1))
+        .filter(forward_seq__lte=F("run_end"))
+        .limit(_FORWARD_RUN_LIMIT)
+    )
+
+
+async def _forward_candidates(
+    saga: SagaInstance,
+    after_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+) -> AsyncGenerator[SagaStepInstance, None]:
+    """Yield the forward rows after ``after_seq`` in order, each locked, fetched lazily.
+
+    The first row is locked alone (the common case: it runs). Further rows are fetched only
+    when the caller continues after a ``when.cel`` skip, in batches of up to
+    ``_FORWARD_RUN_LIMIT`` via ``_lock_forward_run``.
+    """
+    step = await _lock_next_forward_candidate(saga, after_seq, db_conn=db_conn)
+    if step is None:
+        return
+    yield step
+    cursor = step.forward_seq
+    while True:
+        run = await _lock_forward_run(saga, cursor, db_conn=db_conn)
+        for step in run:
+            yield step
+        if len(run) < _FORWARD_RUN_LIMIT:
+            return
+        cursor = run[-1].forward_seq
+
+
+def _evaluate_when(
+    saga: SagaInstance, step: SagaStepInstance, when_cel: str
+) -> tuple[bool | PolicyEvaluationError, int]:
+    """Return ``(should_run_or_error, when_cel_ms)``.
+
+    ``should_run_or_error`` is a bool on success, or a ``PolicyEvaluationError`` when CEL fails.
+    """
+    when_start = time.perf_counter()
+    try:
+        should_run = evaluate_step_when(
+            cel_source=when_cel,
+            binding=step_when_binding(saga=saga, step=step),
+        )
+    except PolicyEvaluationError as e:
+        return e, elapsed_ms(when_start)
+    return should_run, elapsed_ms(when_start)
+
+
+async def _fail_step_on_when_error(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    error: PolicyEvaluationError,
+    *,
+    when_ms: int,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> None:
+    synthetic = StepFailedEvent(
+        saga_trace_id=saga.trace_id,
+        namespace=saga.namespace,
+        event_type=EventType.STEP_FAILED.value,
+        step_span_id=step.span_id,
+        error_details={
+            "code": "WHEN_EVALUATION_FAILED",
+            "message": str(error),
+        },
+    )
+    if when_ms > 0:
+        from common.execution_timing import merge_execution_timing
+
+        step.execution_timing = merge_execution_timing(engine={"when_cel_ms": when_ms})
+        # Written by the failure transition's single step UPDATE below.
+        stage_fields(step, "execution_timing")
+    await _apply_step_failure_lifecycle(
+        saga,
+        step,
+        synthetic,
+        db_conn,
+        trace_context=trace_context,
+    )
+
+
+async def _handle_skipped_loop_step(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    skips: _WhenSkips,
+    *,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> bool:
+    """A skipped loop-body step may end its body (SKIPPED is clean completion); True when
+    loop control took over scheduling. Pending skips are written first: loop control may
+    schedule, complete or fail the saga."""
+    from engine.loop_control import handle_possible_loop_boundary
+
+    await skips.flush()
+    handled = await handle_possible_loop_boundary(
+        saga,
+        step,
+        db_conn=db_conn,
+        trace_context=trace_context,
+        schedule_next=_schedule_next_forward_step,
+    )
+    if handled:
+        await _notify_when_skipped_summary(
+            saga,
+            skipped_count=skips.count,
+            db_conn=db_conn,
+            trace_context=trace_context,
+        )
+    return handled
+
+
+async def _dispatch_scheduled_step(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    *,
+    when_ms: int | None,
+    skipped_count: int,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> None:
+    schedule_acc = EngineTimingAccumulator()
+    if when_ms is not None:
+        schedule_acc.add_ms("when_cel_ms", when_ms)
+    await _notify_when_skipped_summary(
+        saga,
+        skipped_count=skipped_count,
+        db_conn=db_conn,
+        trace_context=trace_context,
+    )
+    await trigger_step(
+        saga,
+        step.forward_seq,
+        db_conn=db_conn,
+        trace_context=trace_context,
+        schedule_engine_add=schedule_acc.to_dict() if schedule_acc.to_dict() else None,
+        locked_step=step,
     )
 
 
@@ -182,104 +418,52 @@ async def _schedule_next_forward_step(
     Skips rows whose ``when.cel`` is false. When no remaining forward rows exist,
     completes the saga (delay-tail may still mint more rows via loop control before
     this path is used).
+
+    Only the rows visited are read, each under ``FOR UPDATE``: the next row alone, and — only
+    after a ``when.cel`` skip — the rest of that run in one query (``_forward_candidates``).
+    Skipped rows are written together (``_WhenSkips``), not one UPDATE each. The dispatched row
+    is handed to ``trigger_step`` already locked.
     """
-    candidates = (
-        await SagaStepInstance.filter(
-            saga_trace_id=saga.trace_id,
-            compensates_span_id__isnull=True,
-            forward_seq__gt=after_seq,
-        )
-        .using_db(db_conn)
-        .select_for_update()
-        .order_by("forward_seq")
-    )
-    skipped_count = 0
-    for step in candidates:
-        when_cel = (step.when_cel or "").strip()
-        when_ms = 0
-        if when_cel:
-            when_start = time.perf_counter()
-            try:
-                should_run = evaluate_step_when(
-                    cel_source=when_cel,
-                    binding=step_when_binding(saga=saga, step=step),
-                )
-            except PolicyEvaluationError as e:
-                when_ms = elapsed_ms(when_start)
-                synthetic = StepFailedEvent(
-                    saga_trace_id=saga.trace_id,
-                    namespace=saga.namespace,
-                    event_type=EventType.STEP_FAILED.value,
-                    step_span_id=step.span_id,
-                    error_details={
-                        "code": "WHEN_EVALUATION_FAILED",
-                        "message": str(e),
-                    },
-                )
-                if when_ms > 0:
-                    from common.execution_timing import merge_execution_timing
-
-                    step.execution_timing = merge_execution_timing(engine={"when_cel_ms": when_ms})
-                    await step.save(using_db=db_conn, update_fields=["execution_timing"])
-                await _apply_step_failure_lifecycle(
-                    saga,
-                    step,
-                    synthetic,
-                    db_conn,
-                    trace_context=trace_context,
-                )
-                return
-            when_ms = elapsed_ms(when_start)
-            if not should_run:
-                await _mark_step_skipped_when_false(
-                    saga,
-                    step,
-                    db_conn=db_conn,
-                    trace_context=trace_context,
-                    when_cel_ms=when_ms,
-                )
-                skipped_count += 1
-                # SKIPPED is clean completion — may end a loop body.
-                from engine.loop_control import handle_possible_loop_boundary
-
-                handled = await handle_possible_loop_boundary(
-                    saga,
-                    step,
-                    db_conn=db_conn,
-                    trace_context=trace_context,
-                    schedule_next=_schedule_next_forward_step,
-                )
-                if handled:
-                    await _notify_when_skipped_summary(
+    skips = _WhenSkips(saga, db_conn=db_conn, trace_context=trace_context)
+    async with aclosing(_forward_candidates(saga, after_seq, db_conn=db_conn)) as candidates:
+        async for step in candidates:
+            when_cel = (step.when_cel or "").strip()
+            when_ms: int | None = None
+            if when_cel:
+                outcome, when_ms = _evaluate_when(saga, step, when_cel)
+                if isinstance(outcome, PolicyEvaluationError):
+                    await skips.flush()
+                    await _fail_step_on_when_error(
                         saga,
-                        skipped_count=skipped_count,
+                        step,
+                        outcome,
+                        when_ms=when_ms,
                         db_conn=db_conn,
                         trace_context=trace_context,
                     )
                     return
-                continue
+                if not outcome:
+                    skips.add(step, when_cel_ms=when_ms)
+                    if step.loop_id and await _handle_skipped_loop_step(
+                        saga, step, skips, db_conn=db_conn, trace_context=trace_context
+                    ):
+                        return
+                    continue
+            await skips.flush()
+            await _dispatch_scheduled_step(
+                saga,
+                step,
+                when_ms=when_ms,
+                skipped_count=skips.count,
+                db_conn=db_conn,
+                trace_context=trace_context,
+            )
+            return
 
-        schedule_acc = EngineTimingAccumulator()
-        if when_cel:
-            schedule_acc.add_ms("when_cel_ms", when_ms)
-        await _notify_when_skipped_summary(
-            saga,
-            skipped_count=skipped_count,
-            db_conn=db_conn,
-            trace_context=trace_context,
-        )
-        await trigger_step(
-            saga,
-            step.forward_seq,
-            db_conn=db_conn,
-            trace_context=trace_context,
-            schedule_engine_add=schedule_acc.to_dict() if schedule_acc.to_dict() else None,
-        )
-        return
-
+    await skips.flush()
     await _notify_when_skipped_summary(
         saga,
-        skipped_count=skipped_count,
+        skipped_count=skips.count,
         db_conn=db_conn,
         trace_context=trace_context,
     )
@@ -316,6 +500,60 @@ def _ingest_trace_context(event: SagaIngestEvent | StepFailedEvent) -> dict[str,
 
 def _ingest_event_type_wire(event: SagaIngestEvent) -> str:
     return str(event.event_type)
+
+
+def _ingest_dedup_claim_sql(dialect: str) -> str:
+    """``INSERT … ON CONFLICT DO NOTHING RETURNING`` for the ingest dedup log.
+
+    Postgres (production) uses ``$n`` placeholders; SQLite (unit tests) uses ``?``. Both
+    support ``ON CONFLICT … DO NOTHING`` and ``RETURNING``.
+    """
+    table = ProcessedIngestEvent._meta.db_table
+    if dialect == "postgres":
+        values = "$1, $2"
+    elif dialect == "sqlite":
+        values = "?, ?"
+    else:
+        raise NotImplementedError(f"ingest dedup claim not implemented for dialect {dialect!r}")
+    return (
+        f'INSERT INTO "{table}" ("event_dedup_key", "created_at") VALUES ({values}) '
+        'ON CONFLICT ("event_dedup_key") DO NOTHING RETURNING "event_dedup_key"'
+    )
+
+
+def _ingest_dedup_key(event: SagaIngestEvent, event_data: dict[str, Any]) -> str:
+    """``{trace}:{event_type}:{span}``; HUMAN_RETRY adds a digest of its request key.
+
+    A step may be retried several times (``hitl_max_retries``), and every retry request has its
+    own outbox idempotency key — but that key is stripped from the ingest payload, so without
+    it each later retry of the same step would collide with the first one's dedup key and be
+    silently dropped. A redelivery of the *same* retry request keeps the same key and is still
+    deduplicated. Hashed so client-supplied retry tokens cannot overflow the 256-char column.
+    """
+    step_span_id = getattr(event, "step_span_id", None) or ""
+    key = f"{event.saga_trace_id}:{event.event_type}:{step_span_id}"
+    if event.event_type == EventType.HUMAN_RETRY:
+        request_key = event_data.get("idempotency_key")
+        if isinstance(request_key, str) and request_key:
+            digest = hashlib.sha256(request_key.encode("utf-8")).hexdigest()[:32]
+            key = f"{key}:{digest}"
+    return key
+
+
+async def _claim_ingest_dedup_key(event_dedup_key: str, *, conn: BaseDBAsyncClient) -> bool:
+    """Record ``event_dedup_key`` in ``processed_ingest_events``; False if already present.
+
+    Uses one conflict-tolerant INSERT. Duplicates surface as an empty ``RETURNING`` set, so
+    the surrounding transaction stays usable (no aborted-txn ``IntegrityError`` path).
+
+    If another transaction holds an uncommitted row for the same key, this statement waits,
+    then either reports a duplicate (that txn committed) or claims the key (it rolled back).
+    """
+    rows = await conn.execute_query_dict(
+        _ingest_dedup_claim_sql(conn.capabilities.dialect),
+        [event_dedup_key, datetime.now(UTC)],
+    )
+    return bool(rows)
 
 
 async def _notify_skipped_ingest(
@@ -365,6 +603,11 @@ async def _notify_unreachable_steps_skipped(
 
 logger = logging.getLogger(__name__)
 
+# Step fields staged on the ingest path by timing/usage merges (``merge_step_timing_if_needed``,
+# ``merge_step_usage_if_needed``, ``add_engine_bucket_ms``). Every partial step save that ends an
+# ingest transition includes them so staged values are never dropped.
+_STEP_TIMING_USAGE_FIELDS = ("execution_timing", "pending_engine_timing", "execution_usage")
+
 # SagaIngestEvent is an Annotated Union; validate with TypeAdapter.
 _saga_ingest_adapter = TypeAdapter(SagaIngestEvent)
 
@@ -372,11 +615,13 @@ POLICY_PHASE_AFTER_REASON = "after_reason"
 POLICY_PHASE_BEFORE_COMMIT = "before_commit"
 
 
-def _event_payload_json_for_log(event: SagaIngestEvent) -> str:
-    """Serialize ingest event for logs via Pydantic (avoids dict round-trip + json.dumps)."""
-    if get_settings().log_pretty_json:
-        return event.model_dump_json(indent=2)
-    return event.model_dump_json()
+def _event_log_fields(event: SagaIngestEvent | StepFailedEvent) -> dict[str, Any]:
+    """Structured log attributes for an ingest event (``extra=``). The saga trace id and the
+    event's step span are already bound to every record by ``trace_boundary``."""
+    return {
+        "event_type": str(event.event_type),
+        "step_span_id": getattr(event, "step_span_id", None),
+    }
 
 
 def _mark_ingest_skipped_span(*, dedup_reason: str) -> None:
@@ -460,6 +705,81 @@ def _policy_binding(
     }
 
 
+# Notifications the engine emits (to ``engine-events``) in the same transaction that moves a
+# saga to a terminal status, so plugins / outbox readers can observe the outcome. When the
+# engine consumes them back, the announced state is already committed: ingesting them is a no-op.
+_TERMINAL_NOTIFICATIONS = frozenset(
+    {EventType.SAGA_COMPLETED, EventType.SAGA_FAILED, EventType.SAGA_COMPENSATED}
+)
+
+
+class SagaCompletedRejectedError(UnrecoverableError):
+    """A ``SAGA_COMPLETED`` event arrived for a saga that is not ``COMPLETED``.
+
+    The engine emits ``SAGA_COMPLETED`` only in the transaction that completes the saga, and
+    no saga ever leaves ``COMPLETED``; such an event therefore did not come from the engine
+    and must not complete (or otherwise touch) the saga. Raised from ingest, so the consumer
+    marks the outbox row ``FAILED`` and the error is recorded on the ingest span.
+    """
+
+    def __init__(self, *, saga_trace_id: str, namespace: str, status: str) -> None:
+        self.saga_trace_id = saga_trace_id
+        self.namespace = namespace
+        self.status = status
+        super().__init__(
+            f"Rejected SAGA_COMPLETED for saga {saga_trace_id} (namespace {namespace!r}): "
+            f"saga is {status}, not COMPLETED. Only the engine completes sagas."
+        )
+
+
+async def _ingest_terminal_notification(event: SagaIngestEvent) -> bool:
+    """Handle a terminal notification without a transaction; False for any other event.
+
+    Terminal notifications never change state, so they take no dedup row (kept forever), no
+    saga row lock and no writes:
+
+    * ``SAGA_FAILED`` / ``SAGA_COMPENSATED`` — nothing to do; skipped without a DB round trip.
+    * ``SAGA_COMPLETED`` — one unlocked status read. ``COMPLETED``: the engine's own
+      notification (the status was committed with it), skipped. Unknown saga: not found, as
+      for any event. Any other status: rejected with :class:`SagaCompletedRejectedError`.
+
+    Raises:
+        UnrecoverableError: ``SAGA_COMPLETED`` for an unknown saga.
+        SagaCompletedRejectedError: ``SAGA_COMPLETED`` for a saga that is not ``COMPLETED``.
+    """
+    if event.event_type not in _TERMINAL_NOTIFICATIONS:
+        return False
+    if event.event_type == EventType.SAGA_COMPLETED:
+        status = (
+            await SagaInstance.filter(trace_id=event.saga_trace_id, namespace=event.namespace)
+            .first()
+            .values_list("status", flat=True)
+        )
+        if status is None:
+            raise UnrecoverableError(
+                f"Saga {event.saga_trace_id} not found for tenant {event.namespace}"
+            )
+        if status_value(status) != SagaStatus.COMPLETED.value:
+            logger.error(
+                "Rejected SAGA_COMPLETED for saga %s: status is %s, not COMPLETED; "
+                "saga left unchanged.",
+                event.saga_trace_id,
+                status_value(status),
+            )
+            raise SagaCompletedRejectedError(
+                saga_trace_id=event.saga_trace_id,
+                namespace=event.namespace,
+                status=status_value(status),
+            )
+    logger.debug(
+        "Terminal notification %s for saga %s: already applied; nothing to ingest",
+        event.event_type,
+        event.saga_trace_id,
+    )
+    _mark_ingest_skipped_span(dedup_reason="terminal_notification")
+    return True
+
+
 @trace_boundary(span_name_key="event_type")
 async def process_saga_event(event_data: dict) -> None:
     """Core saga orchestration: validate event, run state machine in a transaction.
@@ -472,29 +792,33 @@ async def process_saga_event(event_data: dict) -> None:
         event_data: Ingest event dict (event_type, saga_trace_id, namespace,
             step_span_id for step-level events, trace_context, etc.).
 
+    Terminal notifications (SAGA_COMPLETED / SAGA_FAILED / SAGA_COMPENSATED) never change
+    state and are handled before the transaction: see ``_ingest_terminal_notification``.
+
     Raises:
         ValidationError: If event_data does not match SagaIngestEvent union.
         UnrecoverableError: If saga not found for trace_id/namespace.
+        SagaCompletedRejectedError: SAGA_COMPLETED for a saga that is not COMPLETED.
     """
     try:
         event = _saga_ingest_adapter.validate_python(coerce_saga_ingest_dict(event_data))
-    except ValidationError as e:
-        logger.exception("Invalid event received: %s", e)
+    except ValidationError:
+        # Not logged here: the consumer logs the handler failure (with traceback) and the
+        # ingest span records the exception.
         raise
+
+    if await _ingest_terminal_notification(event):
+        return
 
     async with in_transaction() as conn:
         try:
-            step_span_id = getattr(event, "step_span_id", None) or ""
-            event_dedup_key = f"{event.saga_trace_id}:{event.event_type}:{step_span_id}"
-            try:
-                await ProcessedIngestEvent.create(
-                    event_dedup_key=event_dedup_key,
-                    using_db=conn,
-                )
-            except IntegrityError:
+            event_dedup_key = _ingest_dedup_key(event, event_data)
+            if not await _claim_ingest_dedup_key(event_dedup_key, conn=conn):
                 logger.debug(
-                    "Ingest dedup: skipping already-processed event %s",
+                    "Skipping already-processed %s (dedup key %s)",
+                    event.event_type,
                     event_dedup_key,
+                    extra=_event_log_fields(event),
                 )
                 await _notify_skipped_ingest(
                     event,
@@ -505,27 +829,17 @@ async def process_saga_event(event_data: dict) -> None:
                 _mark_ingest_skipped_span(dedup_reason="processed_ingest_claim")
                 return
 
-            logger.info("----------------------------------------------------")
-            logger.info("Handling Event: %s", event.event_type)
-            logger.info("Saga Instance ID: %s", event.saga_trace_id)
-            logger.info("Initial Payload: %s", _event_payload_json_for_log(event))
-            logger.info("----------------------------------------------------")
+            logger.info("Ingesting %s", event.event_type, extra=_event_log_fields(event))
+            if logger.isEnabledFor(logging.DEBUG):
+                # Full payload (step output, tool arguments): DEBUG only, and serialized
+                # only when DEBUG is enabled.
+                logger.debug("%s payload: %s", event.event_type, event.model_dump_json())
 
-            saga = (
-                await SagaInstance.filter(trace_id=event.saga_trace_id, namespace=event.namespace)
-                .using_db(conn)
-                .select_for_update()
-                .prefetch_related(
-                    Prefetch(
-                        "steps",
-                        queryset=SagaStepInstance.filter(
-                            saga_trace_id=event.saga_trace_id,
-                            compensates_span_id__isnull=True,
-                        ).order_by("forward_seq"),
-                    )
-                )
-                .first()
-            )
+            # Lock only the saga row, without its blueprint columns (``engine.saga_rows``).
+            # Handlers load the specific step rows they need (under FOR UPDATE); do not
+            # prefetch ``saga.steps`` — that read every forward row with all heavy columns on
+            # every event (O(steps) per event, unused).
+            saga = await lock_saga(event.saga_trace_id, namespace=event.namespace, conn=conn)
 
             if not saga:
                 raise UnrecoverableError(
@@ -549,17 +863,19 @@ async def process_saga_event(event_data: dict) -> None:
                     await handle_compensation_completed(saga, event, db_conn=conn)
                 case EventType.COMPENSATION_FAILED:
                     await handle_compensation_failed(saga, event, db_conn=conn)
-                case EventType.SAGA_COMPLETED:
-                    await handle_saga_completion(saga, db_conn=conn)
-                case EventType.SAGA_COMPENSATED:
-                    pass  # Terminal notification; saga already COMPENSATED in DB
-                case EventType.SAGA_FAILED:
-                    pass  # Already handled when we emitted; idempotent no-op on re-ingest
+                case EventType.SAGA_COMPLETED | EventType.SAGA_COMPENSATED | EventType.SAGA_FAILED:
+                    # Not reached: terminal notifications are handled before the transaction
+                    # and never change state (an ingested SAGA_COMPLETED must not complete a
+                    # saga — only the engine's own scheduling does).
+                    pass
                 case _:
                     logger.warning("Unknown event_type: %s", event.event_type)
+            # Handlers flush what they stage; this guarantees nothing staged on the event's
+            # saga row is dropped at commit (no-op in the normal case).
+            await flush_staged(saga, conn=conn)
 
         except DoesNotExist:
-            logger.error("Saga %s DoesNotExist.", event.saga_trace_id)
+            # Logged by the consumer with the handler failure; not logged twice here.
             raise UnrecoverableError(f"Saga {event.saga_trace_id} not found.") from None
 
 
@@ -587,9 +903,18 @@ async def _enter_hitl_hold(
     step.status = StepStatus.AWAITING_HUMAN
     step.pending_review_payload = pending_payload
     step.hitl_review_started_at = datetime.now(UTC)
-    await step.save(using_db=db_conn)
+    await save_fields(
+        step,
+        conn=db_conn,
+        fields=[
+            "status",
+            "pending_review_payload",
+            "hitl_review_started_at",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
     saga.status = SagaStatus.AWAITING_HUMAN
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_step_transition(
         saga=saga,
         step=step,
@@ -617,13 +942,22 @@ async def _resume_saga_running_from_hitl(
     db_conn: BaseDBAsyncClient,
     trace_context: dict[str, Any] | None,
     reason: str,
+    persist: bool = True,
 ) -> None:
-    """Move saga from AWAITING_HUMAN to RUNNING with an explicit audit transition."""
+    """Move saga from AWAITING_HUMAN to RUNNING with an explicit audit transition.
+
+    ``persist=False`` stages the ``status`` change for the caller's next saga write (or final
+    ``flush_staged``), so a resume plus another saga transition in the same event share one
+    UPDATE.
+    """
     if saga.status != SagaStatus.AWAITING_HUMAN:
         return
     saga_from = status_value(saga.status)
     saga.status = SagaStatus.RUNNING
-    await saga.save(using_db=db_conn)
+    if persist:
+        await save_fields(saga, conn=db_conn, fields=["status"])
+    else:
+        stage_fields(saga, "status")
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=saga_from,
@@ -648,7 +982,12 @@ async def _reset_step_for_worker_retry(
     *,
     db_conn: BaseDBAsyncClient,
 ) -> str:
-    """Clear draft step state, rotate idempotency key, drop ingest dedup. Returns prior key."""
+    """Clear draft step state, rotate idempotency key, drop ingest dedup. Returns prior key.
+
+    The step reset is *staged*, not saved: the caller must hand this same ``step`` instance to
+    ``trigger_step(locked_step=step)``, which writes it together with the dispatch fields in
+    one UPDATE. The saga ``context`` is saved here (only when the step had an entry).
+    """
     prior_key = step.idempotency_key
     _rotate_step_idempotency_key_for_retry(step, saga_trace_id)
     step.pending_review_payload = None
@@ -656,6 +995,15 @@ async def _reset_step_for_worker_retry(
     step.error_details = None
     step.end_time = None
     clear_step_timing_fields(step)
+    stage_fields(
+        step,
+        "idempotency_key",
+        "pending_review_payload",
+        "output_payload",
+        "error_details",
+        "end_time",
+        *_STEP_TIMING_USAGE_FIELDS,
+    )
     context = dict(saga.context) if saga.context else {"input": {}, "steps": {}}
     steps_map = context.get("steps")
     if isinstance(steps_map, dict) and step.step_id in steps_map:
@@ -663,24 +1011,22 @@ async def _reset_step_for_worker_retry(
         del steps_map[step.step_id]
         context["steps"] = steps_map
         saga.context = context
+        await save_fields(saga, conn=db_conn, fields=["context"])
     await _clear_worker_result_ingest_dedup(
         saga_trace_id,
         step.span_id,
         namespace=saga.namespace,
         db_conn=db_conn,
     )
-    await step.save(using_db=db_conn)
-    await saga.save(using_db=db_conn)
     return prior_key
 
 
-async def _reset_step_for_hitl_retry(
-    step: SagaStepInstance,
-    saga_trace_id: str,
-    *,
-    db_conn: BaseDBAsyncClient,
-) -> str:
-    """Clear held-step draft state and rotate worker idempotency key. Returns prior key."""
+def _reset_step_for_hitl_retry(step: SagaStepInstance, saga_trace_id: str) -> str:
+    """Clear held-step draft state and rotate worker idempotency key. Returns prior key.
+
+    Staged, not saved: ``handle_human_retry`` passes this instance to
+    ``trigger_step(locked_step=step)``, which writes it with the dispatch in one UPDATE.
+    """
     prior_key = step.idempotency_key
     _rotate_step_idempotency_key_for_retry(step, saga_trace_id)
     step.pending_review_payload = None
@@ -689,7 +1035,16 @@ async def _reset_step_for_hitl_retry(
     step.end_time = None
     step.hitl_review_started_at = None
     clear_step_timing_fields(step)
-    await step.save(using_db=db_conn)
+    stage_fields(
+        step,
+        "idempotency_key",
+        "pending_review_payload",
+        "output_payload",
+        "error_details",
+        "end_time",
+        "hitl_review_started_at",
+        *_STEP_TIMING_USAGE_FIELDS,
+    )
     return prior_key
 
 
@@ -737,15 +1092,17 @@ async def handle_saga_started(
         return
 
     if saga.status != SagaStatus.PENDING:
-        logger.warning(
-            "Saga %s is already active (Status: %s). Ignoring duplicate SAGA_STARTED event.",
+        logger.info(
+            "Ignored duplicate SAGA_STARTED for saga %s (status %s)",
             saga.trace_id,
-            saga.status,
+            status_value(saga.status),
         )
         return
 
     saga.status = SagaStatus.RUNNING
-    await saga.save(using_db=db_conn)
+    # Staged: if the first step is held / fails / the saga completes while scheduling, that
+    # saga write carries RUNNING along; otherwise the flush below writes it. One UPDATE.
+    stage_fields(saga, "status")
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(SagaStatus.PENDING),
@@ -761,6 +1118,7 @@ async def handle_saga_started(
         db_conn=db_conn,
         trace_context=_ingest_trace_context(event),
     )
+    await flush_staged(saga, conn=db_conn)
 
 
 @trace_step()
@@ -779,7 +1137,17 @@ async def _finalize_step_output_and_advance(
     step.output_payload = normalized
     step.pending_review_payload = None
     step.end_time = datetime.now(UTC)
-    await step.save(using_db=db_conn)
+    await save_fields(
+        step,
+        conn=db_conn,
+        fields=[
+            "status",
+            "output_payload",
+            "pending_review_payload",
+            "end_time",
+            *_STEP_TIMING_USAGE_FIELDS,
+        ],
+    )
     await get_registry().engine.on_step_transition(
         saga=saga,
         step=step,
@@ -791,18 +1159,25 @@ async def _finalize_step_output_and_advance(
         output_hash=hash_canonical_dict(normalized),
     )
 
-    current_context = dict(saga.context) if saga.context else {"input": {}, "steps": {}}
-    if "steps" not in current_context:
-        current_context["steps"] = {}
-    current_context["steps"][step.step_id] = step_context_entry_for_saga(output)
-    saga.context = current_context
+    # Only this step's entry is written (key-level), not the whole context.
+    set_saga_step_entry(
+        saga,
+        step.step_id,
+        step_context_entry_for_saga(output),
+        empty_context={"input": {}, "steps": {}},
+    )
     await _resume_saga_running_from_hitl(
         saga,
         db_conn=db_conn,
         trace_context=trace_context,
         reason="step_completed_after_hitl",
+        persist=False,
     )
-    await saga.save(using_db=db_conn)
+    # Staged: the next saga write in this transition (HITL hold of the next step, saga
+    # completion, failure) carries status + the context entry; otherwise the flush below
+    # writes them. Terminal saga writes go through save_fields *before*
+    # on_child_saga_terminal, so a parent join reading this saga's context sees it.
+    stage_fields(saga, "status")
 
     from engine.loop_control import handle_possible_loop_boundary
 
@@ -813,15 +1188,14 @@ async def _finalize_step_output_and_advance(
         trace_context=trace_context,
         schedule_next=_schedule_next_forward_step,
     )
-    if handled:
-        return
-
-    await _schedule_next_forward_step(
-        saga,
-        after_seq=step.forward_seq,
-        db_conn=db_conn,
-        trace_context=trace_context,
-    )
+    if not handled:
+        await _schedule_next_forward_step(
+            saga,
+            after_seq=step.forward_seq,
+            db_conn=db_conn,
+            trace_context=trace_context,
+        )
+    await flush_staged(saga, conn=db_conn)
 
 
 async def _fail_reason_on_policy(
@@ -844,10 +1218,8 @@ async def _fail_reason_on_policy(
         timing=event.timing,
         usage=event.usage,
     )
-    await step.save(
-        using_db=db_conn,
-        update_fields=["execution_timing", "execution_usage", "error_details"],
-    )
+    # Written by the failure transition's single step UPDATE.
+    stage_fields(step, "execution_timing", "execution_usage", "error_details")
     await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
 
 
@@ -887,8 +1259,8 @@ async def _maybe_stop_reason_on_policy(
     )
     add_engine_bucket_ms(step, bucket="policy_ms", ms=elapsed_ms(policy_start))
     if gate.outcome == PolicyGateOutcome.ERRORED:
-        logger.error(
-            "Reason step %s policy evaluation failed: %s",
+        logger.warning(
+            "after_reason policy evaluation failed for step %s; failing the step: %s",
             event.step_span_id,
             gate.error_message,
         )
@@ -924,7 +1296,7 @@ async def _ignore_stale_step_completed(
     """Return True when STEP_COMPLETED must be ignored (hold or non-IN_PROGRESS)."""
     if saga.status == SagaStatus.AWAITING_RECOVERY:
         logger.info(
-            "Ignored late STEP_COMPLETED for step %s while saga AWAITING_RECOVERY",
+            "Ignored late STEP_COMPLETED for step %s: saga is AWAITING_RECOVERY",
             event.step_span_id,
         )
         await _notify_skipped_ingest(
@@ -934,10 +1306,10 @@ async def _ignore_stale_step_completed(
         )
         return True
     if step.status != StepStatus.IN_PROGRESS:
-        logger.warning(
-            "Ignored late STEP_COMPLETED for Step %s. Current status: %s.",
+        logger.info(
+            "Ignored late STEP_COMPLETED for step %s (status %s)",
             event.step_span_id,
-            step.status,
+            status_value(step.status),
         )
         await _notify_skipped_ingest(
             event,
@@ -965,8 +1337,8 @@ async def _fail_step_completed_on_output_schema(
             f"Step {step.step_id} output",
         )
     except Exception as e:
-        logger.exception(
-            "Step %s output failed schema validation: %s",
+        logger.warning(
+            "Step %s output failed schema validation; failing the step: %s",
             event.step_span_id,
             e,
         )
@@ -997,10 +1369,8 @@ async def _maybe_hold_reason_hitl_on_completed(
     if not (step.hitl_required and step.step_kind == "reason"):
         return False
     output_for_review = event.output if isinstance(event.output, dict) else {}
-    await step.save(
-        using_db=db_conn,
-        update_fields=["execution_timing", "execution_usage"],
-    )
+    # Timing/usage merged at ingest are written by the hold's single step UPDATE.
+    stage_fields(step, "execution_timing", "execution_usage")
     await _enter_hitl_hold(
         saga,
         step,
@@ -1010,9 +1380,9 @@ async def _maybe_hold_reason_hitl_on_completed(
         pending_payload=output_for_review,
     )
     logger.info(
-        "Reason step %s held for HITL review (trace_id=%s)",
+        "Step %s held for human review of its output",
         event.step_span_id,
-        saga.trace_id,
+        extra={"step_span_id": event.step_span_id, "saga_status": "AWAITING_HUMAN"},
     )
     return True
 
@@ -1048,7 +1418,7 @@ async def handle_step_completed(
     )
 
     if not step:
-        logger.error("Step %s not found in DB.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if await _ignore_stale_step_completed(saga=saga, step=step, event=event, db_conn=db_conn):
@@ -1108,18 +1478,18 @@ async def handle_hitl_approved(
     )
 
     if not step:
-        logger.error("Step %s not found in DB.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if step.status == StepStatus.COMPLETED:
-        logger.debug("Duplicate HUMAN_APPROVED for completed step %s ignored.", event.step_span_id)
+        logger.info("Ignored duplicate HUMAN_APPROVED for step %s", event.step_span_id)
         return
 
     if step.status != StepStatus.AWAITING_HUMAN:
-        logger.warning(
-            "HUMAN_APPROVED ignored for step %s (status=%s).",
+        logger.info(
+            "Ignored HUMAN_APPROVED for step %s: not awaiting review (status %s)",
             event.step_span_id,
-            step.status,
+            status_value(step.status),
         )
         return
 
@@ -1193,7 +1563,7 @@ async def handle_hitl_approved(
         )
         step.status = StepStatus.IN_PROGRESS
         step.pending_review_payload = None
-        await step.save(using_db=db_conn)
+        await save_fields(step, conn=db_conn, fields=["status", "pending_review_payload"])
         await emit_saga_event(
             topic=TOPIC_WORKER_COMMANDS,
             event_type=CommandType.DO_COMMIT.value,
@@ -1213,12 +1583,16 @@ async def handle_hitl_approved(
             trace_context=trace_ctx,
             from_status=StepStatus.AWAITING_HUMAN,
         )
-        logger.info("Queued DO_COMMIT for HITL-approved step %s", step.span_id)
+        logger.info(
+            "Queued DO_COMMIT for approved step %s",
+            step.span_id,
+            extra={"step_span_id": step.span_id, "command": "DO_COMMIT"},
+        )
         return
 
     output = event.output if event.output is not None else step.pending_review_payload
     if output is None:
-        logger.error("HUMAN_APPROVED: no output for step %s", event.step_span_id)
+        logger.error("Ignored HUMAN_APPROVED for step %s: no output to approve", event.step_span_id)
         return
 
     if step.output_schema:
@@ -1229,8 +1603,8 @@ async def handle_hitl_approved(
                 f"Step {step.step_id} output",
             )
         except Exception as e:
-            logger.exception(
-                "Step %s output failed schema validation on approve: %s",
+            logger.warning(
+                "Approved output of step %s failed schema validation; failing the step: %s",
                 event.step_span_id,
                 e,
             )
@@ -1291,14 +1665,14 @@ async def handle_human_rejected(
     )
 
     if not step:
-        logger.error("Step %s not found in DB.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if step.status != StepStatus.AWAITING_HUMAN:
-        logger.warning(
-            "HUMAN_REJECTED ignored for step %s (status=%s).",
+        logger.info(
+            "Ignored HUMAN_REJECTED for step %s: not awaiting review (status %s)",
             event.step_span_id,
-            step.status,
+            status_value(step.status),
         )
         return
 
@@ -1348,33 +1722,30 @@ async def handle_human_retry(
         .first()
     )
     if not step:
-        logger.error("Step %s not found in DB.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if step.status != StepStatus.AWAITING_HUMAN:
-        logger.warning(
-            "HUMAN_RETRY ignored for step %s (status=%s).",
+        logger.info(
+            "Ignored HUMAN_RETRY for step %s: not awaiting review (status %s)",
             event.step_span_id,
-            step.status,
+            status_value(step.status),
         )
         return
 
     if saga.status not in (SagaStatus.AWAITING_HUMAN, SagaStatus.RUNNING):
-        logger.warning(
-            "HUMAN_RETRY ignored for saga %s (status=%s).",
+        logger.info(
+            "Ignored HUMAN_RETRY for step %s: saga %s is %s",
+            event.step_span_id,
             saga.trace_id,
-            saga.status,
+            status_value(saga.status),
         )
         return
 
     try:
         assert_hitl_retry_allowed(step)
     except HitlRetryLimitError as e:
-        logger.warning(
-            "HUMAN_RETRY limit reached for step %s (%s).",
-            event.step_span_id,
-            e,
-        )
+        logger.warning("Ignored HUMAN_RETRY for step %s: %s", event.step_span_id, e)
         return
 
     trace_ctx = _ingest_trace_context(event)
@@ -1384,7 +1755,9 @@ async def handle_human_retry(
     else:
         guidance = None
 
-    prior_worker_key = await _reset_step_for_hitl_retry(step, saga.trace_id, db_conn=db_conn)
+    # Step changes below are staged and written by trigger_step (same instance, passed as
+    # ``locked_step``) in one UPDATE together with the dispatch fields.
+    prior_worker_key = _reset_step_for_hitl_retry(step, saga.trace_id)
     await release_worker_claim_for_retry(prior_worker_key, conn=db_conn)
     await _clear_worker_result_ingest_dedup(
         saga.trace_id,
@@ -1394,7 +1767,7 @@ async def handle_human_retry(
     )
 
     step.hitl_retry_count = int(step.hitl_retry_count) + 1
-    await step.save(using_db=db_conn)
+    stage_fields(step, "hitl_retry_count")
 
     new_worker_key = step.idempotency_key
     await get_registry().engine.on_hitl_retry_requested(
@@ -1415,6 +1788,7 @@ async def handle_human_retry(
         db_conn=db_conn,
         trace_context=trace_ctx,
         reason="human_retry",
+        persist=False,  # staged: a re-hold writes AWAITING_HUMAN instead; else flushed below
     )
     await get_registry().engine.on_step_transition(
         saga=saga,
@@ -1435,7 +1809,10 @@ async def handle_human_retry(
         step_start_from_status=StepStatus.AWAITING_HUMAN,
         allow_from_awaiting_human=True,
         hitl_retry_guidance=guidance,
+        locked_step=step,
     )
+    await flush_staged(step, conn=db_conn)  # no-op: trigger_step already wrote the reset
+    await flush_staged(saga, conn=db_conn)
 
 
 def _step_failure_payload(event: StepFailedEvent) -> dict[str, Any]:
@@ -1457,10 +1834,16 @@ async def _fail_saga_no_compensation_window(
     raw_payload: dict[str, Any],
 ) -> None:
     """Mark saga FAILED when there is nothing in the undo window to compensate."""
-    logger.info("Saga %s failed cleanly at start. No compensation needed.", saga.trace_id)
+    logger.info(
+        "Saga %s failed at step %s (forward_seq=%s); nothing to compensate",
+        saga.trace_id,
+        step.span_id,
+        step.forward_seq,
+        extra={"saga_status": "FAILED", "step_span_id": step.span_id},
+    )
     prior_saga_status = saga.status
     saga.status = SagaStatus.FAILED
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -1519,7 +1902,17 @@ async def _apply_step_failure_lifecycle(
     await merge_step_usage_if_needed(step, worker_usage=event.usage, conn=db_conn)
     reaper_pre_timed_out = step.status == StepStatus.TIMED_OUT
 
-    logger.warning("Saga %s failed at step forward_seq=%s.", saga.trace_id, step.forward_seq)
+    logger.warning(
+        "Step %s (forward_seq=%s) of saga %s failed",
+        step.span_id,
+        step.forward_seq,
+        saga.trace_id,
+        extra={
+            "step_span_id": step.span_id,
+            "forward_seq": step.forward_seq,
+            "error_code": raw_payload.get("code"),
+        },
+    )
     from_status = StepStatus.IN_PROGRESS if reaper_pre_timed_out else status_value(step.status)
 
     is_payload_timeout = _payload_indicates_timeout(raw_payload)
@@ -1533,9 +1926,12 @@ async def _apply_step_failure_lifecycle(
         step.error_details = raw_payload
     if step.end_time is None:
         step.end_time = datetime.now(UTC)
-    await step.save(
-        using_db=db_conn,
-        update_fields=[
+    # Also writes anything staged earlier in this transition (e.g. dispatch fields when
+    # scheduling fails, policy/when timing) — one UPDATE for the whole failure.
+    await save_fields(
+        step,
+        conn=db_conn,
+        fields=[
             "status",
             "error_details",
             "end_time",
@@ -1564,7 +1960,7 @@ async def _apply_step_failure_lifecycle(
     if step.on_failure_strategy == "await_operator":
         prior_saga_status = saga.status
         saga.status = SagaStatus.AWAITING_RECOVERY
-        await saga.save(using_db=db_conn)
+        await save_fields(saga, conn=db_conn, fields=["status"])
         await get_registry().engine.on_saga_transition(
             saga=saga,
             from_status=status_value(prior_saga_status),
@@ -1575,9 +1971,10 @@ async def _apply_step_failure_lifecycle(
             reason="await_operator",
         )
         logger.info(
-            "Saga %s held at AWAITING_RECOVERY after step forward_seq=%s (await_operator).",
+            "Saga %s held for operator recovery after step %s failed (await_operator)",
             saga.trace_id,
-            step.forward_seq,
+            step.span_id,
+            extra={"saga_status": "AWAITING_RECOVERY", "step_span_id": step.span_id},
         )
         return
 
@@ -1595,10 +1992,17 @@ async def _apply_step_failure_lifecycle(
         )
         return
 
-    logger.info("Triggering compensation starting at forward_seq %s", start_compensation_seq)
+    logger.info(
+        "Saga %s compensating from forward_seq=%s",
+        saga.trace_id,
+        start_compensation_seq,
+        extra={"saga_status": "COMPENSATING", "forward_seq": start_compensation_seq},
+    )
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATING
-    await saga.save(using_db=db_conn)
+    # Staged: if the walk finishes immediately (nothing to undo) the COMPENSATED / FAILED
+    # write carries it; otherwise the flush below writes COMPENSATING. One saga UPDATE.
+    stage_fields(saga, "status")
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -1613,6 +2017,7 @@ async def _apply_step_failure_lifecycle(
         db_conn=db_conn,
         trace_context=trace_ctx,
     )
+    await flush_staged(saga, conn=db_conn)
 
 
 @trace_step()
@@ -1645,12 +2050,12 @@ async def handle_step_failed(
     )
 
     if not step:
-        logger.error("Step %s not found in DB.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if saga.status == SagaStatus.AWAITING_RECOVERY:
         logger.info(
-            "Ignored late STEP_FAILED for step %s while saga AWAITING_RECOVERY",
+            "Ignored late STEP_FAILED for step %s: saga is AWAITING_RECOVERY",
             event.step_span_id,
         )
         await _notify_skipped_ingest(
@@ -1660,8 +2065,27 @@ async def handle_step_failed(
         )
         return
 
+    if step.status == StepStatus.COMPLETED:
+        # Late failure for a step whose completion was already applied (e.g. a redelivered
+        # command whose retry failed, or a timeout racing the result). Its output is merged and
+        # the next step may already be dispatched: failing the saga now would strand that step
+        # outside compensation. Mirrors ``_ignore_stale_step_completed``.
+        logger.warning(
+            "Ignored late STEP_FAILED for step %s (already COMPLETED).", event.step_span_id
+        )
+        await _notify_skipped_ingest(
+            event,
+            dedup_reason="late_step_state",
+            conn=db_conn,
+        )
+        return
+
     if step.status in (StepStatus.COMPENSATING, StepStatus.COMPENSATED, StepStatus.FAILED):
-        logger.info("Duplicate event ignored for step %s (terminal)", step.span_id)
+        logger.info(
+            "Ignored duplicate STEP_FAILED for step %s (status %s)",
+            step.span_id,
+            status_value(step.status),
+        )
         await _notify_skipped_ingest(
             event,
             dedup_reason="terminal_step_state",
@@ -1675,7 +2099,7 @@ async def handle_step_failed(
         SagaStatus.FAILED,
         SagaStatus.AWAITING_RECOVERY,
     ):
-        logger.info("Duplicate timeout ingest ignored for step %s", step.span_id)
+        logger.info("Ignored duplicate timeout STEP_FAILED for step %s", step.span_id)
         await _notify_skipped_ingest(
             event,
             dedup_reason="duplicate_timeout_ingest",
@@ -1684,6 +2108,28 @@ async def handle_step_failed(
         return
 
     await _apply_step_failure_lifecycle(saga, step, event, db_conn)
+
+
+async def _ignore_worker_result_for_spawn_undo(
+    step: SagaStepInstance,
+    event: StepCompensatedIngestEvent | CompensationFailedIngestEvent,
+    *,
+    db_conn: BaseDBAsyncClient,
+) -> bool:
+    """True (and logged) when a worker undo result targets a spawn's undo row.
+
+    A spawn's undo row is engine-side: no worker command is sent for it, and only the engine
+    completes it, when the spawned children are terminal (``maybe_resume_spawn_compensation``).
+    """
+    if step.compensates_span_id is None or step.step_kind != "spawn_sagas":
+        return False
+    logger.warning(
+        "%s ignored for spawn undo row %s: spawn compensation completes when its children do.",
+        event.event_type,
+        event.step_span_id,
+    )
+    await _notify_skipped_ingest(event, dedup_reason="spawn_undo_engine_owned", conn=db_conn)
+    return True
 
 
 @trace_step()
@@ -1715,11 +2161,11 @@ async def handle_compensation_completed(
     )
 
     if not step:
-        logger.error("Step %s not found.", event.step_span_id)
+        logger.error("%s for unknown step %s", event.event_type, event.step_span_id)
         return
 
     if step.status == StepStatus.COMPENSATED:
-        logger.warning("Step %s is already compensated. Ignoring.", event.step_span_id)
+        logger.info("Ignored duplicate STEP_COMPENSATED for step %s", event.step_span_id)
         await _notify_skipped_ingest(
             event,
             dedup_reason="already_compensated",
@@ -1734,11 +2180,14 @@ async def handle_compensation_completed(
         )
         return
 
+    if await _ignore_worker_result_for_spawn_undo(step, event, db_conn=db_conn):
+        return
+
     if step.status != StepStatus.COMPENSATING:
-        logger.warning(
-            "STEP_COMPENSATED ignored for compensation row %s (status=%s).",
+        logger.info(
+            "Ignored late STEP_COMPENSATED for undo step %s (status %s)",
             event.step_span_id,
-            step.status,
+            status_value(step.status),
         )
         return
 
@@ -1749,9 +2198,10 @@ async def handle_compensation_completed(
     step.status = StepStatus.COMPENSATED
     step.end_time = datetime.now(UTC)
     step.output_payload = event.output
-    await step.save(
-        using_db=db_conn,
-        update_fields=[
+    await save_fields(
+        step,
+        conn=db_conn,
+        fields=[
             "status",
             "end_time",
             "output_payload",
@@ -1775,9 +2225,10 @@ async def handle_compensation_completed(
     )
 
     logger.info(
-        "Step forward_seq=%s (%s) compensated successfully.",
+        "Step %s (forward_seq=%s) compensated",
+        step.step_id,
         step.forward_seq,
-        step.step_name,
+        extra={"step_span_id": step.span_id, "forward_seq": step.forward_seq},
     )
 
     await _advance_lifo_compensation(
@@ -1818,6 +2269,9 @@ async def handle_compensation_failed(
         .first()
     )
 
+    if step and await _ignore_worker_result_for_spawn_undo(step, event, db_conn=db_conn):
+        return
+
     trace_ctx = _ingest_trace_context(event)
     if step:
         await finalize_step_execution_timing(step, worker_timing=event.timing, conn=db_conn)
@@ -1826,9 +2280,10 @@ async def handle_compensation_failed(
         step.status = StepStatus.FAILED
         step.end_time = datetime.now(UTC)
         step.error_details = event.error_details or event.output
-        await step.save(
-            using_db=db_conn,
-            update_fields=[
+        await save_fields(
+            step,
+            conn=db_conn,
+            fields=[
                 "status",
                 "end_time",
                 "error_details",
@@ -1849,9 +2304,10 @@ async def handle_compensation_failed(
         )
 
     logger.warning(
-        "Saga %s failed: compensation step %s failed.",
+        "Saga %s failed: undo step %s failed",
         saga.trace_id,
         event.step_span_id,
+        extra={"saga_status": "FAILED", "step_span_id": event.step_span_id},
     )
 
     await _emit_saga_failed_from_compensation(
@@ -1883,10 +2339,10 @@ async def handle_saga_completion(
     if saga.status == SagaStatus.COMPLETED:
         logger.debug("Saga %s already COMPLETED; skipping.", saga.trace_id)
         return
-    logger.info("Saga %s completed successfully.", saga.trace_id)
+    logger.info("Saga %s completed", saga.trace_id, extra={"saga_status": "COMPLETED"})
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPLETED
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -1947,8 +2403,10 @@ async def _fail_commit_on_policy(
     error_code: str,
     error_message: str,
 ) -> bool:
-    if schedule_acc is not None:
-        await persist_schedule_engine_timing_on_policy_denial(step, schedule_acc, conn=db_conn)
+    if schedule_acc is not None and apply_schedule_engine_timing_on_policy_denial(
+        step, schedule_acc
+    ):
+        stage_fields(step, "execution_timing")  # written by the failure transition's UPDATE
     synthetic = StepFailedEvent(
         saga_trace_id=saga.trace_id,
         namespace=saga.namespace,
@@ -2023,7 +2481,23 @@ async def _hold_commit_step_for_hitl(
     worker_args: dict[str, Any],
     db_conn: BaseDBAsyncClient,
     trace_context: dict[str, Any] | None,
+    schedule_acc: EngineTimingAccumulator | None = None,
 ) -> None:
+    """Hold a commit step for review of its resolved arguments.
+
+    Closes schedule timing and merges it into ``execution_timing`` before the hold write so
+    dispatch fields, hold state, and timing share one UPDATE.
+    """
+    if schedule_acc is not None:
+        schedule_acc.stop("schedule", bucket="schedule_ms")
+        engine_buckets = schedule_acc.to_dict()
+        if engine_buckets:
+            from common.execution_timing import merge_execution_timing
+
+            step.execution_timing = merge_execution_timing(
+                engine=engine_buckets,
+                existing=step.execution_timing if isinstance(step.execution_timing, dict) else None,
+            )
     args_for_review = worker_args if isinstance(worker_args, dict) else {}
     await _enter_hitl_hold(
         saga,
@@ -2068,6 +2542,7 @@ async def _build_commit_worker_command(
             worker_args=worker_args,
             db_conn=db_conn,
             trace_context=trace_context,
+            schedule_acc=schedule_acc,
         )
         return None
     cmd = DoCommitCommand(
@@ -2196,6 +2671,281 @@ async def _build_forward_worker_command(
     )
 
 
+async def _locked_forward_step(
+    saga: SagaInstance,
+    forward_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+    locked_step: SagaStepInstance | None,
+) -> SagaStepInstance | None:
+    """Forward row for ``forward_seq`` under FOR UPDATE: the caller's locked row, or fetch it."""
+    if locked_step is not None:
+        if (
+            locked_step.saga_trace_id != saga.trace_id
+            or locked_step.forward_seq != forward_seq
+            or locked_step.compensates_span_id is not None
+        ):
+            raise ValueError(
+                f"locked_step {locked_step.span_id} is not forward_seq={forward_seq} "
+                f"of saga {saga.trace_id}"
+            )
+        return locked_step
+    return (
+        await SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            forward_seq=forward_seq,
+            compensates_span_id__isnull=True,
+        )
+        .using_db(db_conn)
+        .select_for_update()
+        .first()
+    )
+
+
+def _trigger_blocked(
+    step: SagaStepInstance,
+    forward_seq: int,
+    *,
+    allow_from_awaiting_human: bool,
+    allow_retry_in_progress: bool,
+) -> bool:
+    """True (and logged) when ``step``'s current status forbids (re)dispatch."""
+    if step.status == StepStatus.COMPLETED:
+        logger.warning(
+            "Step forward_seq=%s is already %s. Ignoring trigger.",
+            forward_seq,
+            step.status,
+        )
+        return True
+    if step.status == StepStatus.IN_PROGRESS and not (
+        allow_from_awaiting_human or allow_retry_in_progress
+    ):
+        logger.warning(
+            "Step forward_seq=%s is already %s. Ignoring trigger.",
+            forward_seq,
+            step.status,
+        )
+        return True
+    if step.status == StepStatus.AWAITING_HUMAN and not allow_from_awaiting_human:
+        logger.warning(
+            "Step forward_seq=%s is AWAITING_HUMAN. Ignoring trigger (use HUMAN_RETRY).",
+            forward_seq,
+        )
+        return True
+    return False
+
+
+async def _dispatch_engine_native_step(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    *,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+    schedule_from: str,
+) -> None:
+    """Run spawn_sagas / join_sagas inline (no worker command)."""
+    from engine.child_sagas import execute_spawn_sagas, park_or_complete_join
+
+    # Child-saga orchestration runs nested savepoints and re-reads saga/step rows: persist
+    # the IN_PROGRESS transition first rather than carrying it staged through that code.
+    await flush_staged(step, conn=db_conn)
+    await get_registry().engine.on_step_started(
+        saga=saga,
+        step=step,
+        conn=db_conn,
+        trace_context=trace_context,
+        from_status=schedule_from,
+    )
+    if step.step_kind == "spawn_sagas":
+        await execute_spawn_sagas(
+            saga=saga,
+            step=step,
+            db_conn=db_conn,
+            trace_context=trace_context,
+        )
+    elif step.step_kind == "join_sagas":
+        await park_or_complete_join(
+            saga=saga,
+            step=step,
+            db_conn=db_conn,
+            trace_context=trace_context,
+        )
+    else:
+        raise ValueError(f"Unsupported engine-native kind {step.step_kind!r}")
+
+
+def _resolve_forward_worker_args(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    *,
+    hitl_retry_guidance: str | None,
+) -> dict[str, Any]:
+    """Resolve ``with`` bindings against saga context and validate them (raises ValueError)."""
+    missing_from: dict[str, str] = {}
+    worker_args = resolve_parameters_spec(
+        step.parameters_spec or {},
+        saga.context or {},
+        missing_from=missing_from,
+    )
+    assert_jsonpath_bindings_resolved(step_id=step.step_id, missing_from=missing_from)
+    validate_resolved_arguments_against_input_ports(
+        step_id=step.step_id,
+        resolved=worker_args,
+        input_ports=step.input_ports if isinstance(step.input_ports, dict) else None,
+    )
+    if step.step_kind == "reason" and (int(step.hitl_retry_count) > 0 or hitl_retry_guidance):
+        worker_args = merge_hitl_retry_into_arguments(
+            worker_args,
+            step,
+            guidance_override=hitl_retry_guidance,
+            attempt=int(step.hitl_retry_count),
+        )
+    return worker_args
+
+
+async def _emit_forward_command(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    *,
+    command: DoStepCommand | DoCommitCommand,
+    event_type: str,
+    schedule_acc: EngineTimingAccumulator,
+    schedule_from: str,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> None:
+    """Queue the worker command and write the dispatched step in a single UPDATE."""
+    await emit_saga_event(
+        topic=TOPIC_WORKER_COMMANDS,
+        event_type=event_type,
+        payload_schema=command,
+        conn=db_conn,
+    )
+    logger.info(
+        "Queued %s for step %s (forward_seq=%s)",
+        event_type,
+        step.span_id,
+        step.forward_seq,
+        extra={
+            "command": event_type,
+            "step_span_id": step.span_id,
+            "forward_seq": step.forward_seq,
+        },
+    )
+    apply_pending_engine_timing(
+        step,
+        engine_add=schedule_acc.to_dict(),
+        dispatch_anchor=time.perf_counter(),
+    )
+    # status / started_at / resolved_arguments (+ anything the caller staged, e.g. a retry
+    # reset) and the dispatch timing anchor: one UPDATE for the whole dispatch.
+    await save_fields(step, conn=db_conn, fields=["pending_engine_timing"])
+    await get_registry().engine.on_step_scheduled(
+        saga=saga,
+        step=step,
+        conn=db_conn,
+        trace_context=trace_context,
+    )
+    await get_registry().engine.on_step_started(
+        saga=saga,
+        step=step,
+        conn=db_conn,
+        trace_context=trace_context,
+        from_status=schedule_from,
+    )
+
+
+async def _dispatch_forward_step(
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    forward_seq: int,
+    *,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+    step_start_from_status: StepStatus | str | None,
+    allow_from_awaiting_human: bool,
+    allow_retry_in_progress: bool,
+    hitl_retry_guidance: str | None,
+    schedule_engine_add: dict[str, int] | None,
+) -> None:
+    """Body of ``trigger_step`` for a locked forward row (see there for the write contract)."""
+    if _trigger_blocked(
+        step,
+        forward_seq,
+        allow_from_awaiting_human=allow_from_awaiting_human,
+        allow_retry_in_progress=allow_retry_in_progress,
+    ):
+        return
+
+    schedule_from = status_value(
+        step_start_from_status if step_start_from_status is not None else step.status
+    )
+    step.status = StepStatus.IN_PROGRESS
+    step.started_at = datetime.now(UTC)
+    stage_fields(step, "status", "started_at")
+
+    schedule_acc = EngineTimingAccumulator()
+    for key, val in (schedule_engine_add or {}).items():
+        schedule_acc.add_ms(key, int(val))
+    schedule_acc.start("schedule")
+
+    try:
+        if is_engine_native_kind(step.step_kind):
+            schedule_acc.stop("schedule", bucket="schedule_ms")
+            await _dispatch_engine_native_step(
+                saga,
+                step,
+                db_conn=db_conn,
+                trace_context=trace_context,
+                schedule_from=schedule_from,
+            )
+            return
+        worker_args = _resolve_forward_worker_args(
+            saga, step, hitl_retry_guidance=hitl_retry_guidance
+        )
+        step.resolved_arguments = worker_args
+        stage_fields(step, "resolved_arguments")
+        # Policy denial / HITL hold write the step (incl. staged fields) themselves.
+        built = await _build_forward_worker_command(
+            saga=saga,
+            step=step,
+            worker_args=worker_args,
+            db_conn=db_conn,
+            trace_context=trace_context,
+            schedule_acc=schedule_acc,
+        )
+    except (ValidationError, ValueError) as e:
+        logger.warning(
+            "Cannot build the worker command for step %s (forward_seq=%s); failing the step: %s",
+            step.span_id,
+            forward_seq,
+            e,
+        )
+        synthetic = StepFailedEvent(
+            saga_trace_id=saga.trace_id,
+            namespace=saga.namespace,
+            event_type=EventType.STEP_FAILED.value,
+            step_span_id=step.span_id,
+            error_details={"code": "VALIDATION_ERROR", "message": str(e)},
+        )
+        await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
+        return
+    schedule_acc.stop("schedule", bucket="schedule_ms")
+    if built is None:
+        return
+    command, event_type = built
+    await _emit_forward_command(
+        saga,
+        step,
+        command=command,
+        event_type=event_type,
+        schedule_acc=schedule_acc,
+        schedule_from=schedule_from,
+        db_conn=db_conn,
+        trace_context=trace_context,
+    )
+
+
 # --- ACTION TRIGGERS
 @trace_step()
 async def trigger_step(
@@ -2209,16 +2959,26 @@ async def trigger_step(
     allow_retry_in_progress: bool = False,
     hitl_retry_guidance: str | None = None,
     schedule_engine_add: dict[str, int] | None = None,
+    locked_step: SagaStepInstance | None = None,
 ) -> None:
     """Queue DO_STEP (reason) or DO_COMMIT (commit) for the step; set IN_PROGRESS.
 
     Caller must be inside a transaction (db_conn). Reason steps load prompt from
     PROMPTS_ROOT and validate template variables. Commit steps resolve parameters only.
 
+    Step-row writes are coalesced (``engine.step_writes``): the step is written **once** per
+    dispatch outcome — queued (status, started_at, resolved_arguments, timing anchor), held
+    for HITL, or failed — including any fields the caller staged on ``locked_step`` (e.g. a
+    HITL / operator retry reset). Anything still staged when dispatch returns early (ignored
+    trigger, parked join) is flushed before returning.
+
     Args:
         saga: Saga instance (locked).
         forward_seq: Monotonic execution sequence of the step to run.
         db_conn: Transaction connection.
+        locked_step: The forward row for ``forward_seq``, when the caller already holds it
+            under ``SELECT … FOR UPDATE`` in ``db_conn`` (avoids re-fetching the row).
+            Required when the caller staged changes on that row.
 
     Returns:
         None. No-op if step missing, already IN_PROGRESS, or COMPLETED. On
@@ -2227,187 +2987,31 @@ async def trigger_step(
     Raises:
         ValueError: Reason step with no prompt_ref, or PROMPTS_ROOT/prompt load fails.
     """
-    step_to_run = (
-        await SagaStepInstance.filter(
-            saga_trace_id=saga.trace_id,
-            forward_seq=forward_seq,
-            compensates_span_id__isnull=True,
-        )
-        .using_db(db_conn)
-        .select_for_update()
-        .first()
+    step_to_run = await _locked_forward_step(
+        saga, forward_seq, db_conn=db_conn, locked_step=locked_step
     )
 
     if not step_to_run:
         logger.error(
-            "Saga %s tried to trigger non-existing step forward_seq: %s",
+            "Saga %s has no forward step at forward_seq=%s to dispatch",
             saga.trace_id,
             forward_seq,
         )
         return
 
-    if step_to_run.status == StepStatus.COMPLETED:
-        logger.warning(
-            "Step forward_seq=%s is already %s. Ignoring trigger.",
-            forward_seq,
-            step_to_run.status,
-        )
-        return
-    if step_to_run.status == StepStatus.IN_PROGRESS and not (
-        allow_from_awaiting_human or allow_retry_in_progress
-    ):
-        logger.warning(
-            "Step forward_seq=%s is already %s. Ignoring trigger.",
-            forward_seq,
-            step_to_run.status,
-        )
-        return
-    if step_to_run.status == StepStatus.AWAITING_HUMAN and not allow_from_awaiting_human:
-        logger.warning(
-            "Step forward_seq=%s is AWAITING_HUMAN. Ignoring trigger (use HUMAN_RETRY).",
-            forward_seq,
-        )
-        return
-
-    schedule_from = (
-        status_value(step_start_from_status)
-        if step_start_from_status is not None
-        else status_value(step_to_run.status)
-    )
-    step_to_run.status = StepStatus.IN_PROGRESS
-    step_to_run.started_at = datetime.now(UTC)
-    await step_to_run.save(using_db=db_conn)
-
-    schedule_acc = EngineTimingAccumulator()
-    if schedule_engine_add:
-        for key, val in schedule_engine_add.items():
-            schedule_acc.add_ms(key, int(val))
-    schedule_acc.start("schedule")
-
-    try:
-        if is_engine_native_kind(step_to_run.step_kind):
-            schedule_acc.stop("schedule", bucket="schedule_ms")
-            from engine.child_sagas import execute_spawn_sagas, park_or_complete_join
-
-            await get_registry().engine.on_step_started(
-                saga=saga,
-                step=step_to_run,
-                conn=db_conn,
-                trace_context=trace_context,
-                from_status=schedule_from,
-            )
-            if step_to_run.step_kind == "spawn_sagas":
-                await execute_spawn_sagas(
-                    saga=saga,
-                    step=step_to_run,
-                    db_conn=db_conn,
-                    trace_context=trace_context,
-                )
-            elif step_to_run.step_kind == "join_sagas":
-                await park_or_complete_join(
-                    saga=saga,
-                    step=step_to_run,
-                    db_conn=db_conn,
-                    trace_context=trace_context,
-                )
-            else:
-                raise ValueError(f"Unsupported engine-native kind {step_to_run.step_kind!r}")
-            return
-
-        missing_from: dict[str, str] = {}
-        worker_args = resolve_parameters_spec(
-            step_to_run.parameters_spec or {},
-            saga.context or {},
-            missing_from=missing_from,
-        )
-        assert_jsonpath_bindings_resolved(
-            step_id=step_to_run.step_id,
-            missing_from=missing_from,
-        )
-        validate_resolved_arguments_against_input_ports(
-            step_id=step_to_run.step_id,
-            resolved=worker_args,
-            input_ports=step_to_run.input_ports
-            if isinstance(step_to_run.input_ports, dict)
-            else None,
-        )
-        if step_to_run.step_kind == "reason" and (
-            int(step_to_run.hitl_retry_count) > 0 or hitl_retry_guidance
-        ):
-            worker_args = merge_hitl_retry_into_arguments(
-                worker_args,
-                step_to_run,
-                guidance_override=hitl_retry_guidance,
-                attempt=int(step_to_run.hitl_retry_count),
-            )
-        step_to_run.resolved_arguments = worker_args
-        await step_to_run.save(using_db=db_conn)
-
-        built = await _build_forward_worker_command(
-            saga=saga,
-            step=step_to_run,
-            worker_args=worker_args,
-            db_conn=db_conn,
-            trace_context=trace_context,
-            schedule_acc=schedule_acc,
-        )
-        schedule_acc.stop("schedule", bucket="schedule_ms")
-        if built is None:
-            if step_to_run.status == StepStatus.AWAITING_HUMAN and schedule_acc.to_dict():
-                from common.execution_timing import merge_execution_timing
-
-                step_to_run.execution_timing = merge_execution_timing(
-                    engine=schedule_acc.to_dict(),
-                    existing=step_to_run.execution_timing
-                    if isinstance(step_to_run.execution_timing, dict)
-                    else None,
-                )
-                await step_to_run.save(using_db=db_conn, update_fields=["execution_timing"])
-            return
-        command, event_type = built
-        log_cmd = event_type
-    except (ValidationError, ValueError) as e:
-        logger.exception(
-            "Failed to create worker command for step forward_seq=%s: %s",
-            forward_seq,
-            e,
-        )
-        synthetic = StepFailedEvent(
-            saga_trace_id=saga.trace_id,
-            namespace=saga.namespace,
-            event_type=EventType.STEP_FAILED.value,
-            step_span_id=step_to_run.span_id,
-            error_details={"code": "VALIDATION_ERROR", "message": str(e)},
-        )
-        await _apply_step_failure_lifecycle(saga, step_to_run, synthetic, db_conn)
-        return
-
-    logger.info("Queuing %s command for step forward_seq=%s", log_cmd, forward_seq)
-    await emit_saga_event(
-        topic=TOPIC_WORKER_COMMANDS,
-        event_type=event_type,
-        payload_schema=command,
-        conn=db_conn,
-    )
-    await persist_pending_engine_timing(
+    await _dispatch_forward_step(
+        saga,
         step_to_run,
-        engine_add=schedule_acc.to_dict(),
-        dispatch_anchor=time.perf_counter(),
-        conn=db_conn,
-    )
-    await get_registry().engine.on_step_scheduled(
-        saga=saga,
-        step=step_to_run,
-        conn=db_conn,
+        forward_seq,
+        db_conn=db_conn,
         trace_context=trace_context,
+        step_start_from_status=step_start_from_status,
+        allow_from_awaiting_human=allow_from_awaiting_human,
+        allow_retry_in_progress=allow_retry_in_progress,
+        hitl_retry_guidance=hitl_retry_guidance,
+        schedule_engine_add=schedule_engine_add,
     )
-    await get_registry().engine.on_step_started(
-        saga=saga,
-        step=step_to_run,
-        conn=db_conn,
-        trace_context=trace_context,
-        from_status=schedule_from,
-    )
+    await flush_staged(step_to_run, conn=db_conn)
 
 
 async def _finalize_saga_compensated(
@@ -2416,11 +3020,11 @@ async def _finalize_saga_compensated(
     *,
     trace_context: dict[str, Any] | None = None,
 ) -> None:
-    logger.info("Saga %s reached STATE_RESTORED.", saga.trace_id)
+    logger.info("Saga %s compensated", saga.trace_id, extra={"saga_status": "COMPENSATED"})
 
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATED
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -2468,7 +3072,7 @@ async def _emit_saga_failed_from_compensation(
 ) -> None:
     prior_saga_status = saga.status
     saga.status = SagaStatus.FAILED
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior_saga_status),
@@ -2512,37 +3116,56 @@ async def _emit_saga_failed_from_compensation(
     await on_child_saga_terminal(saga, db_conn, trace_context=trace_context)
 
 
-async def _load_forward_step_for_compensation(
+async def _lock_next_compensation_candidate(
     saga: SagaInstance,
-    forward_seq: int,
+    at_or_below_seq: int,
     db_conn: BaseDBAsyncClient,
 ) -> SagaStepInstance | None:
+    """Lock the highest forward row ``<= at_or_below_seq`` that needs undo work (one row).
+
+    Rows without declared compensation or outside the undo window are filtered in SQL
+    (``compensation_candidate_q``), and so are rows whose undo already succeeded (an undo row
+    ``COMPENSATED``), so they are neither transferred nor locked: with
+    ``ORDER BY forward_seq DESC LIMIT 1 FOR UPDATE`` Postgres locks only the returned row.
+    Served by ``idx_saga_step_instances_forward_seq (saga_trace_id, forward_seq)``; the undo
+    probes by ``idx_saga_step_instances_compensates_span_id``.
+
+    The returned row carries ``undo_in_flight``: whether an undo row for it is still
+    ``COMPENSATING``. Both undo probes are annotations on this same statement.
+    """
     return (
         await SagaStepInstance.filter(
+            compensation_candidate_q(),
             saga_trace_id=saga.trace_id,
-            forward_seq=forward_seq,
             compensates_span_id__isnull=True,
+            forward_seq__lte=at_or_below_seq,
         )
+        .annotate(
+            undo_done=_undo_row_exists(StepStatus.COMPENSATED),
+            undo_in_flight=_undo_row_exists(StepStatus.COMPENSATING),
+        )
+        .filter(undo_done=False)
         .using_db(db_conn)
         .select_for_update()
+        .order_by("-forward_seq")
         .first()
     )
 
 
-async def _undo_row_status_exists(
-    saga: SagaInstance,
-    forward_span_id: str,
-    undo_status: StepStatus,
-    db_conn: BaseDBAsyncClient,
-) -> bool:
-    return (
-        await SagaStepInstance.filter(
-            saga_trace_id=saga.trace_id,
-            compensates_span_id=forward_span_id,
-            status=undo_status,
-        )
-        .using_db(db_conn)
-        .exists()
+_STEP_TABLE = SagaStepInstance._meta.db_table
+
+
+def _undo_row_exists(status: StepStatus) -> RawSQL:
+    """``EXISTS`` an undo row in ``status`` for the outer forward row (same saga).
+
+    ``status`` is an enum member, never user input. The outer query is the unaliased step
+    table; the probe aliases it ``undo``.
+    """
+    return RawSQL(
+        f'EXISTS (SELECT 1 FROM "{_STEP_TABLE}" "undo" '
+        f'WHERE "undo"."saga_trace_id" = "{_STEP_TABLE}"."saga_trace_id" '
+        f'AND "undo"."compensates_span_id" = "{_STEP_TABLE}"."span_id" '
+        f'AND "undo"."status" = \'{status.value}\')'
     )
 
 
@@ -2576,13 +3199,6 @@ async def _schedule_compensation_for_forward(
     comp_tool_specs, comp_resource_specs = compensation_tool_resource_specs(comp_def)
     undo_max_turns = forward.max_turns
 
-    worker_row = await WorkerDefinition.get_or_none(
-        name=comp_worker,
-        namespace=saga.namespace,
-        version=comp_worker_version,
-    )
-    worker_snapshot = worker_snapshot_for_compensation(worker_row) if worker_row else None
-
     try:
         command = DoCompensationCommand(
             type=CommandType.EXECUTE_COMPENSATION,
@@ -2597,19 +3213,20 @@ async def _schedule_compensation_for_forward(
             failure_reason=forward.error_details,
             tool_specs=slim_tool_specs(comp_tool_specs),
             resource_specs=cast("list[ResourceSpec]", comp_resource_specs),
-            worker_snapshot=worker_snapshot,
+            worker_snapshot=worker_snapshot_for_compensation(comp_worker_version),
         )
     except ValidationError as exc:
-        logger.exception(
-            "Failed to create CompensationCommand for saga %s forward_seq %s: %s",
-            saga.trace_id,
+        logger.error(
+            "Cannot build the undo command for step %s (forward_seq=%s); saga %s fails: %s",
+            forward.span_id,
             forward.forward_seq,
+            saga.trace_id,
             exc,
         )
         forward_from_status = status_value(forward.status)
         forward.status = StepStatus.FAILED
         forward.error_details = {"code": "COMPENSATION_BUILD_ERROR", "msg": str(exc)}
-        await forward.save(using_db=db_conn)
+        await save_fields(forward, conn=db_conn, fields=["status", "error_details"])
         await get_registry().engine.on_step_transition(
             saga=saga,
             step=forward,
@@ -2631,6 +3248,26 @@ async def _schedule_compensation_for_forward(
         )
         return
 
+    schedule_acc.stop("comp_schedule", bucket="schedule_ms")
+    await emit_saga_event(
+        topic=TOPIC_WORKER_COMMANDS,
+        event_type=CommandType.EXECUTE_COMPENSATION.value,
+        payload_schema=command,
+        conn=db_conn,
+    )
+    logger.info(
+        "Queued EXECUTE_COMPENSATION for step %s (forward_seq=%s)",
+        forward.span_id,
+        forward.forward_seq,
+        extra={
+            "command": "EXECUTE_COMPENSATION",
+            "step_span_id": new_span,
+            "forward_seq": forward.forward_seq,
+        },
+    )
+    # The undo row is inserted with its dispatch timing (schedule buckets + perf_counter
+    # anchor) already set: one INSERT, no follow-up UPDATE. Same order as forward dispatch
+    # (``_emit_forward_command``): queue the command, write the row, then notify hooks.
     comp_step = await SagaStepInstance.create(
         span_id=new_span,
         compensates_span_id=forward.span_id,
@@ -2662,6 +3299,11 @@ async def _schedule_compensation_for_forward(
         output_schema=None,
         policy_name=None,
         pending_review_payload=None,
+        pending_engine_timing=merge_pending_engine(
+            None,
+            engine_add=schedule_acc.to_dict(),
+            dispatch_anchor=time.perf_counter(),
+        ),
         using_db=db_conn,
     )
     await get_registry().engine.on_step_created(
@@ -2679,20 +3321,45 @@ async def _schedule_compensation_for_forward(
         compensation_span_id=new_span,
     )
 
-    logger.info("Queuing compensation command for forward_seq=%s", forward.forward_seq)
 
-    schedule_acc.stop("comp_schedule", bucket="schedule_ms")
-    await emit_saga_event(
-        topic=TOPIC_WORKER_COMMANDS,
-        event_type=CommandType.EXECUTE_COMPENSATION.value,
-        payload_schema=command,
-        conn=db_conn,
+def _log_compensation_skip(saga: SagaInstance, *, lowest_seq: int, highest_seq: int) -> None:
+    """One line for forward rows the walk passed over without undo work."""
+    if lowest_seq > highest_seq:
+        return
+    logger.info(
+        "Saga %s compensation walk skipped forward_seq %s..%s "
+        "(no compensation declared, status not eligible, or already compensated).",
+        saga.trace_id,
+        lowest_seq,
+        highest_seq,
     )
-    await persist_pending_engine_timing(
-        comp_step,
-        engine_add=schedule_acc.to_dict(),
-        dispatch_anchor=time.perf_counter(),
-        conn=db_conn,
+
+
+async def _dispatch_compensation_for_forward(
+    saga: SagaInstance,
+    forward: SagaStepInstance,
+    db_conn: BaseDBAsyncClient,
+    *,
+    trace_context: dict[str, Any] | None,
+) -> None:
+    """Start undo work for ``forward`` (engine-native spawn wait, or a worker undo command)."""
+    if forward.step_kind == "spawn_sagas":
+        from engine.child_sagas import compensate_spawn_sagas_forward
+
+        # Either parks (children still running) or marks the spawn compensated and
+        # continues the LIFO walk itself.
+        await compensate_spawn_sagas_forward(
+            saga=saga,
+            forward=forward,
+            db_conn=db_conn,
+            trace_context=trace_context,
+        )
+        return
+    await _schedule_compensation_for_forward(
+        saga,
+        forward,
+        db_conn,
+        trace_context=trace_context,
     )
 
 
@@ -2703,49 +3370,35 @@ async def _advance_lifo_compensation(
     *,
     trace_context: dict[str, Any] | None = None,
 ) -> None:
-    """Walk compensatable forward rows by ``forward_seq`` DESC starting at ``from_seq``."""
-    seq = from_seq
-    while seq >= 0:
-        forward = await _load_forward_step_for_compensation(saga, seq, db_conn)
+    """Walk compensatable forward rows by ``forward_seq`` DESC starting at ``from_seq``.
+
+    Each step asks the database for the next forward row that needs undo work, so rows
+    without compensation, outside the undo window or already compensated cost nothing: they
+    are not read into the engine and not locked. Only the row acted on is locked. When no candidate remains,
+    the saga is COMPENSATED.
+    """
+    cursor = from_seq
+    while cursor >= 0:
+        forward = await _lock_next_compensation_candidate(saga, cursor, db_conn)
         if forward is None:
-            # Gaps should not exist for contiguous minting; skip missing seq.
-            logger.warning(
-                "Saga %s missing forward step at forward_seq %s during compensation walk.",
-                saga.trace_id,
-                seq,
-            )
-            seq -= 1
-            continue
+            break
+        _log_compensation_skip(saga, lowest_seq=forward.forward_seq + 1, highest_seq=cursor)
+        cursor = forward.forward_seq - 1
 
-        if not forward_step_has_compensation(forward):
+        # Defensive parity with the Python predicates (e.g. a JSON ``null`` compensation
+        # block is NOT NULL in SQL but ``None`` once loaded).
+        if not (
+            forward_step_has_compensation(forward) and forward_eligible_for_compensation(forward)
+        ):
             logger.info(
-                "Saga %s skipping compensation for forward_seq %s (no compensation declared).",
+                "Saga %s skipping compensation for forward_seq %s (not compensatable).",
                 saga.trace_id,
-                seq,
+                forward.forward_seq,
             )
-            seq -= 1
             continue
 
-        if not forward_eligible_for_compensation(forward):
-            logger.info(
-                "Saga %s skipping compensation for forward_seq %s (status=%s not eligible).",
-                saga.trace_id,
-                seq,
-                forward.status,
-            )
-            seq -= 1
-            continue
-
-        if await _undo_row_status_exists(saga, forward.span_id, StepStatus.COMPENSATED, db_conn):
-            logger.info(
-                "Saga %s forward span %s already compensated; advancing LIFO cursor.",
-                saga.trace_id,
-                forward.span_id,
-            )
-            seq -= 1
-            continue
-
-        if await _undo_row_status_exists(saga, forward.span_id, StepStatus.COMPENSATING, db_conn):
+        # Annotation set by ``_lock_next_compensation_candidate`` (not a model field).
+        if forward.undo_in_flight:  # pyright: ignore[reportAttributeAccessIssue]
             logger.warning(
                 "Saga %s compensation already in flight for forward span %s.",
                 saga.trace_id,
@@ -2753,28 +3406,12 @@ async def _advance_lifo_compensation(
             )
             return
 
-        if forward.step_kind == "spawn_sagas":
-            from engine.child_sagas import compensate_spawn_sagas_forward
-
-            advanced = await compensate_spawn_sagas_forward(
-                saga=saga,
-                forward=forward,
-                db_conn=db_conn,
-                trace_context=trace_context,
-            )
-            if not advanced:
-                return
-            # compensate_spawn_sagas_forward already continued LIFO
-            return
-
-        await _schedule_compensation_for_forward(
-            saga,
-            forward,
-            db_conn,
-            trace_context=trace_context,
+        await _dispatch_compensation_for_forward(
+            saga, forward, db_conn, trace_context=trace_context
         )
         return
 
+    _log_compensation_skip(saga, lowest_seq=0, highest_seq=cursor)
     await _finalize_saga_compensated(saga, db_conn, trace_context=trace_context)
 
 

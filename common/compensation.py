@@ -7,7 +7,19 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from common.models import SagaStepInstance
 
+from tortoise.expressions import Q
+
 from common.models import StepStatus
+
+# Forward statuses that may have committed partial external effects (undo window).
+COMPENSATION_ELIGIBLE_STATUSES: frozenset[StepStatus] = frozenset(
+    {
+        StepStatus.COMPLETED,
+        StepStatus.FAILED,
+        StepStatus.TIMED_OUT,
+        StepStatus.IN_PROGRESS,
+    }
+)
 
 
 def forward_step_has_compensation(forward: SagaStepInstance) -> bool:
@@ -25,12 +37,21 @@ def forward_step_has_compensation(forward: SagaStepInstance) -> bool:
 
 def forward_eligible_for_compensation(forward: SagaStepInstance) -> bool:
     """Forward rows that may have committed partial external effects."""
-    return forward.status in {
-        StepStatus.COMPLETED,
-        StepStatus.FAILED,
-        StepStatus.TIMED_OUT,
-        StepStatus.IN_PROGRESS,
-    }
+    return forward.status in COMPENSATION_ELIGIBLE_STATUSES
+
+
+def compensation_candidate_q() -> Q:
+    """SQL form of ``forward_step_has_compensation`` AND ``forward_eligible_for_compensation``.
+
+    Lets the LIFO walk ask the database for the next row that actually needs undo work instead
+    of loading every forward row in between. Keep in sync with the two predicates above
+    (parity is asserted in ``tests/unit/test_compensation_skip.py``).
+    """
+    has_compensation = Q(step_kind="spawn_sagas") | (
+        Q(compensation_definition__isnull=False) & ~Q(step_kind="join_sagas")
+    )
+    eligible = Q(status__in=sorted(s.value for s in COMPENSATION_ELIGIBLE_STATUSES))
+    return has_compensation & eligible
 
 
 def _normalize_spec_list(items: object, *, fallback_key: str) -> list[dict[str, Any]]:

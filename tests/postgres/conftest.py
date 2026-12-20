@@ -25,7 +25,10 @@ TRUNCATE TABLE
   saga_instances,
   provider_secrets,
   worker_definitions,
-  saga_definitions
+  saga_definitions,
+  step_definitions,
+  saga_children,
+  processed_operator_recoveries
 RESTART IDENTITY CASCADE;
 """
 
@@ -101,3 +104,13 @@ async def _truncate_tables(request: pytest.FixtureRequest):
 @pytest.fixture
 def migrations_dir() -> Path:
     return _MIGRATIONS_DIR
+
+
+@pytest.fixture
+def sql_recorder(monkeypatch: pytest.MonkeyPatch):
+    """Record SQL round trips (statement kinds, tables, rows read/locked) for budget tests."""
+    from tests.postgres.sql_budget import SqlRecorder, install
+
+    recorder = SqlRecorder()
+    install(recorder, monkeypatch)
+    return recorder

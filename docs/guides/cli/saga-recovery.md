@@ -26,6 +26,8 @@ Re-queue a stuck **forward** step on a **`RUNNING`** saga where the step is **`I
 
 By default, if an active worker process still holds a valid, **non-stale** claim on the step's command, the engine returns **`claim_active`**. This guardrail prevents accidentally double-delivering tasks while the original worker is still trying to finish. After automatic reap windows expire, a bare retry can succeed; otherwise pass `--force` to release the claim early (commit steps also need `--allow-destructive`).
 
+If the worker already finished the step but the engine failed to ingest its `STEP_COMPLETED` result (the `engine-events` row is `FAILED`), a bare `retry-step` replays that stored result instead of running the step again. `--force` skips the replay and re-runs the step. `retry-compensation` does the same for a stored `STEP_COMPENSATED`.
+
 ```bash
 warden saga retry-step <trace_id> <step_span_id>
 ```
@@ -66,6 +68,8 @@ When retrying compensation, pass the `span_id` of the **compensation step itself
 :::
 
 Saga must be **`COMPENSATING`** or **`FAILED`**; the compensation step may be **`FAILED`**, **`IN_PROGRESS`**, or **`COMPENSATING`**.
+
+A `spawn_sagas` undo row shown as `COMPENSATING` is the unwind waiting for that spawn's child sagas to finish; it has no worker command and returns **409** here. It completes on its own when the last child is terminal.
 
 | Flag | Description |
 |------|-------------|

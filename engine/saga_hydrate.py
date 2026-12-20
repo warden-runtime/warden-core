@@ -37,6 +37,40 @@ from common.skills import (
 )
 from common.step_hydrate import hydrate_authoring_blueprint
 from pydantic import ValidationError
+from tortoise.expressions import Q
+
+
+def _missing_step_error(
+    *, namespace: str, name: str, version: str
+) -> CatalogDefinitionNotFoundError:
+    return CatalogDefinitionNotFoundError(
+        kind="step",
+        namespace=namespace,
+        name=name,
+        version=version,
+        message=(
+            f"Step definition {name!r}@{version} is not registered in namespace "
+            f"{namespace!r}. Please register this step manifest first."
+        ),
+    )
+
+
+def _step_blueprint_from_row(
+    row: StepDefinition,
+    *,
+    namespace: str,
+    name: str,
+    version: str,
+) -> ReasonStepBlueprint | CommitStepBlueprint:
+    """Parse an active catalog row (raises for an inactive row or an invalid body)."""
+    if not row.is_active:
+        raise InactiveCatalogDefinitionError(
+            kind="step", namespace=namespace, name=name, version=version
+        )
+    try:
+        return parse_step_blueprint(row.body)
+    except ValidationError as exc:
+        raise manifest_validation_error(exc) from exc
 
 
 async def load_step_blueprint(
@@ -52,24 +86,21 @@ async def load_step_blueprint(
         version=version,
     ).first()
     if row is None:
-        raise CatalogDefinitionNotFoundError(
-            kind="step",
-            namespace=namespace,
-            name=name,
-            version=version,
-            message=(
-                f"Step definition {name!r}@{version} is not registered in namespace "
-                f"{namespace!r}. Please register this step manifest first."
-            ),
-        )
-    if not row.is_active:
-        raise InactiveCatalogDefinitionError(
-            kind="step", namespace=namespace, name=name, version=version
-        )
-    try:
-        return parse_step_blueprint(row.body)
-    except ValidationError as exc:
-        raise manifest_validation_error(exc) from exc
+        raise _missing_step_error(namespace=namespace, name=name, version=version)
+    return _step_blueprint_from_row(row, namespace=namespace, name=name, version=version)
+
+
+async def _load_step_rows(
+    *,
+    namespace: str,
+    refs: list[tuple[str, str]],
+) -> dict[tuple[str, str], StepDefinition]:
+    """Catalog rows for ``refs`` keyed by ``(name, version)`` — one query for all refs."""
+    if not refs:
+        return {}
+    match_any = Q(*(Q(name=name, version=version) for name, version in refs), join_type="OR")
+    rows = await StepDefinition.filter(match_any, namespace=namespace)
+    return {(row.name, row.version): row for row in rows}
 
 
 async def _embed_resolved_assets_on_step_dict(
@@ -323,19 +354,24 @@ async def load_catalog_for_authoring(
     authoring: SagaAuthoringBlueprint,
     namespace: str,
 ) -> dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint]:
-    """Load active step blueprints for every ``use:`` ref in the authoring graph."""
+    """Load active step blueprints for every ``use:`` ref in the authoring graph (one query)."""
     loaded: dict[tuple[str, str], ReasonStepBlueprint | CommitStepBlueprint] = {}
     missing: list[str] = []
     inactive: list[str] = []
-    for step_name, step_version in collect_authoring_step_refs(authoring):
+    refs = collect_authoring_step_refs(authoring)
+    rows = await _load_step_rows(namespace=namespace, refs=list(dict.fromkeys(refs)))
+    for step_name, step_version in refs:
+        row = rows.get((step_name, step_version))
+        if row is None:
+            missing.append(f"{step_name}@{step_version}")
+            continue
         try:
-            loaded[(step_name, step_version)] = await load_step_blueprint(
+            loaded[(step_name, step_version)] = _step_blueprint_from_row(
+                row,
                 namespace=namespace,
                 name=step_name,
                 version=step_version,
             )
-        except CatalogDefinitionNotFoundError:
-            missing.append(f"{step_name}@{step_version}")
         except InactiveCatalogDefinitionError:
             inactive.append(f"{step_name}@{step_version}")
     if missing:

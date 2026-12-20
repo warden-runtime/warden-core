@@ -24,7 +24,13 @@ async def fetch_worker_command_outbox_created_at(
     idempotency_key: str,
     conn: BaseDBAsyncClient,
 ) -> Any:
-    row = (
+    """``created_at`` of the step's worker command outbox row (None when absent).
+
+    Reads that one column only: the row's ``payload`` is the full worker command (up to
+    ``OUTBOX_MAX_PAYLOAD_BYTES``). Served by the ``(namespace, destination_topic,
+    idempotency_key)`` unique index.
+    """
+    return (
         await OutboxEvent.filter(
             namespace=namespace,
             destination_topic=TOPIC_WORKER_COMMANDS,
@@ -32,8 +38,8 @@ async def fetch_worker_command_outbox_created_at(
         )
         .using_db(conn)
         .first()
+        .values_list("created_at", flat=True)
     )
-    return row.created_at if row is not None else None
 
 
 async def finalize_step_execution_timing(
@@ -46,14 +52,18 @@ async def finalize_step_execution_timing(
     """Merge worker + staged + ingest engine buckets onto the step row."""
     pending = step.pending_engine_timing if isinstance(step.pending_engine_timing, dict) else {}
     ingest = ingest_acc or EngineTimingAccumulator()
-    ingest.record_dispatch_to_ingest(
-        pending=pending,
-        outbox_created_at=await fetch_worker_command_outbox_created_at(
-            namespace=step.namespace,
-            idempotency_key=step.idempotency_key,
-            conn=conn,
-        ),
-    )
+    # The perf_counter anchor staged at dispatch is the primary source; the outbox timestamp
+    # is only a fallback (anchor cleared by a recovery requeue, stale after a restart, …), so
+    # it is looked up only when the anchor gives no value.
+    if not ingest.record_dispatch_to_ingest(pending=pending):
+        ingest.record_dispatch_to_ingest(
+            pending=pending,
+            outbox_created_at=await fetch_worker_command_outbox_created_at(
+                namespace=step.namespace,
+                idempotency_key=step.idempotency_key,
+                conn=conn,
+            ),
+        )
     engine_buckets = engine_timing_from_pending(pending)
     for key, val in ingest.to_dict().items():
         engine_buckets[key] = engine_buckets.get(key, 0) + val
@@ -117,30 +127,31 @@ async def merge_step_timing_if_needed(
         await finalize_step_execution_timing(step, worker_timing=worker_timing, conn=conn)
 
 
-async def persist_schedule_engine_timing_on_policy_denial(
+def apply_schedule_engine_timing_on_policy_denial(
     step: SagaStepInstance,
     schedule_acc: EngineTimingAccumulator,
-    *,
-    conn: BaseDBAsyncClient,
-) -> None:
+) -> bool:
+    """Set schedule buckets on ``execution_timing`` in memory; True when the field changed.
+
+    The caller persists it with the failure transition's single step write.
+    """
     schedule_acc.stop("schedule", bucket="schedule_ms")
     if not schedule_acc.to_dict():
-        return
+        return False
     step.execution_timing = merge_execution_timing(engine=schedule_acc.to_dict())
-    await step.save(using_db=conn, update_fields=["execution_timing"])
+    return True
 
 
-async def persist_pending_engine_timing(
+def apply_pending_engine_timing(
     step: SagaStepInstance,
     *,
     engine_add: dict[str, int] | None = None,
     dispatch_anchor: float | None = None,
-    conn: BaseDBAsyncClient,
 ) -> None:
+    """Merge engine buckets / dispatch anchor into ``pending_engine_timing`` in memory."""
     pending = step.pending_engine_timing if isinstance(step.pending_engine_timing, dict) else None
     step.pending_engine_timing = merge_pending_engine(
         pending,
         engine_add=engine_add,
         dispatch_anchor=dispatch_anchor,
     )
-    await step.save(using_db=conn, update_fields=["pending_engine_timing"])

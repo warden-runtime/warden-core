@@ -74,7 +74,8 @@ def _resolve_from_binding(
     try:
         match = parse(path_string).find(context)
     except Exception as e:
-        logger.exception("JSONPath '%s' for key '%s': %s", path_string, key, e)
+        # A manifest error, reported as an unresolved binding (the step fails with it).
+        logger.warning("Invalid JSONPath %r for with.%s: %s", path_string, key, e)
         if missing_from is not None:
             missing_from[key] = path_string
         return None

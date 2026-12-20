@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from common.config import get_settings
+from common.db_startup import warn_if_pool_too_small
 from common.plugins.messaging_wire import wire_messaging_from_registry
 from common.plugins.registry import get_registry
 from common.telemetry import configure_logging, setup_telemetry
@@ -75,10 +76,17 @@ async def main():
     api_task = asyncio.create_task(run_api_server())
     await api_listening.wait()
 
+    settings = get_settings()
+    warn_if_pool_too_small(
+        db_url=settings.db_url,
+        max_in_flight=settings.engine_max_in_flight,
+        setting="ENGINE_MAX_IN_FLIGHT",
+    )
     consumer = get_registry().messaging.create_consumer(
         topic=TOPIC_ORCHESTRATOR_EVENTS,
         group_id="engine_consumer_group",
         handler=process_saga_event,
+        max_in_flight=settings.engine_max_in_flight,
     )
     consumer_task = asyncio.create_task(consumer.start())
     shutdown = asyncio.Event()

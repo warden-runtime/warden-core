@@ -22,7 +22,9 @@ from common.loops import (
 from common.models import SagaInstance, SagaStepInstance
 from common.utils import coerce_dict
 
+from engine.saga_rows import load_loop_definition, load_saga_fields
 from engine.step_materialize import materialize_executable_steps
+from engine.step_writes import save_fields
 
 if TYPE_CHECKING:
     from tortoise.backends.base.client import BaseDBAsyncClient
@@ -87,7 +89,7 @@ async def _fail_saga_after_successful_body(
 
     prior = saga.status
     saga.status = SagaStatus.COMPENSATING
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["status"])
     await get_registry().engine.on_saga_transition(
         saga=saga,
         from_status=status_value(prior),
@@ -129,6 +131,7 @@ async def _exit_loop(
         max_iterations=max_iterations,
     )
     saga.context = ctx
+    await load_saga_fields(saga, "frozen_steps", conn=db_conn)
     frozen_steps = list(saga.frozen_steps or [])
     loop_state = coerce_dict(saga.loop_state)
     from_index = int(loop_state.get("next_blueprint_index") or 0)
@@ -137,7 +140,7 @@ async def _exit_loop(
         from_blueprint_index=from_index,
     )
     saga.loop_state = new_loop_state
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["context", "loop_state"])
 
     if not segment:
         await schedule_next(
@@ -152,7 +155,7 @@ async def _exit_loop(
     if active:
         set_loop_context_status(ctx, str(active), iteration=1, status=LOOP_STATUS_RUNNING)
         saga.context = ctx
-        await saga.save(using_db=db_conn)
+        await save_fields(saga, conn=db_conn, fields=["context"])
 
     await _mint_and_schedule(
         saga,
@@ -184,7 +187,7 @@ async def _continue_loop(
         max_iterations=max_iterations,
     )
     saga.context = ctx
-    await saga.save(using_db=db_conn)
+    await save_fields(saga, conn=db_conn, fields=["context"])
     body_specs = mint_loop_iteration_body(loop_def, iteration=next_iteration)
     await _mint_and_schedule(
         saga,
@@ -227,7 +230,7 @@ async def _evaluate_until_or_fail(
             max_iterations=max_iterations,
         )
         saga.context = ctx
-        await saga.save(using_db=db_conn)
+        await save_fields(saga, conn=db_conn, fields=["context"])
         await _fail_saga_after_successful_body(
             saga,
             step,
@@ -260,12 +263,13 @@ async def handle_possible_loop_boundary(
     if not loop_id:
         return False
 
-    loop_def = coerce_dict(saga.loop_definitions).get(loop_id)
-    if not isinstance(loop_def, dict):
+    loop_def = await load_loop_definition(saga, loop_id, conn=db_conn)
+    if loop_def is None:
         logger.error(
-            "Saga %s missing loop_definitions for loop_id=%s",
+            "Saga %s has no definition for loop %s (step %s)",
             saga.trace_id,
             loop_id,
+            step.span_id,
         )
         return False
     if not is_last_body_step(step, loop_def):
@@ -311,7 +315,7 @@ async def handle_possible_loop_boundary(
             max_iterations=max_iterations,
         )
         saga.context = ctx
-        await saga.save(using_db=db_conn)
+        await save_fields(saga, conn=db_conn, fields=["context"])
         await _fail_saga_after_successful_body(
             saga,
             step,

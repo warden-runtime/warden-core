@@ -19,8 +19,7 @@ async def init_db():
     """
     db_url = get_settings().db_url
 
-    # If WORKER_MAX_IN_FLIGHT is raised materially (e.g. >8), set Tortoise pool max_size
-    # to at least worker_max_in_flight so concurrent handlers do not stall on connections.
+    # Pool sizing vs WORKER_MAX_IN_FLIGHT is checked at startup (warn_if_pool_too_small).
 
     # Security: Don't log the password
     safe_url = db_url.split("@")[-1] if "@" in db_url else "db_host"

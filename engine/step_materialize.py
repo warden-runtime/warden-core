@@ -205,22 +205,27 @@ async def materialize_executable_steps(
     ``step_specs`` may include ``_loop_id`` / ``_loop_iteration`` annotations from
     loop materialization helpers. Compensation, policy, and output_schema must already
     be embedded on each frozen step dict (start hydrate).
+
+    All rows are written in one bulk INSERT (not one per step); ``on_step_created`` then
+    fires per step, in ``forward_seq`` order, once every row exists.
     """
-    created: list[SagaStepInstance] = []
-    forward_seq = start_forward_seq
-    order_index = start_order_index
-
-    for step_spec in step_specs:
-        fields = _step_create_fields(
-            saga=saga,
-            step_spec=step_spec,
-            forward_seq=forward_seq,
-            order_index=order_index,
+    steps = [
+        SagaStepInstance(
+            **_step_create_fields(
+                saga=saga,
+                step_spec=step_spec,
+                forward_seq=start_forward_seq + offset,
+                order_index=start_order_index + offset,
+            )
         )
-        step = await SagaStepInstance.create(**fields, using_db=conn)
+        for offset, step_spec in enumerate(step_specs)
+    ]
+    if steps:
+        await SagaStepInstance.bulk_create(steps, using_db=conn)
+        for step in steps:
+            # ``bulk_create`` leaves instances marked unsaved; mark them as ``create`` would, so
+            # a later full ``save()`` (no update_fields) is an UPDATE, not a second INSERT.
+            step._saved_in_db = True
+    for step in steps:
         await get_registry().engine.on_step_created(saga=saga, step=step, conn=conn)
-        created.append(step)
-        forward_seq += 1
-        order_index += 1
-
-    return created
+    return steps
