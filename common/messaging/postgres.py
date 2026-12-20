@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket
 from contextlib import suppress
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -32,7 +33,31 @@ logger = logging.getLogger(__name__)
 DEFAULT_POLL_INTERVAL = 1.0  # seconds
 DEFAULT_BATCH_SIZE = 10
 
+# Waits between attempts for a handler that hit a transient database error
+# (``retry_transient``). Long enough in total to ride out a Postgres restart.
+TRANSIENT_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
+    asyncpg.PostgresConnectionError,  # class 08
+    asyncpg.TransactionRollbackError,  # class 40: deadlock, serialization failure
+    asyncpg.InsufficientResourcesError,  # class 53: too many connections, out of memory
+    asyncpg.OperatorInterventionError,  # class 57: shutdown, starting up, query canceled
+    asyncpg.LockNotAvailableError,
+    asyncpg.InterfaceError,  # connection or pool closed underneath the handler
+    ConnectionError,
+    TimeoutError,
+    socket.gaierror,
+)
+
 _ENVELOPE_FIELDS = ("event_type", "saga_trace_id", "namespace", "step_span_id")
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """True when ``exc`` says the database was unavailable or busy, not that the event is bad."""
+    # asyncpg's client-side DataError (an unencodable argument) is also an InterfaceError.
+    return isinstance(exc, _TRANSIENT_ERRORS) and not isinstance(
+        exc, asyncpg.DataError | ValueError
+    )
 
 
 def _parse_json_value(value: Any, *, on_decode_error: Any) -> Any:
@@ -215,6 +240,11 @@ class PostgresQueueConsumer(MessageQueueConsumer):
     an earlier row held by an uncommitted claim still reads as ``PENDING`` and blocks later
     rows.
 
+    **Transient errors** (``retry_transient``; requires an idempotent, transactional handler).
+    A database error such as a deadlock or a lost connection is retried in place with backoff.
+    The row stays ``IN_PROGRESS`` meanwhile, so per-saga order holds. When the attempts run out
+    it is left ``IN_PROGRESS`` for outbox reap to redeliver, never marked ``FAILED``.
+
     Idle wait uses a fixed poll interval, or (when wake_enabled) LISTEN/NOTIFY on a
     dedicated asyncpg connection with the poll interval as a safety timeout. A handler
     finishing also ends the idle wait so freed capacity can refill immediately.
@@ -231,6 +261,7 @@ class PostgresQueueConsumer(MessageQueueConsumer):
         max_in_flight: int = 1,
         wake_enabled: bool = False,
         per_saga_fifo: bool = False,
+        retry_transient: bool = False,
     ) -> None:
         if max_in_flight < 1:
             raise ValueError("max_in_flight must be >= 1")
@@ -242,6 +273,7 @@ class PostgresQueueConsumer(MessageQueueConsumer):
         self._max_in_flight = max_in_flight
         self._wake_enabled = wake_enabled
         self._per_saga_fifo = per_saga_fifo
+        self._retry_transient = retry_transient
         # Backstop only: claiming is bounded by free slots, so handlers never queue here.
         self._semaphore = asyncio.Semaphore(max_in_flight)
         self._in_flight: set[asyncio.Task[None]] = set()
@@ -446,6 +478,53 @@ class PostgresQueueConsumer(MessageQueueConsumer):
             q = q.filter(status=require_current)
         return await q.update(status=status, updated_at=now)
 
+    async def _handle_and_complete(self, outbox_id: Any, payload: dict[str, Any]) -> int:
+        """Run the handler and mark the row COMPLETED, retrying transient database errors.
+
+        Both are retried together: if only the status update failed, the handler's own dedup
+        makes the second run a no-op. Returns the number of rows marked (0 if reaped).
+        """
+        delays = TRANSIENT_RETRY_DELAYS_S if self._retry_transient else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                await self.handler(payload)
+                return await self._set_outbox_status(
+                    outbox_id,
+                    status=OutboxStatus.COMPLETED,
+                    require_current=OutboxStatus.IN_PROGRESS,
+                )
+            except Exception as e:
+                if (
+                    attempt == len(delays)
+                    or self._shutdown.is_set()
+                    or not is_transient_db_error(e)
+                ):
+                    raise
+                logger.warning(
+                    "Transient database error for outbox id %s (attempt %d); retrying in %.2fs: %r",
+                    outbox_id,
+                    attempt + 1,
+                    delays[attempt],
+                    e,
+                )
+                with suppress(TimeoutError):  # shutdown ends the wait early
+                    await asyncio.wait_for(self._shutdown.wait(), timeout=delays[attempt])
+        raise AssertionError("unreachable")
+
+    async def _defer_after_transient_error(self, outbox_id: Any, exc: Exception) -> None:
+        """Keep the row deliverable: PENDING when stopping, else IN_PROGRESS until outbox reap."""
+        if self._shutdown.is_set():
+            with suppress(Exception):  # database still down: outbox reap picks the row up
+                await self._release_claimed([outbox_id])
+            return
+        logger.error(
+            "Transient database error persisted for outbox id %s; left IN_PROGRESS for "
+            "redelivery by outbox reap: %r",
+            outbox_id,
+            exc,
+            exc_info=exc,
+        )
+
     async def _process_row(self, row: dict[str, Any]) -> None:
         """Handle a row already claimed (status IN_PROGRESS)."""
         async with self._semaphore:
@@ -453,18 +532,16 @@ class PostgresQueueConsumer(MessageQueueConsumer):
             payload = await asyncio.to_thread(_assemble_consumer_payload, row)
 
             try:
-                await self.handler(payload)
-                updated = await self._set_outbox_status(
-                    outbox_id,
-                    status=OutboxStatus.COMPLETED,
-                    require_current=OutboxStatus.IN_PROGRESS,
-                )
+                updated = await self._handle_and_complete(outbox_id, payload)
                 if not updated:
                     logger.info(
                         "outbox_completion_skipped_reaped id=%s reason=status_no_longer_in_progress",
                         outbox_id,
                     )
             except Exception as e:
+                if self._retry_transient and is_transient_db_error(e):
+                    await self._defer_after_transient_error(outbox_id, e)
+                    return
                 logger.exception("Handler failed for outbox id %s: %s", outbox_id, e)
                 updated = await self._set_outbox_status(
                     outbox_id,

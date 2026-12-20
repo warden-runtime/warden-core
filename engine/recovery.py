@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from common.command_specs import slim_tool_specs
 from common.compensation_context import (
@@ -32,7 +32,7 @@ from common.processed_command_reap import (
     release_worker_claim_for_retry,
 )
 from common.schemas.engine_events import AuditEngineEventType
-from common.topics import TOPIC_WORKER_COMMANDS
+from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
 from common.utils import status_value
 from common.worker_ref import resolve_worker_from_compensation
 from pydantic import ValidationError
@@ -164,6 +164,115 @@ async def _requeue_worker_outbox(
     return row.status == OutboxStatus.PENDING
 
 
+async def _replay_failed_result(
+    *,
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    event_type: EventType,
+    conn: BaseDBAsyncClient,
+    recovery_kind: str,
+    token: str,
+    reason: str | None,
+    **hook_kwargs: Any,
+) -> dict[str, str] | None:
+    """Requeue the step's successful worker result if the engine failed to ingest it.
+
+    The work is already done, so its stored result is delivered again instead of running the
+    step (and its side effects) a second time. Every retry deletes or rejects earlier results,
+    so a ``FAILED`` row belongs to the current attempt. Returns the recovery response, or None
+    when there is nothing to replay.
+    """
+    replayed = (
+        await OutboxEvent.filter(
+            namespace=saga.namespace,
+            saga_trace_id=saga.trace_id,
+            step_span_id=step.span_id,
+            destination_topic=TOPIC_ORCHESTRATOR_EVENTS,
+            event_type=event_type.value,
+            status=OutboxStatus.FAILED,
+        )
+        .using_db(conn)
+        .update(status=OutboxStatus.PENDING, updated_at=utc_now())
+    )
+    if not replayed:
+        return None
+    logger.info(
+        "Replaying stored %s for step %s instead of re-running it",
+        event_type.value,
+        step.span_id,
+    )
+    await get_registry().engine.on_operator_recovery_requested(
+        saga=saga,
+        step=step,
+        recovery_kind=recovery_kind,
+        conn=conn,
+        force=False,
+        recovery_token=token,
+        reason=reason,
+        **hook_kwargs,
+    )
+    return {
+        "status": "requeued",
+        "idempotency_key": step.idempotency_key,
+        "worker_command_key": step.idempotency_key,
+        "recovery_token": token,
+    }
+
+
+async def _replay_step_completed(
+    *,
+    saga: SagaInstance,
+    step: SagaStepInstance,
+    conn: BaseDBAsyncClient,
+    force: bool,
+    allow_destructive: bool,
+    token: str,
+    reason: str | None,
+) -> dict[str, str] | None:
+    """``retry-step``: replay a stored ``STEP_COMPLETED``; ``force`` re-runs the step instead."""
+    if force:
+        return None
+    return await _replay_failed_result(
+        saga=saga,
+        step=step,
+        event_type=EventType.STEP_COMPLETED,
+        conn=conn,
+        recovery_kind="retry-step",
+        token=token,
+        reason=reason,
+        allow_destructive=allow_destructive,
+        prior_idempotency_key=step.idempotency_key,
+        new_idempotency_key=step.idempotency_key,
+    )
+
+
+async def _replay_step_compensated(
+    *,
+    saga: SagaInstance,
+    comp_step: SagaStepInstance,
+    conn: BaseDBAsyncClient,
+    force: bool,
+    token: str,
+    reason: str | None,
+) -> dict[str, str] | None:
+    """``retry-compensation``: replay a stored ``STEP_COMPENSATED`` while the undo is open."""
+    if (
+        force
+        or saga.status != SagaStatus.COMPENSATING
+        or comp_step.status != StepStatus.COMPENSATING
+    ):
+        return None
+    return await _replay_failed_result(
+        saga=saga,
+        step=comp_step,
+        event_type=EventType.STEP_COMPENSATED,
+        conn=conn,
+        recovery_kind="retry-compensation",
+        token=token,
+        reason=reason,
+    )
+
+
 async def _clear_compensation_ingest_dedup(
     saga_trace_id: str,
     step_span_id: str,
@@ -260,6 +369,19 @@ async def _emit_compensation_retry(
     )
 
 
+def _assert_step_retryable(saga: SagaInstance, step: SagaStepInstance) -> None:
+    if saga.status != SagaStatus.RUNNING:
+        raise RecoveryConflictError(
+            f"Saga status is {saga.status}; expected RUNNING for retry-step."
+        )
+    if step.compensates_span_id is not None:
+        raise RecoveryConflictError("retry-step applies to forward steps only.")
+    if step.status != StepStatus.IN_PROGRESS:
+        raise RecoveryConflictError(
+            f"Step status is {step.status}; expected IN_PROGRESS for retry-step."
+        )
+
+
 async def _execute_step_retry(
     conn: BaseDBAsyncClient,
     *,
@@ -277,16 +399,7 @@ async def _execute_step_retry(
         step_span_id=step_span_id,
         conn=conn,
     )
-    if saga.status != SagaStatus.RUNNING:
-        raise RecoveryConflictError(
-            f"Saga status is {saga.status}; expected RUNNING for retry-step."
-        )
-    if step.compensates_span_id is not None:
-        raise RecoveryConflictError("retry-step applies to forward steps only.")
-    if step.status != StepStatus.IN_PROGRESS:
-        raise RecoveryConflictError(
-            f"Step status is {step.status}; expected IN_PROGRESS for retry-step."
-        )
+    _assert_step_retryable(saga, step)
 
     from common.schemas.saga import is_engine_native_kind
 
@@ -348,6 +461,17 @@ async def _execute_step_retry(
         allow_destructive=allow_destructive,
     )
     prior_key = step.idempotency_key
+    replayed = await _replay_step_completed(
+        saga=saga,
+        step=step,
+        conn=conn,
+        force=force,
+        allow_destructive=allow_destructive,
+        token=token,
+        reason=reason,
+    )
+    if replayed is not None:
+        return replayed
     try:
         await _handle_active_claim(idempotency_key=prior_key, force=force, conn=conn)
     except RecoveryClaimActiveError:
@@ -502,6 +626,11 @@ async def _execute_compensation_retry(
     )
     if forward is None:
         raise RecoveryNotFoundError("Forward step for compensation not found.")
+    replayed = await _replay_step_compensated(
+        saga=saga, comp_step=comp_step, conn=conn, force=force, token=token, reason=reason
+    )
+    if replayed is not None:
+        return replayed
     if saga.status == SagaStatus.FAILED:
         saga.status = SagaStatus.COMPENSATING
         await save_fields(saga, conn=conn, fields=["status"])

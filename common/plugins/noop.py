@@ -218,6 +218,9 @@ class DefaultMessagingFactory:
             # several events in flight. Worker commands are not ordered: a retry command must
             # not wait behind a stuck earlier command of the same saga.
             per_saga_fifo=topic == settings.topic_orchestrator_events,
+            # Engine ingest is one deduplicated transaction, so it is safe to re-run. A worker
+            # command is not: its claim is committed before the LLM / tool call.
+            retry_transient=topic == settings.topic_orchestrator_events,
         )
 
 
