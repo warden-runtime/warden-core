@@ -134,8 +134,16 @@ async def test_compensation_build_error_fails_forward_step_and_saga():
 async def test_after_reason_policy_denial_fails_step_with_denial_code():
     """after_reason policy returning false fails the reason step (and the saga: nothing to undo)."""
     saga, steps = await create_saga_with_steps(step_count=2, status=SagaStatus.RUNNING)
+    from common.catalog_artifacts import intern_artifact
+
     steps[0].status = StepStatus.IN_PROGRESS
-    steps[0].policy_definition = {"name": "deny-all", "version": "1", "cel": "false"}
+    steps[0].policy_name = "deny-all.yaml"
+    steps[0].policy_artifact_id = await intern_artifact(
+        namespace=saga.namespace,
+        kind="policy",
+        ref="deny-all.yaml",
+        body={"name": "deny-all", "version": "1", "cel": "false"},
+    )
     await steps[0].save()
 
     await process_saga_event(

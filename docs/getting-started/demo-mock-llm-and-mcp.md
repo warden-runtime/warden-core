@@ -12,7 +12,7 @@ This is the first hands-on demo in getting started — no API keys required. You
 
 You need a running stack from [Installation](installation.md) — `warden ping` should already succeed. No extra `.env` beyond what Installation set up.
 
-This demo focuses on the core orchestration loop. Policy rules and human-in-the-loop review appear in the later [GitHub MCP](demo-github-mcp.md) demo.
+This demo focuses on the core orchestration loop. After it, the mock stack can also run interned policy and compensation without API keys — see [Compensation](../guides/manifests/compensation.md#mock-compensation-walkthrough) and the smoke sagas `mock-policy-allow-saga` / `smoke-hold-saga`. Policy rules and human-in-the-loop review on a live GitHub write appear in the later [GitHub MCP](demo-github-mcp.md) demo.
 
 ## What you'll use
 
@@ -37,7 +37,7 @@ From the repo root with `ENGINE_URL` set. Run commands with `source .venv/bin/ac
 
 ### 1. Deploy the manifests
 
-Deploy workers → steps → sagas. Warden rejects the saga deploy if a referenced worker or step is not registered yet.
+Deploy workers → undo commit steps → forward steps → sagas. Warden rejects the saga deploy if a referenced worker or step is not registered yet.
 
 ```bash
 warden deploy -f config/worker.mock-mcp.yaml

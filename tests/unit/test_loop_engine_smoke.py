@@ -80,7 +80,7 @@ async def _complete_step(
 
 @pytest.mark.asyncio
 async def test_loop_smoke_until_true_exits_and_runs_tail() -> None:
-    from tests.factories import worker_definition_body
+    from tests.factories import pin_catalog_step_body, worker_definition_body
 
     await WorkerDefinition.create(
         namespace="default",
@@ -92,13 +92,13 @@ async def test_loop_smoke_until_true_exits_and_runs_tail() -> None:
         namespace="default",
         name=_ATTEMPT_STEP,
         version="1.0.0",
-        body=_simple_step_body(_ATTEMPT_STEP),
+        body=await pin_catalog_step_body(_simple_step_body(_ATTEMPT_STEP)),
     )
     await StepDefinition.create(
         namespace="default",
         name=_FINALIZE_STEP,
         version="1.0.0",
-        body=_simple_step_body(_FINALIZE_STEP),
+        body=await pin_catalog_step_body(_simple_step_body(_FINALIZE_STEP)),
     )
     await SagaDefinition.create(
         namespace="default",

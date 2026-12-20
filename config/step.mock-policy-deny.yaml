@@ -1,0 +1,18 @@
+# Mock simple reason step that succeeds JSON output, then fails always-deny.
+# Requires: worker.mock-mcp.yaml
+kind: step
+name: mock-policy-deny
+namespace: default
+version: "0.1.0"
+title: deny
+description: Structured mock output, then interned always-deny policy.
+inputs: {}
+step_kind: reason
+agent-adapter: simple
+worker: mock-mcp-worker
+worker_version: "0.1.0"
+prompt: noop.j2
+tools:
+  allow: []
+policy: always-deny.yaml
+timeout_seconds: 300

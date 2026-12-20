@@ -2,6 +2,7 @@ import uuid
 from typing import Any
 
 import factory
+from common.catalog_artifacts import intern_artifact
 from common.models import SagaInstance, SagaStatus, SagaStepInstance, StepStatus
 
 TEST_COMPENSATION_DEF = {
@@ -93,6 +94,61 @@ def step_definition_body(
     return body
 
 
+async def pin_catalog_step_body(
+    body: dict[str, Any],
+    *,
+    namespace: str = "default",
+    prompt_text: str = "No-op prompt",
+) -> dict[str, Any]:
+    """Intern dummy catalog artifacts and attach pins so start can copy them."""
+    pinned = dict(body)
+    ns = str(body.get("namespace") or namespace)
+    if body.get("step_kind") == "reason":
+        prompt_ref = str(body.get("prompt") or "noop.j2")
+        prompt_id = await intern_artifact(
+            namespace=ns, kind="prompt", ref=prompt_ref, body=prompt_text
+        )
+        pinned["prompt_artifact_id"] = str(prompt_id)
+        skills = body.get("skills") if isinstance(body.get("skills"), dict) else {}
+        allow = skills.get("allow") if isinstance(skills, dict) else None
+        if isinstance(allow, list) and allow:
+            skill_pins: list[str] = []
+            for spec in allow:
+                name = spec.get("name") if isinstance(spec, dict) else None
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                skill_id = await intern_artifact(
+                    namespace=ns,
+                    kind="skill",
+                    ref=f"{body.get('worker')}/{name}",
+                    body={
+                        "name": name,
+                        "description": name,
+                        "allowed_tools": [],
+                        "body": f"{name} body",
+                    },
+                )
+                skill_pins.append(str(skill_id))
+            pinned["skills_artifact_ids"] = skill_pins
+    if body.get("policy"):
+        policy_id = await intern_artifact(
+            namespace=ns,
+            kind="policy",
+            ref=str(body["policy"]),
+            body={"name": str(body["policy"]), "version": "1", "cel": "true"},
+        )
+        pinned["policy_artifact_id"] = str(policy_id)
+    if body.get("output_schema"):
+        schema_id = await intern_artifact(
+            namespace=ns,
+            kind="schema",
+            ref=str(body["output_schema"]),
+            body={"type": "object"},
+        )
+        pinned["output_schema_artifact_id"] = str(schema_id)
+    return pinned
+
+
 class SagaDataFactory(factory.Factory):
     class Meta:
         model = SagaInstance
@@ -128,7 +184,6 @@ class StepDataFactory(factory.Factory):
     namespace = "default"
     parameters_spec = factory.LazyFunction(dict)
     prompt_ref = "step-1-fraud.j2"
-    prompt_definition = "Frozen test prompt for {{ input }}"
     output_payload = factory.LazyFunction(dict)
 
     timeout_seconds = 300
@@ -161,6 +216,12 @@ async def create_saga_with_steps(
     saga = await SagaInstance.create(**saga_data)
 
     steps = []
+    prompt_id = await intern_artifact(
+        namespace=saga.namespace,
+        kind="prompt",
+        ref="step-1-fraud.j2",
+        body="Frozen test prompt for {{ input }}",
+    )
     for i in range(step_count):
         # 2. Create Step Stub
         # We explicitly sync the IDs to ensure foreign key integrity
@@ -177,6 +238,7 @@ async def create_saga_with_steps(
         # 3. Save to DB — only model fields (factory stub may carry extra attributes)
         field_names = set(SagaStepInstance._meta.fields_map.keys())
         step_data = {k: v for k, v in step_stub.__dict__.items() if k in field_names}
+        step_data["prompt_artifact_id"] = prompt_id
         step = await SagaStepInstance.create(**step_data)
         steps.append(step)
 

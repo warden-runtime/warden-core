@@ -9,10 +9,6 @@ from typing import Any
 
 from common.agent_adapter import StepResult
 from common.catalog_errors import CatalogError
-from common.compensation_context import (
-    compensation_parameter_context,
-    effective_forward_step_output,
-)
 from common.contracts import (
     CommandType,
     CompensationFailedEvent,
@@ -53,7 +49,6 @@ from tortoise.transactions import in_transaction
 from workers.adapter_resolver import resolve_adapter
 from workers.step_context import (
     load_forward_step,
-    load_saga_instance,
     merge_resource_specs,
     merge_skill_specs,
     merge_tool_specs,
@@ -96,22 +91,11 @@ async def _prepare_compensation_command(
     saga_trace_id: str,
     step_span_id: str,
 ) -> _PreparedExecution:
+    """Load the undo commit row and use resolved arguments already on the command."""
     comp_step = await load_forward_step(
         namespace=namespace,
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
-    )
-    forward = await load_forward_step(
-        namespace=namespace,
-        saga_trace_id=saga_trace_id,
-        step_span_id=cmd.forward_step_span_id,
-    )
-    saga = await load_saga_instance(namespace=namespace, saga_trace_id=saga_trace_id)
-    context_snapshot = compensation_parameter_context(
-        saga,
-        forward,
-        undo_span_id=step_span_id,
-        idempotency_key=cmd.idempotency_key,
     )
     return _PreparedExecution(
         tool_specs=merge_tool_specs(cmd.tool_specs, comp_step.tools_allow),
@@ -120,9 +104,9 @@ async def _prepare_compensation_command(
         skills_definition=[],
         output_schema=None,
         prompt_template=None,
-        step_output=effective_forward_step_output(forward),
-        context_snapshot=context_snapshot,
-        saga_vars=dict(context_snapshot),
+        step_output=None,
+        context_snapshot=None,
+        saga_vars=dict(cmd.original_input or {}),
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
         max_step_tokens=None,
@@ -134,21 +118,22 @@ async def _prepare_compensation_command(
 
 
 async def _load_do_step_prompt(cmd: DoStepCommand, step: Any) -> str:
-    """Return frozen prompt text from the step row (no live PROMPTS_ROOT read)."""
-    frozen = getattr(step, "prompt_definition", None)
-    if isinstance(frozen, str) and frozen.strip():
-        return frozen
-    raise ValueError(
-        f"Step {cmd.step_span_id} has no prompt_definition; "
-        "cannot execute reason step without a start-frozen prompt template."
-    )
+    """Return interned prompt text from the step pin (no live PROMPTS_ROOT read)."""
+    from common.catalog_artifacts import load_prompt_template
+
+    try:
+        return await load_prompt_template(step)
+    except ValueError as e:
+        raise ValueError(
+            f"Step {cmd.step_span_id} has no interned prompt artifact; "
+            f"cannot execute reason step: {e}"
+        ) from e
 
 
-def _skills_definition_from_step(step: Any) -> list[dict[str, Any]]:
-    raw = getattr(step, "skills_definition", None)
-    if not isinstance(raw, list):
-        return []
-    return [entry for entry in raw if isinstance(entry, dict)]
+async def _skills_definition_from_step(step: Any) -> list[dict[str, Any]]:
+    from common.catalog_artifacts import load_skills_definitions
+
+    return await load_skills_definitions(step)
 
 
 def _facts_extractors_from_step(step: Any) -> list[dict[str, Any]]:
@@ -171,14 +156,19 @@ async def _prepare_forward_command(
     prompt_template: str | None = None
     if isinstance(cmd, DoStepCommand):
         prompt_template = await _load_do_step_prompt(cmd, step)
-    output_schema = step.output_schema if isinstance(step.output_schema, dict) else None
+    from common.catalog_artifacts import load_output_schema_for_step
+
+    output_schema = await load_output_schema_for_step(step)
     skill_wire = getattr(cmd, "skill_specs", None) if isinstance(cmd, DoStepCommand) else None
     skill_full = getattr(step, "skills_allow", None)
+    skills_definition = (
+        await _skills_definition_from_step(step) if isinstance(cmd, DoStepCommand) else []
+    )
     return _PreparedExecution(
         tool_specs=merge_tool_specs(cmd.tool_specs, step.tools_allow),
         resource_specs=merge_resource_specs(cmd.resource_specs, step.resources_allow),
         skill_specs=merge_skill_specs(skill_wire, skill_full),
-        skills_definition=_skills_definition_from_step(step),
+        skills_definition=skills_definition,
         output_schema=output_schema,
         prompt_template=prompt_template,
         step_output=None,

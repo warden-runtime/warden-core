@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from common.command_specs import slim_tool_specs
+from common.compensation import compensation_tool_resource_specs, undo_spec_from_forward
 from common.compensation_context import (
     compensation_parameter_context,
     is_dirty_forward_step,
@@ -288,46 +289,32 @@ async def _clear_compensation_ingest_dedup(
     await ProcessedIngestEvent.filter(event_dedup_key__in=keys).using_db(conn).delete()
 
 
-def _normalize_spec_list(items: object, *, fallback_key: str) -> list[dict]:
-    if not isinstance(items, list):
-        return []
-    return [s if isinstance(s, dict) else {fallback_key: str(s)} for s in items]
-
-
-def _compensation_tool_resource_specs(
-    comp_def: dict,
-) -> tuple[list[dict], list[dict]]:
-    comp_tools = comp_def.get("tools") or {}
-    tool_allow = comp_tools.get("allow", []) if isinstance(comp_tools, dict) else []
-    comp_resources = comp_def.get("resources") or {}
-    resource_allow = comp_resources.get("allow", []) if isinstance(comp_resources, dict) else []
-    return (
-        _normalize_spec_list(tool_allow, fallback_key="name"),
-        _normalize_spec_list(resource_allow, fallback_key="uri"),
-    )
-
-
 async def _build_compensation_command_for_step(
     *,
     saga: SagaInstance,
     comp_step: SagaStepInstance,
     forward: SagaStepInstance,
 ) -> DoCompensationCommand:
-    comp_def = forward.compensation_definition or {}
-    with_spec = comp_def.get("with") or {}
-    resolve_ctx = compensation_parameter_context(
-        saga,
-        forward,
-        undo_span_id=comp_step.span_id,
-        idempotency_key=comp_step.idempotency_key,
-    )
-    resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx)
+    stored = comp_step.resolved_arguments if isinstance(comp_step.resolved_arguments, dict) else {}
+    if stored:
+        resolved_comp_input = dict(stored)
+        comp_def = undo_spec_from_forward(forward)
+    else:
+        comp_def = undo_spec_from_forward(forward)
+        with_spec = comp_def.get("with") or {}
+        resolve_ctx = compensation_parameter_context(
+            saga,
+            forward,
+            undo_span_id=comp_step.span_id,
+            idempotency_key=comp_step.idempotency_key,
+        )
+        resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx)
     comp_worker, comp_worker_version = resolve_worker_from_compensation(
         comp_def,
         forward_worker=forward.worker,
         forward_worker_version=forward.worker_version,
     )
-    comp_tool_specs, comp_resource_specs = _compensation_tool_resource_specs(comp_def)
+    comp_tool_specs, comp_resource_specs = compensation_tool_resource_specs(comp_def)
 
     return DoCompensationCommand(
         type=CommandType.EXECUTE_COMPENSATION,

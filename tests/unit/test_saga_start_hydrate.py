@@ -79,15 +79,18 @@ async def test_start_saga_hydrates_use_refs_into_frozen_steps() -> None:
     assert frozen["id"] == "step1"
     assert frozen["worker"] == "hydrate-worker"
     assert frozen["prompt"] == "noop.j2"
-    assert frozen.get("prompt_definition")
-    assert "No-op prompt" in frozen["prompt_definition"]
+    assert frozen.get("prompt_artifact_id")
+    assert "prompt_definition" not in frozen
     assert frozen["step_definition_name"] == "hydrate-step"
     assert frozen["step_definition_version"] == "1.0.0"
 
     step = await SagaStepInstance.get(saga_trace_id=result.trace_id, step_id="step1")
     assert step.step_definition_name == "hydrate-step"
     assert step.worker == "hydrate-worker"
-    assert step.prompt_definition == frozen["prompt_definition"]
+    assert str(step.prompt_artifact_id) == frozen["prompt_artifact_id"]
+    from common.catalog_artifacts import load_prompt_template
+
+    assert "No-op prompt" in await load_prompt_template(step)
 
 
 @pytest.mark.asyncio
@@ -144,14 +147,13 @@ steps:
         saga = await SagaInstance.get(trace_id=result.trace_id)
         frozen = saga.frozen_steps[0]
         assert frozen["policy"] == "gate.yaml"
-        assert frozen["policy_definition"] == {
-            "name": "gate",
-            "version": "3",
-            "cel": "true",
-        }
+        assert frozen.get("policy_artifact_id")
+        assert "policy_definition" not in frozen
         step = await SagaStepInstance.get(saga_trace_id=result.trace_id, step_id="step1")
         assert step.policy_name == "gate.yaml"
-        assert step.policy_definition == {
+        from common.catalog_artifacts import load_policy_definition_for_step
+
+        assert await load_policy_definition_for_step(step) == {
             "name": "gate",
             "version": "3",
             "cel": "true",
@@ -223,9 +225,13 @@ steps:
         saga = await SagaInstance.get(trace_id=result.trace_id)
         frozen = saga.frozen_steps[0]
         assert frozen["output_schema"] == "hydrate-out.json"
-        assert frozen["output_schema_definition"] == schema_payload
+        assert frozen.get("output_schema_artifact_id")
+        assert "output_schema_definition" not in frozen
         step = await SagaStepInstance.get(saga_trace_id=result.trace_id, step_id="step1")
-        assert step.output_schema == schema_payload
+        assert step.output_schema_ref == "hydrate-out.json"
+        from common.catalog_artifacts import load_output_schema_for_step
+
+        assert await load_output_schema_for_step(step) == schema_payload
     finally:
         monkeypatch.delenv("SCHEMAS_ROOT", raising=False)
         get_settings.cache_clear()
@@ -234,11 +240,9 @@ steps:
 @pytest.mark.asyncio
 async def test_child_spawn_hydrates_child_definition_into_own_frozen_steps() -> None:
     """Child start resolves the child saga's use: refs into the child instance freeze."""
-    from common.config import get_settings
     from engine.api.saga_start import _create_saga_and_steps
     from tortoise.transactions import in_transaction
 
-    settings = get_settings()
     service = RegistryService()
     await service.register_manifest(WORKER_YAML)
     await service.register_manifest(STEP_YAML)
@@ -269,10 +273,6 @@ steps:
             version="1.0.0",
             input={},
             idempotency_key=None,
-            schemas_root=None,
-            compensations_root=None,
-            prompts_root=settings.prompts_root,
-            skills_root=settings.skills_root,
             parent_trace_id="a" * 32,
         )
 
@@ -283,5 +283,5 @@ steps:
     assert child.definition_id == str(child_def.id)
     assert child.frozen_steps[0]["kind"] == "reason"
     assert child.frozen_steps[0]["step_definition_name"] == "hydrate-step"
-    assert child.frozen_steps[0].get("prompt_definition")
+    assert child.frozen_steps[0].get("prompt_artifact_id")
     assert await StepDefinition.filter(name="hydrate-step").count() == 1

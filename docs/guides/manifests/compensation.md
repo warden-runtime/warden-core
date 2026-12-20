@@ -12,12 +12,28 @@ Reason and commit steps share that contract. On a mutating **reason** step, decl
 
 ## Declaring compensation
 
-Add a `compensation` field on the forward **step** definition. The value is a **path relative to `COMPENSATIONS_ROOT`** (alongside `PROMPTS_ROOT`, `POLICIES_ROOT`, and `SCHEMAS_ROOT`).
+Deploy order is workers, then **undo commit steps**, then forward steps that pin them, then sagas.
 
-With the repo defaults (`COMPENSATIONS_ROOT=./config/compensations`), a file at `config/compensations/disburse_undo.yaml` is referenced as `disburse_undo.yaml`:
+Add a `compensation` pin on the forward **step** definition. The pin names a catalog **commit** step in the same namespace (`use` / `version`) and binds that undo step's input ports with the same `with` rules as saga `use:` refs.
 
 ```yaml
-# step catalog
+# undo commit step
+kind: step
+name: cancel-payment
+version: "1.0.0"
+step_kind: commit
+worker: payments-worker
+worker_version: "1.0.0"
+inputs:
+  payment_id:
+    required: true
+tools:
+  allow:
+    - name: cancel_payment
+```
+
+```yaml
+# forward step
 kind: step
 name: disburse
 version: "1.0.0"
@@ -25,8 +41,13 @@ step_kind: reason
 worker: payments-worker
 worker_version: "1.0.0"
 prompt: disburse.j2
-compensation: disburse_undo.yaml
 inputs: {}
+compensation:
+  use: cancel-payment
+  version: "1.0.0"
+  with:
+    payment_id:
+      from: "$.steps.disburse.output.data.payment_id"
 ```
 
 ```yaml
@@ -38,24 +59,35 @@ steps:
     with: {}
 ```
 
-The compensation file lists the worker, bindings, and **exactly one** tool:
+The undo step is a normal commit capability: exactly one tool, declared `inputs`, worker pin. Compensation `with` JSONPaths may read `$.input`, the forward step's output, and `_compensation` metadata. Deploy rejects a string path (`compensation: foo.yaml`), a reason undo target, missing/inactive undo steps, and `with` keys that are not declared on the undo step.
 
-```yaml
-worker: payments-worker
-worker_version: "1.0.0"
-with:
-  payment_id:
-    from: "$.steps.disburse.output.data.payment_id"
-tools:
-  allow:
-    - name: cancel_payment
+`worker_version` on the undo step must match a deployed worker row in the saga's namespace. The worker invokes that MCP tool once with the resolved `with` arguments — no LLM.
+
+Warden link-checks the pin when you deploy the forward step (and again when a saga hydrates that step). At saga **start**, the engine freezes the pin plus the hydrated undo commit capability onto each forward step row. Later catalog edits do not change **running sagas**.
+
+## Mock compensation walkthrough
+
+The mock stack can finish a live LIFO undo without API keys. The mock MCP `ack` tool returns a JSON object, which `run_commit` requires for `output.data`.
+
+Deploy order:
+
+```bash
+warden deploy -f config/worker.mock-mcp.yaml
+warden deploy -f config/step.mock-undo-ack.yaml
+warden deploy -f config/step.mock-greet-undo.yaml
+warden deploy -f config/step.mock-policy-deny.yaml
+warden deploy -f config/saga.mock-compensate.yaml
 ```
 
-Supported fields: `worker`, `worker_version`, `with`, `tools` (exactly one allow entry), and optional `resources`. Deploy rejects any other keys and rejects an empty or multi-entry allowlist.
+Start:
 
-`worker_version` must match a deployed worker row in the saga's namespace. The worker invokes that MCP tool once with the resolved `with` arguments — no LLM.
+```bash
+warden start saga -n mock-compensate-saga -v 0.1.0 --input '{"name":"Ada"}'
+```
 
-Warden validates compensation YAML when you deploy a step (and again when a saga link-checks that step). At saga **start**, the engine resolves the artifact and freezes the compensation block onto each forward step row in the instance. Disk changes after a saga starts don't affect **running sagas**.
+Expect `greet` `COMPLETED`, `deny` `FAILED` with `POLICY_REASON_DENIED`, a compensation child row for `greet` (`compensates_span_id` set) `COMPENSATED`, and the saga `COMPENSATED`.
+
+Related mock policy smokes: `config/saga.mock-policy-allow.yaml` completes after interned `always-allow.yaml`; `config/saga.smoke-hold.yaml` holds at `AWAITING_RECOVERY` after interned `always-deny.yaml`.
 
 ## Which steps get undone
 

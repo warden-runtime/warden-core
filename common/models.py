@@ -72,6 +72,31 @@ class SagaDefinition(models.Model):
         unique_together = (("namespace", "name", "version"),)
 
 
+class CatalogArtifact(models.Model):
+    """Content-addressed catalog document interned at step deploy."""
+
+    id = fields.UUIDField(primary_key=True, default=uuid.uuid4)
+    namespace = fields.CharField(max_length=50, default="default", db_index=True)
+    kind = fields.CharField(
+        max_length=32,
+        description="Artifact kind: prompt | skill | policy | schema.",
+    )
+    content_hash = fields.CharField(
+        max_length=64,
+        description="SHA-256 hex of the interned body (canonical JSON or UTF-8 text).",
+    )
+    ref = fields.CharField(
+        max_length=512,
+        description="First-seen authored ref; informational only and never overwritten on hash hit.",
+    )
+    body = fields.JSONField(description="Interned document: prompt text or structured artifact.")
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "catalog_artifacts"
+        unique_together = (("namespace", "kind", "content_hash"),)
+
+
 class StepDefinition(models.Model):
     """Versioned reusable step capability (catalog entry; hydrated into sagas at start)."""
 
@@ -193,12 +218,9 @@ class SagaStepInstance(models.Model):
             "(name under SKILLS_ROOT/<worker>/)."
         ),
     )
-    skills_definition = fields.JSONField(
+    skills_artifact_ids = fields.JSONField(
         null=True,
-        description=(
-            "Resolved skill documents (name, description, allowed_tools, body) frozen at "
-            "saga start from SKILLS_ROOT; worker load_skill uses this embed."
-        ),
+        description="Catalog skill artifact IDs pinned at materialize (same order as skills.allow).",
     )
     parameters_spec = fields.JSONField(
         default=dict,
@@ -209,12 +231,9 @@ class SagaStepInstance(models.Model):
         description="Evaluated arguments passed to the worker after JSONPath resolution.",
     )
     prompt_ref = fields.CharField(max_length=512, null=True)
-    prompt_definition = fields.TextField(
+    prompt_artifact_id = fields.UUIDField(
         null=True,
-        description=(
-            "Inlined Jinja prompt template frozen at saga start from PROMPTS_ROOT "
-            "(static includes expanded); worker renders this embed."
-        ),
+        description="Catalog prompt artifact pin; worker/engine load the interned template by id.",
     )
     output_payload = fields.JSONField(
         null=True,
@@ -226,19 +245,34 @@ class SagaStepInstance(models.Model):
     )
     compensation_definition = fields.JSONField(
         null=True,
-        description="Resolved compensation block dict (worker, with, tools) from COMPENSATIONS_ROOT YAML.",
+        description=(
+            "Hydrated undo commit capability (worker, with, tools, timeout) frozen at saga "
+            "start from the pinned catalog commit step."
+        ),
     )
-    output_schema = fields.JSONField(
+    compensation_definition_name = fields.CharField(
+        max_length=128,
         null=True,
-        description="Resolved step output JSON Schema (Draft-7 object) loaded from SCHEMAS_ROOT.",
+        description="Catalog undo commit step name pin (human-readable compensation.use).",
+    )
+    compensation_definition_version = fields.CharField(
+        max_length=50,
+        null=True,
+        description="Catalog undo commit step version pin (compensation.version).",
+    )
+    output_schema_ref = fields.CharField(
+        max_length=512,
+        null=True,
+        description="Authored output_schema path pin (human-readable).",
+    )
+    output_schema_artifact_id = fields.UUIDField(
+        null=True,
+        description="Catalog schema artifact pin; runtime loads the interned JSON Schema by id.",
     )
     policy_name = fields.CharField(max_length=128, null=True)
-    policy_definition = fields.JSONField(
+    policy_artifact_id = fields.UUIDField(
         null=True,
-        description=(
-            "Resolved policy artifact dict (name, version, cel) frozen at saga start "
-            "from POLICIES_ROOT; runtime gates evaluate this embed."
-        ),
+        description="Catalog policy artifact pin; runtime gates load interned CEL by id.",
     )
     hitl_required = fields.BooleanField(default=False)
     hitl_max_retries = fields.IntField(

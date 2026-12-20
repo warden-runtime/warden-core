@@ -170,26 +170,22 @@ class StepFactsExtractor(BaseModel):
         return v
 
 
-class CompensationStep(BaseModel):
-    """Compensation (undo) definition: exactly one MCP tool, deterministic like a commit."""
-
-    worker: str
-    worker_version: str
-    with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
-    tools: ToolsSpec
-    resources: ResourcesSpec | None = None
+class CompensationPin(BaseModel):
+    """Forward-step pin to a catalog commit step used as undo."""
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    @model_validator(mode="after")
-    def validate_exactly_one_tool(self) -> "CompensationStep":
-        if len(self.tools.allow) != 1:
-            raise ValueError("compensation requires exactly one tool in tools.allow")
-        if self.tools.allow[0].name == "load_skill":
-            raise ValueError("tools.allow must not include reserved virtual tool name 'load_skill'")
-        if self.tools.bind:
-            raise ValueError("tools.bind is not supported on compensation steps")
-        return self
+    use: str = Field(description="Commit step definition name in the same namespace.")
+    version: str = Field(description="Commit step definition version pin.")
+    with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
+
+    @field_validator("use", "version")
+    @classmethod
+    def non_empty_pin_fields(cls, v: str) -> str:
+        stripped = (v or "").strip()
+        if not stripped:
+            raise ValueError("must be non-empty")
+        return stripped
 
 
 class _SagaStepBase(BaseModel):
@@ -215,18 +211,18 @@ class _SagaStepBase(BaseModel):
         ),
     )
     with_spec: dict[str, StepParameterSpec] = Field(default_factory=dict, alias="with")
-    compensation: str | None = Field(
+    compensation: CompensationPin | None = Field(
         default=None,
         description=(
-            "Relative path under COMPENSATIONS_ROOT to a YAML file for the compensation (undo) block "
-            "(worker, with, tools)."
+            "Catalog pin to a commit step used as undo: use, version, and with bindings "
+            "against that step's input ports."
         ),
     )
     compensation_definition: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "Resolved compensation block (worker, with, tools). Populated at saga start "
-            "hydration from COMPENSATIONS_ROOT; omit in author YAML."
+            "Hydrated undo commit capability (worker, tools, with, timeout). Populated at "
+            "saga start from the pinned catalog step; omit in author YAML."
         ),
     )
     timeout_seconds: int = 600
@@ -241,15 +237,15 @@ class _SagaStepBase(BaseModel):
         description=(
             "Relative path under SCHEMAS_ROOT to a JSON file: step output JSON Schema (Draft-7). "
             'Workers emit STEP_COMPLETED.output as {"data": <object>}; engine validates output.data. '
-            "At saga start the engine freezes the resolved object into "
-            "``output_schema_definition``; materialize reads that embed."
+            "At step deploy the engine interns the resolved object; saga start copies "
+            "``output_schema_artifact_id``."
         ),
     )
-    output_schema_definition: dict[str, Any] | None = Field(
+    output_schema_artifact_id: str | None = Field(
         default=None,
         description=(
-            "Resolved output JSON Schema object. Populated at saga start hydration "
-            "from SCHEMAS_ROOT; omit in author YAML."
+            "Catalog schema artifact pin copied from the step definition at saga start; "
+            "omit in author YAML."
         ),
     )
     policy: str | None = Field(
@@ -257,19 +253,19 @@ class _SagaStepBase(BaseModel):
         description=(
             "Relative path under POLICIES_ROOT to a policy YAML file "
             "(e.g. github-issue-comment.yaml or team-a/gate.yaml). "
-            "At saga start the engine freezes the resolved CEL into "
-            "``policy_definition``; runtime gates evaluate that embed. "
+            "At step deploy the engine interns the resolved CEL; saga start copies "
+            "``policy_artifact_id``. "
             "The engine evaluates ``cel`` against a normalized binding with ``phase``, "
             "``input``, ``arguments``, ``output``, ``saga``, ``step``, ``worker``, "
             "and ``tool``. Reason step phase is ``after_reason``; commit step phase "
             "is ``before_commit``."
         ),
     )
-    policy_definition: dict[str, Any] | None = Field(
+    policy_artifact_id: str | None = Field(
         default=None,
         description=(
-            "Resolved policy artifact (name, version, cel). Populated at saga start "
-            "hydration from POLICIES_ROOT; omit in author YAML."
+            "Catalog policy artifact pin copied from the step definition at saga start; "
+            "omit in author YAML."
         ),
     )
     hitl: bool = Field(
@@ -356,11 +352,11 @@ class ReasonSagaStep(_SagaStepBase):
 
     kind: Literal["reason"]
     prompt: str
-    prompt_definition: str | None = Field(
+    prompt_artifact_id: str | None = Field(
         default=None,
         description=(
-            "Inlined Jinja prompt template (static {% include %} expanded). "
-            "Populated at saga start hydration from PROMPTS_ROOT; omit in author YAML."
+            "Catalog prompt artifact pin copied from the step definition at saga start; "
+            "omit in author YAML."
         ),
     )
     agent_adapter: AgentAdapterMode = Field(
@@ -400,11 +396,11 @@ class ReasonSagaStep(_SagaStepBase):
             "Skill frontmatter allowed_tools union with tools.allow into the effective MCP allowlist."
         ),
     )
-    skills_definition: list[dict[str, Any]] | None = Field(
+    skills_artifact_ids: list[str] | None = Field(
         default=None,
         description=(
-            "Resolved skill documents (name, description, allowed_tools, body) frozen at "
-            "saga start from SKILLS_ROOT; omit in author YAML."
+            "Catalog skill artifact pins copied from the step definition at saga start; "
+            "omit in author YAML."
         ),
     )
     facts: list[StepFactsExtractor] | None = Field(

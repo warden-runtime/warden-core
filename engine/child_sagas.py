@@ -20,7 +20,6 @@ from common.child_sagas import (
     summarize_join_children,
     validate_spawn_items,
 )
-from common.config import get_settings
 from common.contracts import StepFailedEvent
 from common.loops import parse_executable_step
 from common.models import (
@@ -132,7 +131,6 @@ async def _spawn_children(
     deep-copied per child). Idempotent: re-running a spawn reuses existing children and links;
     a repeated item id reuses the child created for its first occurrence.
     """
-    settings = get_settings()
     definition = await _require_saga_definition(
         namespace=saga.namespace,
         name=spec.saga_name,
@@ -172,11 +170,6 @@ async def _spawn_children(
                     namespace=saga.namespace,
                     name=spec.saga_name,
                     version=spec.saga_version,
-                    schemas_root=settings.schemas_root,
-                    compensations_root=settings.compensations_root,
-                    policies_root=settings.policies_root,
-                    prompts_root=settings.prompts_root,
-                    skills_root=settings.skills_root,
                 )
             resolve_ctx = build_child_resolve_context(
                 saga.context or {},
@@ -191,11 +184,6 @@ async def _spawn_children(
                 version=spec.saga_version,
                 input=resolve_parameters_spec(input_map, resolve_ctx),
                 idempotency_key=idem_key,
-                schemas_root=settings.schemas_root,
-                compensations_root=settings.compensations_root,
-                policies_root=settings.policies_root,
-                prompts_root=settings.prompts_root,
-                skills_root=settings.skills_root,
                 parent_trace_id=saga.trace_id,
                 frozen_steps=copy.deepcopy(frozen_steps),
             )
@@ -661,7 +649,8 @@ async def _create_spawn_undo_row(
         output_payload=_SPAWN_UNDO_OUTPUT if status == StepStatus.COMPENSATED else None,
         error_details=None,
         compensation_definition=None,
-        output_schema=None,
+        output_schema_ref=None,
+        output_schema_artifact_id=None,
         policy_name=None,
         pending_review_payload=None,
         using_db=db_conn,

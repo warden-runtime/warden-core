@@ -91,7 +91,7 @@ class DoStepCommand(BaseSagaMessage):
         ...,
         description=(
             "Relative path under PROMPTS_ROOT used at saga start freeze; "
-            "execution renders step.prompt_definition (not a live disk re-read)."
+            "execution loads the interned catalog prompt by pin (not a live disk re-read)."
         ),
     )
     arguments: dict[str, Any] = Field(default_factory=dict)
@@ -104,7 +104,7 @@ class DoStepCommand(BaseSagaMessage):
         default_factory=list,
         description=(
             'Skill allowlist refs: [{"name": "skill_id"}, ...]; '
-            "bodies come from step.skills_definition frozen at saga start."
+            "bodies come from catalog skill artifacts pinned at step deploy."
         ),
     )
 
@@ -136,7 +136,7 @@ class DoCompensationCommand(BaseSagaMessage):
         min_length=16,
         max_length=16,
         pattern=r"^[a-f0-9]{16}$",
-        description="Span id of the forward step being compensated; worker hydrates output/context from DB.",
+        description="Span id of the forward step being compensated.",
     )
     original_input: dict[str, Any] = Field(default_factory=dict)
     tool_specs: list[dict[str, Any]] = Field(

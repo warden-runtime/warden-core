@@ -12,7 +12,7 @@ Only the engine evaluates policies — never the worker. Unlike an LLM, CEL rule
 
 The sections below cover policy files, attachment syntax, CEL bindings, outcomes, and how policies differ from [`when.cel`](when-cel.md).
 
-End-to-end example: [GitHub MCP demo](../../getting-started/demo-github-mcp.md).
+End-to-end examples: mock interned allow/deny sagas (`config/saga.mock-policy-allow.yaml`, `config/saga.smoke-hold.yaml`) and the [GitHub MCP demo](../../getting-started/demo-github-mcp.md).
 
 ## Policy files
 
@@ -21,7 +21,7 @@ Each policy is a YAML file under `POLICIES_ROOT` (default `./config/policies` in
 | Field | Purpose |
 |-------|---------|
 | `name` | Display name (defaults to the manifest ref minus extension, preserving subdirs) |
-| `version` | Optional label on the policy artifact (frozen onto the step at saga start) |
+| `version` | Optional label on the interned policy artifact (pinned at step deploy) |
 | `cel` | CEL expression — must evaluate to **bool** (`true` = pass, `false` = deny) |
 
 ```yaml
@@ -31,7 +31,7 @@ version: "1"
 cel: "phase == 'before_commit' && step.kind == 'commit' && step.id == 'post-comment' && tool.name == 'add_issue_comment' && arguments.owner == input.owner && arguments.repo == input.repo && arguments.issue_number > 0 && size(arguments.body) > 0 && size(arguments.body) <= 8000 && arguments.body.contains('## Warden triage')"
 ```
 
-`warden deploy` validates that each referenced policy file exists and that its CEL compiles. At saga **start**, the engine freezes `{name, version, cel}` into the instance `frozen_steps` (and onto the step row as `policy_definition`), same pattern as compensation embeds. Runtime gates evaluate that frozen CEL. Keep policy files on disk where the **engine** can read them at start/deploy — see [Configuration](../../getting-started/configuration.md) for `POLICIES_ROOT` and Compose mounts.
+`warden deploy` validates that each referenced policy file exists and that its CEL compiles, then interns `{name, version, cel}` into `catalog_artifacts` and pins `policy_artifact_id` on the step body. Saga start copies that pin; runtime gates load the interned CEL. Keep policy files on disk where the **engine** can read them at **step deploy** — see [Configuration](../../getting-started/configuration.md) for `POLICIES_ROOT` and Compose mounts.
 
 CEL expressions evaluate to `true` or `false` — in a policy gate, `true` passes and `false` denies. For syntax, operators, and functions, see the [CEL documentation](https://cel.dev).
 

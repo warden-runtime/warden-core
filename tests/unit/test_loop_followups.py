@@ -70,7 +70,7 @@ def _saga_body(*, max_iterations: int, until_cel: str, body_steps: list[dict]) -
 
 
 async def _seed_worker_and_saga(body: dict) -> None:
-    from tests.factories import step_definition_body, worker_definition_body
+    from tests.factories import pin_catalog_step_body, step_definition_body, worker_definition_body
 
     await WorkerDefinition.create(
         namespace="default",
@@ -82,12 +82,14 @@ async def _seed_worker_and_saga(body: dict) -> None:
         namespace="default",
         name=_STEP_NAME,
         version="1.0.0",
-        body=step_definition_body(
-            name=_STEP_NAME,
-            worker=_WORKER,
-            prompt="noop.j2",
-            tools={"allow": []},
-            **{"agent-adapter": "simple", "timeout_seconds": 600},
+        body=await pin_catalog_step_body(
+            step_definition_body(
+                name=_STEP_NAME,
+                worker=_WORKER,
+                prompt="noop.j2",
+                tools={"allow": []},
+                **{"agent-adapter": "simple", "timeout_seconds": 600},
+            )
         ),
     )
     await SagaDefinition.create(

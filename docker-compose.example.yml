@@ -74,7 +74,6 @@ services:
       PROMPTS_ROOT: /app/prompts
       POLICIES_ROOT: /app/policies
       SCHEMAS_ROOT: /app/schemas
-      COMPENSATIONS_ROOT: /app/compensations
       SKILLS_ROOT: /app/skills
     ports:
       - "127.0.0.1:8000:8000"
@@ -82,7 +81,6 @@ services:
       - ./config/prompts:/app/prompts:ro
       - ./config/policies:/app/policies:ro
       - ./config/schemas:/app/schemas:ro
-      - ./config/compensations:/app/compensations:ro
       - ./config/skills:/app/skills:ro
     depends_on:
       postgres:

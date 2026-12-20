@@ -118,14 +118,14 @@ Same shapes as the hydrated saga step once an instance starts. Common ones:
 | `policy` / `hitl` | Guardrails — see [Policies](policies.md) |
 | `on_failure` | Post-failure strategy (`auto_compensate` default, or `await_operator` to hold at `AWAITING_RECOVERY`) |
 | `facts` | Reason-only tool extractors |
-| `compensation` | Undo YAML under `COMPENSATIONS_ROOT` |
+| `compensation` | Pin to a catalog commit step: `{ use, version, with }` — see [Compensation](compensation.md) |
 | `timeout_seconds` / `max_turns` / token caps | Budgets (tighten-only at saga compose) |
 
 For `agent-adapter: react \| simple`, tool binding, and failure codes, see [Saga manifests → Reason step execution](saga-manifests.md#reason-step-execution-agent-adapter).
 
 ## Deploy and list
 
-Deploy workers, then steps, then sagas:
+Deploy workers, then undo commit steps, then forward steps that pin them, then sagas:
 
 ```bash
 warden deploy -f config/worker.github-demo.yaml

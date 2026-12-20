@@ -20,7 +20,7 @@ SQL under `db/migrations/` is the **source of truth** for kernel tables. Tortois
 
 | Group | Tables | Role |
 |-------|--------|------|
-| **Definitions** | `saga_definitions`, `step_definitions`, `worker_definitions`, `provider_secrets` | Deployed manifests and provider credentials |
+| **Definitions** | `saga_definitions`, `step_definitions`, `worker_definitions`, `catalog_artifacts`, `provider_secrets` | Deployed manifests, interned prompt/skill/policy/schema documents, and provider credentials |
 | **Runtime** | `saga_instances`, `saga_step_instances` | Running sagas and per-step state |
 | **Messaging** | `outbox_events`, `processed_commands`, `processed_ingest_events`, `processed_operator_recoveries` | Transactional outbox and idempotency guards |
 
@@ -85,6 +85,8 @@ Core SQL in `db/migrations/` is designed to be **additive** where possible — n
 
 1. Apply pending SQL (`make migrate` or your pipeline equivalent).
 2. Roll out engine/worker versions that depend on new columns or tables.
+
+Breaking catalog changes that alter how in-flight sagas execute need a drain first: stop starting new instances, let running sagas finish or cancel them, migrate, convert manifests, redeploy, then start new runs. `019_compensation_step_pins.sql` pins undo as catalog commit steps. `020_catalog_artifacts.sql` interns prompt/skill/policy/schema documents at step deploy and replaces instance blob columns with artifact pins. There is no dual-read of the previous compensation YAML shape or start-frozen blobs.
 
 :::info[Production migration policy]
 - Prefer **backward-compatible** DDL: new nullable columns, new tables, new indexes — avoid in-place renames of live columns under running code.

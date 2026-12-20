@@ -3,7 +3,6 @@
 import json
 
 import pytest
-import yaml
 from common.catalog_errors import CatalogDefinitionNotFoundError, InactiveCatalogDefinitionError
 from common.config import get_settings
 from common.manifest_validation import manifest_validation_error
@@ -507,26 +506,31 @@ steps:
 async def test_register_manifest_saga_validates_output_schema_and_compensation(
     monkeypatch, tmp_path
 ):
-    """Catalog output_schema (JSON) and compensation (YAML) survive expansion into the saga."""
+    """Catalog output_schema (JSON) and compensation pin survive expansion into the saga."""
     (tmp_path / "out.json").write_text(
         json.dumps({"type": "object", "properties": {"a": {"type": "string"}}}),
         encoding="utf-8",
     )
-    comp_body = {
-        "worker": "schema-test-worker",
-        "worker_version": "1.0.0",
-        "with": {},
-        "tools": {"allow": [{"name": "noop_tool"}]},
-    }
-    compensations_root = tmp_path / "compensations"
-    compensations_root.mkdir()
-    (compensations_root / "undo.yaml").write_text(yaml.dump(comp_body), encoding="utf-8")
     monkeypatch.setenv("SCHEMAS_ROOT", str(tmp_path))
-    monkeypatch.setenv("COMPENSATIONS_ROOT", str(compensations_root))
     get_settings.cache_clear()
     try:
         await _create_worker("schema-test-worker")
         service = RegistryService()
+        undo_yaml = """
+kind: step
+name: schema-undo
+namespace: default
+version: "1.0.0"
+inputs: {}
+step_kind: commit
+worker: schema-test-worker
+worker_version: "1.0.0"
+tools:
+  allow:
+    - name: noop_tool
+timeout_seconds: 600
+"""
+        await service.register_manifest(undo_yaml)
         step_yaml = """
 kind: step
 name: schema-step
@@ -538,7 +542,10 @@ worker: schema-test-worker
 worker_version: "1.0.0"
 prompt: p.j2
 output_schema: out.json
-compensation: undo.yaml
+compensation:
+  use: schema-undo
+  version: "1.0.0"
+  with: {}
 timeout_seconds: 600
 """
         await service.register_manifest(step_yaml)
@@ -568,10 +575,9 @@ steps:
             name="schema-step", namespace="default", version="1.0.0"
         )
         assert step_row.body.get("output_schema") == "out.json"
-        assert step_row.body.get("compensation") == "undo.yaml"
+        assert step_row.body.get("compensation")["use"] == "schema-undo"
     finally:
         monkeypatch.delenv("SCHEMAS_ROOT", raising=False)
-        monkeypatch.delenv("COMPENSATIONS_ROOT", raising=False)
         get_settings.cache_clear()
 
 
@@ -717,6 +723,74 @@ steps:
 
 
 @pytest.mark.asyncio
+async def test_register_manifest_step_rejects_missing_compensation_step():
+    await _create_worker("comp-pin-worker")
+    service = RegistryService()
+    step_yaml = """
+kind: step
+name: needs-undo
+namespace: default
+version: "1.0.0"
+inputs: {}
+step_kind: commit
+worker: comp-pin-worker
+worker_version: "1.0.0"
+tools:
+  allow:
+    - name: do_it
+compensation:
+  use: missing-undo
+  version: "1.0.0"
+  with: {}
+"""
+    with pytest.raises(CatalogDefinitionNotFoundError):
+        await service.register_manifest(step_yaml)
+
+
+@pytest.mark.asyncio
+async def test_register_manifest_step_rejects_compensation_unknown_with_key():
+    await _create_worker("comp-pin-worker-2")
+    service = RegistryService()
+    undo_yaml = """
+kind: step
+name: pin-undo
+namespace: default
+version: "1.0.0"
+inputs:
+  payment_id:
+    required: true
+step_kind: commit
+worker: comp-pin-worker-2
+worker_version: "1.0.0"
+tools:
+  allow:
+    - name: cancel_payment
+"""
+    await service.register_manifest(undo_yaml)
+    step_yaml = """
+kind: step
+name: pin-forward
+namespace: default
+version: "1.0.0"
+inputs: {}
+step_kind: commit
+worker: comp-pin-worker-2
+worker_version: "1.0.0"
+tools:
+  allow:
+    - name: do_it
+compensation:
+  use: pin-undo
+  version: "1.0.0"
+  with:
+    nope:
+      value: 1
+"""
+    with pytest.raises(ValueError, match="not declared inputs"):
+        await service.register_manifest(step_yaml)
+
+
+@pytest.mark.asyncio
 async def test_register_manifest_step_rejects_missing_output_schema_file(monkeypatch, tmp_path):
     monkeypatch.setenv("SCHEMAS_ROOT", str(tmp_path))
     get_settings.cache_clear()
@@ -741,7 +815,6 @@ timeout_seconds: 600
         assert "output_schema" in str(exc_info.value) or "not found" in str(exc_info.value).lower()
     finally:
         monkeypatch.delenv("SCHEMAS_ROOT", raising=False)
-        monkeypatch.delenv("COMPENSATIONS_ROOT", raising=False)
         get_settings.cache_clear()
 
 

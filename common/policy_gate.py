@@ -132,7 +132,7 @@ def _resolve_gate_artifact(
     return _gate_errored(
         policy_name=policy_name,
         message=(
-            "policy_definition with cel is required (frozen at saga start); "
+            "policy_definition with cel is required (interned at step deploy); "
             "disk POLICIES_ROOT fallback was removed"
         ),
     )

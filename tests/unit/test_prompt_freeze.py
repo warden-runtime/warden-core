@@ -94,27 +94,42 @@ def test_resolve_step_prompt_uses_frozen_template_not_disk(
         get_settings.cache_clear()
 
 
-def test_require_frozen_skills_definition_requires_coverage() -> None:
-    step = SimpleNamespace(span_id="abcd1234", skills_definition=[])
-    with pytest.raises(ValueError, match="missing embeds"):
-        _require_frozen_skills_definition(step, [{"name": "triage"}])
+@pytest.mark.asyncio
+async def test_require_frozen_skills_definition_requires_coverage() -> None:
+    from common.catalog_artifacts import intern_artifact
 
-    step.skills_definition = [
-        {"name": "triage", "body": "", "allowed_tools": []},
-    ]
+    step = SimpleNamespace(span_id="abcd1234", namespace="default", skills_artifact_ids=None)
+    with pytest.raises(ValueError, match="skills_artifact_ids|interned skill"):
+        await _require_frozen_skills_definition(step, [{"name": "triage"}])
+
+    empty_id = await intern_artifact(
+        namespace="default",
+        kind="skill",
+        ref="w/triage-empty",
+        body={"name": "triage", "body": "", "allowed_tools": []},
+    )
+    step.skills_artifact_ids = [str(empty_id)]
     with pytest.raises(ValueError, match="incomplete embeds"):
-        _require_frozen_skills_definition(step, [{"name": "triage"}])
+        await _require_frozen_skills_definition(step, [{"name": "triage"}])
 
-    step.skills_definition = [
-        {"name": "triage", "body": "ok", "allowed_tools": "github.get_issue"},
-    ]
+    bad_tools_id = await intern_artifact(
+        namespace="default",
+        kind="skill",
+        ref="w/triage-bad",
+        body={"name": "triage", "body": "ok", "allowed_tools": "github.get_issue"},
+    )
+    step.skills_artifact_ids = [str(bad_tools_id)]
     with pytest.raises(ValueError, match="incomplete embeds"):
-        _require_frozen_skills_definition(step, [{"name": "triage"}])
+        await _require_frozen_skills_definition(step, [{"name": "triage"}])
 
-    step.skills_definition = [
-        {"name": "triage", "body": "ok\n", "allowed_tools": []},
-    ]
-    _require_frozen_skills_definition(step, [{"name": "triage"}])
+    ok_id = await intern_artifact(
+        namespace="default",
+        kind="skill",
+        ref="w/triage",
+        body={"name": "triage", "body": "ok\n", "allowed_tools": []},
+    )
+    step.skills_artifact_ids = [str(ok_id)]
+    await _require_frozen_skills_definition(step, [{"name": "triage"}])
 
 
 WORKER_YAML = """
@@ -186,16 +201,20 @@ steps:
         saga = await SagaInstance.get(trace_id=result.trace_id)
         frozen = saga.frozen_steps[0]
         assert frozen["prompt"] == "greet.j2"
-        assert frozen["prompt_definition"] == "Hello {{ name }} from v1\n"
+        assert frozen.get("prompt_artifact_id")
+        assert "prompt_definition" not in frozen
 
         step = await SagaStepInstance.get(saga_trace_id=result.trace_id, step_id="greet")
-        assert step.prompt_definition == "Hello {{ name }} from v1\n"
+        from common.catalog_artifacts import load_prompt_template
+
+        template = await load_prompt_template(step)
+        assert template == "Hello {{ name }} from v1\n"
 
         (prompts / "greet.j2").write_text("Hello {{ name }} from v2 EDITED\n", encoding="utf-8")
         (prompts / "greet.j2").unlink()
 
         rendered = resolve_step_prompt(
-            prompt_template=step.prompt_definition or "",
+            prompt_template=template,
             template_context={"name": "Ada"},
         )
         assert "from v1" in rendered
@@ -275,10 +294,14 @@ steps:
         )
         saga = await SagaInstance.get(trace_id=result.trace_id)
         frozen = saga.frozen_steps[0]
-        assert frozen["skills_definition"][0]["body"] == "Skill body v1\n"
+        assert frozen.get("skills_artifact_ids")
+        assert "skills_definition" not in frozen
 
         step = await SagaStepInstance.get(saga_trace_id=result.trace_id, step_id="greet")
-        assert step.skills_definition[0]["body"] == "Skill body v1\n"
+        from common.catalog_artifacts import load_skills_definitions
+
+        skills_definition = await load_skills_definitions(step)
+        assert skills_definition[0]["body"] == "Skill body v1\n"
 
         skill_path.write_text(
             """---
@@ -297,11 +320,11 @@ Skill body v2 EDITED
         _, index = _resolve_skills_for_step(
             skill_specs=[{"name": "triage"}],
             extras=[],
-            skills_definition=step.skills_definition,
+            skills_definition=skills_definition,
         )
         assert index == [{"name": "triage", "description": "Classify."}]
-        assert step.skills_definition[0]["body"] == "Skill body v1\n"
-        assert "EDITED" not in step.skills_definition[0]["body"]
+        assert skills_definition[0]["body"] == "Skill body v1\n"
+        assert "EDITED" not in skills_definition[0]["body"]
     finally:
         monkeypatch.delenv("PROMPTS_ROOT", raising=False)
         monkeypatch.delenv("SKILLS_ROOT", raising=False)

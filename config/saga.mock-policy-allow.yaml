@@ -1,0 +1,11 @@
+# Mock policy-allow smoke — interned CEL true after structured mock output.
+kind: saga
+name: mock-policy-allow-saga
+namespace: default
+version: "0.1.0"
+description: One simple mock step whose interned always-allow policy passes.
+steps:
+  - id: allow
+    use: mock-policy-allow
+    version: "0.1.0"
+    with: {}

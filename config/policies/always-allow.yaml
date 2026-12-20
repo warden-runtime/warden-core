@@ -1,0 +1,4 @@
+name: always-allow
+version: "1"
+# Smoke policy: always passes after_reason / before_commit so interned CEL allow can be exercised.
+cel: "true"

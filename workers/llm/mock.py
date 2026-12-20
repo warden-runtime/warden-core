@@ -26,6 +26,7 @@ _SUMMARIZE_GREETING_RE = re.compile(
 _DEFAULT_NAME = "Ada"
 _SUBMIT_TOOL = "_submit"
 _ECHO_TOOL = "echo"
+_JSON_MODE_MARKER = "Respond with a single JSON object"
 
 
 def _human_content_as_text(content: str) -> str:
@@ -89,6 +90,14 @@ def _tool_message_count(messages: Sequence[ChatMessage]) -> int:
     return sum(1 for msg in messages if msg.role == "tool")
 
 
+def _is_json_mode(messages: Sequence[ChatMessage]) -> bool:
+    """True when structured invoke appended the JSON-mode system instruction."""
+    for msg in messages:
+        if msg.role == "system" and _JSON_MODE_MARKER in (msg.content or ""):
+            return True
+    return False
+
+
 class MockStructuredChatAdapter(ChatModelPort):
     """Mock LLM for simple agent-adapter tests: returns schema-shaped JSON content."""
 
@@ -105,9 +114,10 @@ class MockStructuredChatAdapter(ChatModelPort):
         human_text = _first_human_text(messages)
         if greeting := _extract_summarize_greeting(human_text):
             payload = {"summary": f"Greeting was: {greeting}"}
-        else:
-            name = extract_name_from_messages(messages)
+        elif name := _regex_extract_name(human_text):
             payload = {"summary": f"Hello, {name}!"}
+        else:
+            payload = {"summary": "Mock model is reachable."}
         return ChatResponse(content=json.dumps(payload))
 
 
@@ -121,6 +131,8 @@ class MockChatAdapter(ChatModelPort):
         return MockStructuredChatAdapter(schema)
 
     async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
+        if _is_json_mode(messages):
+            return await MockStructuredChatAdapter().ainvoke(messages)
         human_text = _first_human_text(messages)
         tool_count = _tool_message_count(messages)
         if greeting := _extract_summarize_greeting(human_text):
