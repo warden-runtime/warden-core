@@ -71,7 +71,7 @@ Warden isolates customer or environment data with a logical **`namespace`** colu
 |---------|------|
 | `common/` | Models, contracts, transactional outbox, CEL policy gate, plugin registry |
 | `engine/` | Saga FSM, API routes, human-in-the-loop gate |
-| `workers/` | Command handling, LLM/MCP adapters, tool governance, in-process claim reap |
+| `workers/` | Command handling, LLM adapters, tool gateway (`workers/gateway/`), in-process claim reap |
 | `cli.py` | Host CLI over engine HTTP |
 | `mcp/` | Separate package (`warden-mcp`): control-plane MCP adapter over engine HTTP (not imported by the kernel) |
 

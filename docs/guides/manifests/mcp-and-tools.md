@@ -51,6 +51,22 @@ On **`react`** reason steps only, the virtual **`_submit`** tool is always avail
 
 Syntax and examples: [Worker manifests](worker-manifests.md) for `tool_sources`, [Saga manifests](saga-manifests.md) for `tools.allow`.
 
+## Argument checks
+
+Every tool call goes through the worker's **tool gateway**, which checks the arguments against the tool's own MCP `inputSchema` before the call leaves the worker. There is nothing to configure in the manifest.
+
+- Missing, mistyped, or out-of-range arguments are rejected.
+- **Arguments the tool does not declare are rejected** too, so a typo cannot be silently ignored. A tool that accepts extra arguments must say so in its schema (`additionalProperties`).
+
+| Step | What happens on a rejected call |
+|------|--------------------------------|
+| **`react`** reason step | The tool is not called. The model gets the reason as the tool result and can correct the call. Common LLM slips (`"5"` for `5`, JSON inside a string) are repaired first. |
+| Commit and compensation | The step fails with `TOOL_ARGUMENTS_INVALID` before the call. Values are never repaired, because policy and reviewers saw them as they are; only `null` for an argument that does not allow it is dropped. |
+
+A value from `tools.bind` that the tool's schema rejects fails the step with `TOOL_BIND_INVALID`: the model cannot fix it. A step also fails before running if a tool on its allowlist cannot be found on any connected source (`MCP_UNAVAILABLE`).
+
+The model sees the full schema, including descriptions, enums, and nested types, minus `tools.bind` keys and `warden_idempotency_key`.
+
 ## Skills (`skills.allow`)
 
 Skills are **worker-scoped playbooks** on disk under `SKILLS_ROOT/<worker_name>/<skill_id>.md` (YAML frontmatter + markdown body). They are not MCP tools.
@@ -169,7 +185,7 @@ Warden delivers worker commands **at-least-once** — see [Architecture — Idem
 
 Assume retry, not exactly-once, when you author MCP tools and commit steps:
 
-- Tools that bill, mutate infrastructure, or send messages must be **idempotent** or keyed by stable platform identifiers (`saga_trace_id`, `step_span_id`, command `idempotency_key`) in your external system.
+- Tools that bill, mutate infrastructure, or send messages must be **idempotent** or keyed in your external system. Warden sends a stable key with every commit and compensation call — see [Tool idempotency](compensation.md#tool-idempotency). Calls made by a reason step carry no key.
 - Commit steps with side effects and compensation undo handlers share the same boundary — design handlers for safe retry.
 
 ## What's next

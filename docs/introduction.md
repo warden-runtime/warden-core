@@ -16,10 +16,10 @@ Purpose-built for high-risk AI workflows where inspectable execution history, hu
 
 Building autonomous agents for real work means living with non-determinism. When loops run entirely in ephemeral application memory, they lack a true transaction boundary. If an LLM returns malformed JSON, a third-party API drops mid-sequence, or a worker container crashes, execution state vanishes—you are left with partial side effects and no safe way to resume or recover.
 
-Warden persists a durable **saga state machine** in Postgres. Work becomes explicit, persistent steps—not an opaque in-memory script firing network calls. Bring your agent logic; Warden owns durability, policy, and rollback.
+Warden persists a durable **saga state machine** in Postgres. Work becomes explicit, persistent steps—not an opaque in-memory script firing network calls. Describe the agent work in manifests; Warden owns durability, policy, and rollback.
 
 - **Durable state** — Every step is a Postgres row before the workflow advances. If a process dies, you pick up from recorded state, not from scratch.
-- **Pre-flight safety** — Enforce [CEL policies](guides/manifests/policies.md) on tool arguments and step output inside the engine, before payloads hit your APIs or [MCP](https://modelcontextprotocol.io/docs/getting-started/intro) tools.
+- **Pre-flight safety** — Enforce [CEL policies](guides/manifests/policies.md) inside the engine: on a commit step's [MCP](https://modelcontextprotocol.io/docs/getting-started/intro) tool arguments before the call is dispatched, and on a reason step's output before it is accepted.
 - **Human-in-the-loop (HITL)** — Pause high-risk mutations until an operator approves or rejects; state stays in Postgres until then.
 - **Transactional rollbacks** — When a multi-step run fails partway through, orchestrate a **last-in, first-out (LIFO)** compensation loop to undo prior external side effects in order. If a compensation step fails, Warden halts at a deterministic `FAILED` state—see the [Compensation guide](guides/manifests/compensation.md) for failure boundaries and recovery.
 
