@@ -1,43 +1,46 @@
+from __future__ import annotations
+
 import asyncio
 import logging
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 from common.config import get_settings
 from common.db_startup import warn_if_pool_too_small
 from common.plugins.messaging_wire import wire_messaging_from_registry
 from common.plugins.registry import get_registry
+from common.shutdown import drain_consumer, stop_on_signals, wait_for_any
 from common.telemetry import configure_logging, setup_telemetry
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from common.messaging.protocols import MessageQueueConsumer
+
 logger = logging.getLogger(__name__)
 
-
-async def _teardown_engine(
-    *,
-    consumer,
-    api_task: asyncio.Task[None],
-    consumer_task: asyncio.Task[None],
-) -> None:
-    await consumer.stop()
-    for task in (api_task, consumer_task):
-        if not task.done():
-            task.cancel()
-    try:
-        await asyncio.gather(
-            asyncio.wait_for(api_task, timeout=5.0),
-            asyncio.wait_for(consumer_task, timeout=5.0),
-        )
-    except (TimeoutError, asyncio.CancelledError):
-        pass
+# Together under 10s, the time Docker allows before it kills a container. An event is one short
+# transaction, and one that is stopped is handed back.
+_EVENT_GRACE_S = 5.0
+_API_GRACE_S = 3
 
 
-async def run_api_server():
-    """Run the FastAPI app (POST /v1/sagas/start) in the same process as the consumer."""
+async def run_api_server(stop: asyncio.Event) -> None:
+    """Run the FastAPI app in the same process as the consumer, until ``stop`` is set.
+
+    Stopping it also closes the database connections, so the consumer must be done by then.
+    """
     from uvicorn import Config, Server
 
     from engine.api.api import app, notify_api_listening
 
     class EngineServer(Server):
         """Signal listen readiness only after Uvicorn binds the HTTP socket."""
+
+        @contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            yield  # main() handles them
 
         async def startup(self, sockets=None) -> None:
             await super().startup(sockets=sockets)
@@ -49,8 +52,19 @@ async def run_api_server():
         app=app,
         host=s.engine_api_host,
         port=s.engine_api_port,
+        timeout_graceful_shutdown=_API_GRACE_S,
     )
-    await EngineServer(config).serve()
+    server = EngineServer(config)
+
+    async def exit_on_stop() -> None:
+        await stop.wait()
+        server.should_exit = True
+
+    stopper = asyncio.create_task(exit_on_stop())
+    try:
+        await server.serve()
+    finally:
+        stopper.cancel()
 
 
 async def main():
@@ -68,48 +82,59 @@ async def main():
     validate_prompts_root_if_configured()
     logger.info("Starting Engine...")
 
-    from common.outbox_reap_loop import run_outbox_reap_loop
-
     from engine.api.api import api_listening
     from engine.logic import process_saga_event
 
-    api_task = asyncio.create_task(run_api_server())
-    await api_listening.wait()
-
     settings = get_settings()
-    warn_if_pool_too_small(
-        db_url=settings.db_url,
-        max_in_flight=settings.engine_max_in_flight,
-        setting="ENGINE_MAX_IN_FLIGHT",
-    )
     consumer = get_registry().messaging.create_consumer(
         topic=TOPIC_ORCHESTRATOR_EVENTS,
         group_id="engine_consumer_group",
         handler=process_saga_event,
         max_in_flight=settings.engine_max_in_flight,
     )
-    consumer_task = asyncio.create_task(consumer.start())
     shutdown = asyncio.Event()
-    outbox_reap_task = asyncio.create_task(run_outbox_reap_loop(shutdown, engine_only=True))
+    stop_on_signals(shutdown, consumer)
+
+    stop_api = asyncio.Event()
+    api_task = asyncio.create_task(run_api_server(stop_api))
+    listening = asyncio.create_task(_wait_until_set(api_listening))
     try:
-        await asyncio.gather(api_task, consumer_task)
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.exception("Engine failed: %s", e)
+        await wait_for_any(shutdown, api_task, listening)
+        if api_listening.is_set() and not shutdown.is_set():
+            warn_if_pool_too_small(
+                db_url=settings.db_url,
+                max_in_flight=settings.engine_max_in_flight,
+                setting="ENGINE_MAX_IN_FLIGHT",
+            )
+            await _consume_until_stopped(consumer, shutdown=shutdown, api_task=api_task)
+    finally:
+        listening.cancel()
+        stop_api.set()
+        try:
+            await api_task
+        except Exception:
+            logger.exception("Engine API failed")
+        logger.info("Engine shut down.")
+
+
+async def _wait_until_set(event: asyncio.Event) -> None:
+    await event.wait()
+
+
+async def _consume_until_stopped(
+    consumer: MessageQueueConsumer, *, shutdown: asyncio.Event, api_task: asyncio.Task[None]
+) -> None:
+    from common.outbox_reap_loop import run_outbox_reap_loop
+
+    consumer_task = asyncio.create_task(consumer.start())
+    reap_task = asyncio.create_task(run_outbox_reap_loop(shutdown, engine_only=True))
+    try:
+        await wait_for_any(shutdown, consumer_task, api_task)
     finally:
         shutdown.set()
-        outbox_reap_task.cancel()
-        try:
-            await outbox_reap_task
-        except asyncio.CancelledError:
-            pass
-        await _teardown_engine(
-            consumer=consumer,
-            api_task=api_task,
-            consumer_task=consumer_task,
-        )
-        logger.info("Engine shut down.")
+        reap_task.cancel()
+        await asyncio.gather(reap_task, return_exceptions=True)
+        await drain_consumer(consumer, consumer_task, grace_s=_EVENT_GRACE_S)
 
 
 if __name__ == "__main__":

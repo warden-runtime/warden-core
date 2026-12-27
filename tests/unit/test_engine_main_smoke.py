@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from engine.api.api import api_listening
-from engine.main import _teardown_engine, main
+from engine.main import main
 
 
 @pytest.fixture(autouse=True)
@@ -29,21 +29,23 @@ def engine_boot_mocks(mocker):
     mocker.patch("engine.main.configure_logging")
     mocker.patch("common.prompts.validate_prompts_root_if_configured")
 
-    async def _fake_api() -> None:
+    async def _fake_api(stop: asyncio.Event) -> None:
         from engine.api.api import notify_api_listening
 
         notify_api_listening("127.0.0.1", 8000)
-        await asyncio.Event().wait()
+        await stop.wait()
 
     mocker.patch("engine.main.run_api_server", side_effect=_fake_api)
 
     mock_consumer = mocker.MagicMock()
 
+    stopped = asyncio.Event()
+
     async def _block_consumer() -> None:
-        await asyncio.Event().wait()
+        await stopped.wait()
 
     mock_consumer.start = AsyncMock(side_effect=_block_consumer)
-    mock_consumer.stop = AsyncMock()
+    mock_consumer.stop = AsyncMock(side_effect=stopped.set)
     registry = mocker.patch("engine.main.get_registry").return_value
     registry.messaging.create_consumer.return_value = mock_consumer
     mock_consumer.registry = registry
@@ -77,22 +79,11 @@ async def test_engine_main_wires_consumer_and_reap_after_api_listen(engine_boot_
 
 
 @pytest.mark.asyncio
-async def test_teardown_engine_stops_consumer_and_cancels_tasks(mocker):
-    mock_consumer = mocker.MagicMock()
-    mock_consumer.stop = AsyncMock()
+async def test_engine_exits_when_the_api_cannot_start(engine_boot_mocks, mocker):
+    async def _fails_to_start(_stop: asyncio.Event) -> None:
+        return
 
-    async def _block() -> None:
-        await asyncio.Event().wait()
-
-    api_task = asyncio.create_task(_block())
-    consumer_task = asyncio.create_task(_block())
-    await asyncio.sleep(0)
-
-    await _teardown_engine(
-        consumer=mock_consumer,
-        api_task=api_task,
-        consumer_task=consumer_task,
-    )
-    mock_consumer.stop.assert_awaited_once()
-    assert api_task.done()
-    assert consumer_task.done()
+    mocker.patch("engine.main.run_api_server", side_effect=_fails_to_start)
+    mock_consumer, _ = engine_boot_mocks
+    await asyncio.wait_for(main(), timeout=2.0)
+    mock_consumer.start.assert_not_awaited()

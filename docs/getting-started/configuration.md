@@ -301,6 +301,8 @@ On SIGTERM or Ctrl-C a worker stops taking steps and lets the running ones finis
 
 A step that is started again can repeat tool calls it already made. To avoid that on deploys, set the grace period to the length of your longest steps. Your platform must wait longer than the grace period before it kills the process, with about 15 seconds to spare: `stop_grace_period` in Compose, `terminationGracePeriodSeconds` on Kubernetes (30 by default). A worker that is killed outright recovers through the timeouts below.
 
+The **engine** stops in the same way, within 10 seconds and with nothing to configure: it takes no more events, finishes or hands back the running ones, then stops its API.
+
 ## Recovery timeouts {/* #recovery-timeouts */}
 
 Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so these windows do **not** need to exceed step duration. They set how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).

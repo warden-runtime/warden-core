@@ -557,6 +557,11 @@ class PostgresQueueConsumer(MessageQueueConsumer):
                 logger.info("Outbox id %s left as is: another delivery owns it", outbox_id)
             except DeliveryReleasedError:
                 await self._release_claimed([outbox_id])
+            except asyncio.CancelledError:
+                if self._retry_transient:  # safe to run again, so another process can do it now
+                    with suppress(Exception):  # else outbox reap picks the row up
+                        await self._release_claimed([outbox_id])
+                raise
             except Exception as e:
                 if self._retry_transient and is_transient_db_error(e):
                     await self._defer_after_transient_error(outbox_id, e)

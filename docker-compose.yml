@@ -149,6 +149,8 @@ services:
       - watchfiles
       - --filter
       - python
+      - --sigint-timeout
+      - "9"
       - /app/.venv/bin/python -m engine.main
       - .
     networks:
