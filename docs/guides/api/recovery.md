@@ -87,7 +87,7 @@ curl -sS -X POST "$ENGINE_URL/v1/sagas/$TRACE_ID/steps/$STEP_SPAN_ID/retry-step?
 | Code / body | Meaning |
 |-------------|---------|
 | **202** + `"status": "requeued"` or `"scheduled"` | Recovery accepted; engine re-queues work |
-| **202** + `"status": "claim_active"` | Active worker still holds a non-stale claim — wait for reap or resend with `"force": true` |
+| **202** + `"status": "claim_active"` | A worker still holds a non-stale claim, or its result is waiting for the engine — wait for reap or resend with `"force": true` |
 | **404** | Saga or step not found |
 | **409** | Precondition conflict (wrong saga/step status, `force` on commit without `allow_destructive`, `recovery_token` reused with different parameters, etc.) |
 
@@ -101,7 +101,7 @@ Re-run a failed or stuck **compensation** undo step on a saga in **`COMPENSATING
 When retrying compensation, pass the `step_span_id` of the **compensation step itself** — the undo row with a non-empty `compensates_span_id` in the step list. Passing the original forward step's ID returns **409** (FSM precondition conflict).
 :::
 
-Use the same query/body split as `retry-step` (`namespace` in the query string; `force`, `recovery_token`, and `reason` in the JSON body). `allow_destructive` is accepted by the schema but applies to forward commit retries, not compensation.
+Use the same query/body split as `retry-step` (`namespace` in the query string; `force`, `recovery_token`, and `reason` in the JSON body). `allow_destructive` is accepted by the schema but applies to forward commit retries, not compensation. Responses are the same too, `claim_active` included.
 
 ```bash
 curl -sS -X POST "$ENGINE_URL/v1/sagas/$TRACE_ID/steps/$COMPENSATION_STEP_SPAN_ID/retry-compensation?namespace=default" \

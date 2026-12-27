@@ -131,26 +131,3 @@ async def mark_claim_result_emitted(
         claim_created_at=row.created_at if row is not None else None,
     )
     return False
-
-
-async def verify_claim_before_emit(
-    *,
-    idempotency_key: str,
-    claim_token: UUID,
-    handler_started_at: datetime,
-    conn: BaseDBAsyncClient,
-) -> bool:
-    row = await claim_still_owned(
-        idempotency_key=idempotency_key,
-        claim_token=claim_token,
-        conn=conn,
-    )
-    if row is None:
-        log_claim_superseded(
-            idempotency_key=idempotency_key,
-            claim_token=claim_token,
-            handler_started_at=handler_started_at,
-            claim_created_at=None,
-        )
-        return False
-    return True

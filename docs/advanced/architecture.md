@@ -178,7 +178,7 @@ Delivery is **at-least-once**. The same command may arrive more than once; three
 
 | Layer | Mechanism | Effect |
 |-------|-----------|--------|
-| **Worker command claim** | `processed_commands.idempotency_key` | A duplicate delivery is skipped once the first run sets `result_emitted=true`. |
+| **Worker command claim** | `processed_commands.idempotency_key` | A duplicate delivery is skipped once the first run has reported a result (`result_emitted=true`), success or failure. Retries by an operator or reviewer dispatch a new command. |
 | **Stale crash recovery** | Claim reap and outbox reap (`WORKER_STALE_CLAIM_SECONDS`, `OUTBOX_STALE_IN_PROGRESS_SECONDS`; default 120s) | Running workers renew their claims. Claims that stop being renewed are deleted and their `IN_PROGRESS` outbox rows reset for redelivery. |
 | **Engine event ingestion** | `processed_ingest_events` dedup log | If a network retry delivers a duplicate `STEP_COMPLETED` or `STEP_FAILED` after the step already finalized, the engine safely drops it. |
 

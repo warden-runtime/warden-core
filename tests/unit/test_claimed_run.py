@@ -191,14 +191,14 @@ async def _handle_step(mocker, *, timeout_seconds: int, run_step) -> list[Outbox
     return await OutboxEvent.filter(destination_topic=TOPIC_ORCHESTRATOR_EVENTS).all()
 
 
-async def test_step_over_its_timeout_reports_failure_and_releases_the_claim(mocker) -> None:
+async def test_step_over_its_timeout_reports_failure_and_finishes_the_claim(mocker) -> None:
     async def hang(**_: object) -> StepResult:
         return await _Work()()
 
     events = await _handle_step(mocker, timeout_seconds=1, run_step=hang)
     assert [event.event_type for event in events] == ["STEP_FAILED"]
     assert events[0].payload["output"]["code"] == "STEP_TIMEOUT"
-    assert not await ProcessedCommand.filter(idempotency_key=KEY).exists()
+    assert (await ProcessedCommand.get(idempotency_key=KEY)).result_emitted
 
 
 async def test_step_that_lost_its_claim_reports_nothing(mocker, fast_heartbeat) -> None:

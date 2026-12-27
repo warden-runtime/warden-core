@@ -69,7 +69,6 @@ from common.policy_gate import (
     run_policy_gate,
     step_has_policy_gate,
 )
-from common.processed_command_reap import release_worker_claim_for_retry
 from common.schemas.engine_events import AuditEngineEventType
 from common.schemas.saga import WORKER_STEP_KINDS, is_engine_native_kind
 from common.skills import skills_coverage_gaps, skills_definition_by_name
@@ -1781,7 +1780,6 @@ async def handle_human_retry(
     # Step changes below are staged and written by trigger_step (same instance, passed as
     # ``locked_step``) in one UPDATE together with the dispatch fields.
     prior_worker_key = _reset_step_for_hitl_retry(step, saga.trace_id)
-    await release_worker_claim_for_retry(prior_worker_key, conn=db_conn)
     await _clear_worker_result_ingest_dedup(
         saga.trace_id,
         step.span_id,

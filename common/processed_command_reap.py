@@ -61,14 +61,14 @@ async def release_worker_claim_for_retry(
     *,
     conn: BaseDBAsyncClient | None = None,
 ) -> int:
-    """Remove a worker ProcessedCommand row so HITL manual retry can re-deliver the step command."""
+    """Remove a worker ProcessedCommand row so an operator retry can re-deliver the command."""
     q = ProcessedCommand.filter(idempotency_key=idempotency_key)
     if conn is not None:
         q = q.using_db(conn)
     deleted = await q.delete()
     if deleted:
         logger.info(
-            "Released ProcessedCommand idempotency_key=%s for HITL retry",
+            "Released ProcessedCommand idempotency_key=%s for operator retry",
             idempotency_key,
         )
     return deleted

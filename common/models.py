@@ -476,10 +476,11 @@ class OutboxEvent(models.Model):
 class ProcessedCommand(models.Model):
     """Records idempotency_key of worker commands; claim-first prevents double execution.
 
-    Row is created at start of handling (claim). On success, result_emitted is set True
-    in the same transaction as the outbox emit. Duplicate delivery hits IntegrityError
-    on create and is skipped. The worker renews heartbeat_at while it works; rows with
-    result_emitted=False and an old heartbeat_at are reaped so another worker can retry.
+    Row is created at start of handling (claim). When the worker reports a result, success
+    or failure, result_emitted is set True in the same transaction as the outbox emit.
+    Duplicate delivery hits IntegrityError on create and is skipped. The worker renews
+    heartbeat_at while it works; rows with result_emitted=False and an old heartbeat_at
+    are reaped so another worker can retry.
     """
 
     idempotency_key = fields.CharField(primary_key=True, max_length=256)

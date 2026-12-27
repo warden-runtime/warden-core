@@ -37,7 +37,6 @@ from common.processed_command_claim import (
     ClaimResult,
     log_claim_superseded,
     mark_claim_result_emitted,
-    verify_claim_before_emit,
 )
 from common.processed_command_reap import reap_stale_claim_by_key
 from common.schemas.worker import WorkerBlueprint, parse_worker_blueprint
@@ -565,7 +564,6 @@ async def _finalize_adapter_resolution_failure(
             event_type=EventType.STEP_FAILED,
             output={"error": error, "code": "adapter_resolution_failed"},
             error_code="adapter_resolution_failed",
-            release_claim=True,
             conn=conn,
         )
 
@@ -620,7 +618,6 @@ async def _finalize_worker_config_load_failure(
             event_type=result_event,
             output=failure_output,
             error_code=error_code,
-            release_claim=True,
             conn=conn,
         )
 
@@ -638,13 +635,13 @@ async def _finalize_failure(
     event_type: EventType,
     output: dict[str, Any],
     error_code: str | None = None,
-    release_claim: bool = True,
     timing: dict[str, Any] | None = None,
     usage: dict[str, Any] | None = None,
     conn: BaseDBAsyncClient | None = None,
 ) -> None:
     async def _write(active_conn: BaseDBAsyncClient) -> None:
-        if not await verify_claim_before_emit(
+        # Finished, like a success: a redelivery must not run the step again.
+        if not await mark_claim_result_emitted(
             idempotency_key=idempotency_key,
             claim_token=claim_token,
             handler_started_at=handler_started_at,
@@ -674,12 +671,6 @@ async def _finalize_failure(
             worker_definition=worker_definition,
             result_event_type=event_type.value,
         )
-        if release_claim:
-            await _release_command_claim(
-                idempotency_key,
-                claim_token=claim_token,
-                conn=active_conn,
-            )
 
     if conn is not None:
         await _write(conn)
@@ -1035,23 +1026,6 @@ async def _hand_back(execution: _WorkerCommandExecution) -> None:
     if released:
         logger.warning("Step %s interrupted by shutdown, handed back", execution.step_span_id)
         raise DeliveryReleasedError(execution.idempotency_key)
-
-
-async def _release_command_claim(
-    idempotency_key: str,
-    *,
-    claim_token: uuid.UUID | None = None,
-    conn: BaseDBAsyncClient | None = None,
-) -> None:
-    """Remove ProcessedCommand row so redelivery can retry after a failure."""
-    q = ProcessedCommand.filter(idempotency_key=idempotency_key)
-    if claim_token is not None:
-        q = q.filter(claim_token=claim_token)
-    if conn is not None:
-        q = q.using_db(conn)
-    deleted = await q.delete()
-    if deleted:
-        logger.debug("Released claim for idempotency_key=%s to allow retry", idempotency_key)
 
 
 def _env_var_for_provider(provider: str) -> str | None:

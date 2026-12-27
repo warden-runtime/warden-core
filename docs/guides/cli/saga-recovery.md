@@ -24,7 +24,7 @@ For those governance reapers — timeouts for steps without a live worker, HITL 
 
 Re-queue a stuck **forward** step on a **`RUNNING`** saga where the step is **`IN_PROGRESS`**.
 
-By default, if an active worker process still holds a valid, **non-stale** claim on the step's command, the engine returns **`claim_active`**. This guardrail prevents accidentally double-delivering tasks while the original worker is still trying to finish. After automatic reap windows expire, a bare retry can succeed; otherwise pass `--force` to release the claim early (commit steps also need `--allow-destructive`).
+By default, if an active worker process still holds a valid, **non-stale** claim on the step's command, the engine returns **`claim_active`**. You get the same answer while a reported result is waiting for the engine. This guardrail prevents accidentally double-delivering tasks while the original worker is still trying to finish. After automatic reap windows expire, a bare retry can succeed; otherwise pass `--force` to release the claim early (commit steps also need `--allow-destructive`).
 
 If the worker already finished the step but the engine failed to ingest its `STEP_COMPLETED` result (the `engine-events` row is `FAILED`), a bare `retry-step` replays that stored result instead of running the step again. `--force` skips the replay and re-runs the step. `retry-compensation` does the same for a stored `STEP_COMPENSATED`.
 
@@ -77,6 +77,8 @@ A `spawn_sagas` undo row shown as `COMPENSATING` is the unwind waiting for that 
 | `--force` | Release a non-stale worker claim |
 | `--recovery-token` | Optional client idempotency token; duplicate CLI/HTTP calls with the same token and flags return the original **202** body |
 | `--reason` | Optional operator note |
+
+The undo runs again with the same idempotency key, so a tool that checks it can recognise an undo it has already done. If a worker is still on it, or its result is still waiting for the engine, the retry changes nothing and returns **`claim_active`**.
 
 After fixing the underlying tool or environment error:
 
