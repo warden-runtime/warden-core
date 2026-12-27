@@ -110,6 +110,8 @@ services:
       engine:
         condition: service_started
     command: ["/app/.venv/bin/python", "-m", "workers.main"]
+    # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (20), so running steps can finish or be handed back.
+    stop_grace_period: 40s
     networks:
       - warden
     # Reach Ollama/vLLM on the host when WARDEN_LOCAL_LLM_BASE_URL uses host.docker.internal (Linux).

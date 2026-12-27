@@ -94,6 +94,16 @@ async def renew_claim(*, idempotency_key: str, claim_token: UUID, namespace: str
     return True
 
 
+async def release_unfinished_claim(*, idempotency_key: str, claim_token: UUID) -> bool:
+    """Give up the claim so another worker can take the command. False if it was not held."""
+    deleted = await ProcessedCommand.filter(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        result_emitted=False,
+    ).delete()
+    return bool(deleted)
+
+
 async def mark_claim_result_emitted(
     *,
     idempotency_key: str,

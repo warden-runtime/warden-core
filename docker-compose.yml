@@ -187,6 +187,8 @@ services:
         condition: service_completed_successfully
       engine:
         condition: service_healthy
+    # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (20), so running steps can finish or be handed back.
+    stop_grace_period: 40s
     # Dev: watchfiles restarts the worker on file changes.
     command:
       - /app/.venv/bin/python
@@ -194,6 +196,8 @@ services:
       - watchfiles
       - --filter
       - python
+      - --sigint-timeout
+      - "35"
       - /app/.venv/bin/python -m workers.main
       - .
     networks:

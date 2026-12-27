@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -27,6 +28,7 @@ from common.execution_usage import (
     effective_max_completion_tokens,
     effective_max_step_tokens,
 )
+from common.messaging.protocols import DeliveryReleasedError
 from common.models import ProcessedCommand, ProviderSecret
 from common.outbox import emit_saga_event
 from common.plugins.context import ExecutionScope
@@ -1033,7 +1035,28 @@ async def handle_worker_command(raw_command: dict[str, Any]) -> None:
     execution = await _prepare_worker_command_execution(raw_command)
     if execution is None:
         return
-    await _dispatch_worker_command_execution(execution)
+    try:
+        await _dispatch_worker_command_execution(execution)
+    except asyncio.CancelledError:
+        await _hand_back(execution)
+        raise
+
+
+async def _hand_back(execution: _WorkerCommandExecution) -> None:
+    """Let another worker start a command this one was stopped in the middle of.
+
+    Raises:
+        DeliveryReleasedError: The claim is released. Otherwise the result was already
+            reported, or the claim is left for the reaper.
+    """
+    try:
+        released = await execution.claim.release()
+    except Exception:
+        logger.exception("Could not release claim %s; it will be reaped", execution.idempotency_key)
+        return
+    if released:
+        logger.warning("Step %s interrupted by shutdown, handed back", execution.step_span_id)
+        raise DeliveryReleasedError(execution.idempotency_key)
 
 
 async def _release_command_claim(

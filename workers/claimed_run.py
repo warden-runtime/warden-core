@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from common.agent_adapter import ExecutionStepError
 from common.config import get_settings
 from common.messaging.protocols import DeliveryLostError
-from common.processed_command_claim import claim_still_owned, renew_claim
+from common.processed_command_claim import (
+    claim_still_owned,
+    release_unfinished_claim,
+    renew_claim,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -46,6 +50,11 @@ class HeldClaim:
             idempotency_key=self.idempotency_key,
             claim_token=self.claim_token,
             namespace=self.namespace,
+        )
+
+    async def release(self) -> bool:
+        return await release_unfinished_claim(
+            idempotency_key=self.idempotency_key, claim_token=self.claim_token
         )
 
     async def ensure_held(self) -> None:

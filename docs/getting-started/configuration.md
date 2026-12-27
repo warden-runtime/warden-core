@@ -295,6 +295,12 @@ Example: four worker containers with default `WORKER_MAX_IN_FLIGHT=1` can execut
 
 **Connection pool sizing.** Every in-flight handler holds one Postgres connection for its transaction, and each process also needs connections for its own API / reap loops. Keep `*_MAX_IN_FLIGHT` **below** the process's pool size—Tortoise defaults to `maxsize=5`; raise it with a `DB_URL` query parameter, e.g. `postgres://…/engine_db?maxsize=12`. Engine and worker log a warning at startup when the pool is too small for the configured concurrency.
 
+## Stopping a worker {/* #stopping-a-worker */}
+
+On SIGTERM or Ctrl-C a worker stops taking steps and lets the running ones finish for `WORKER_SHUTDOWN_GRACE_SECONDS` (default `20`). It then stops the rest and puts them back in the queue, so another worker starts them again right away. A second signal skips the wait.
+
+A step that is started again can repeat tool calls it already made. To avoid that on deploys, set the grace period to the length of your longest steps. Your platform must wait longer than the grace period before it kills the process, with about 15 seconds to spare: `stop_grace_period` in Compose, `terminationGracePeriodSeconds` on Kubernetes (30 by default). A worker that is killed outright recovers through the timeouts below.
+
 ## Recovery timeouts {/* #recovery-timeouts */}
 
 Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so these windows do **not** need to exceed step duration. They set how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).

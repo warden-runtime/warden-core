@@ -21,6 +21,7 @@ from common.config import get_settings
 from common.messaging.notify import topic_to_notify_channel
 from common.messaging.protocols import (
     DeliveryLostError,
+    DeliveryReleasedError,
     MessageQueueConsumer,
     MessageQueueProducer,
 )
@@ -282,6 +283,7 @@ class PostgresQueueConsumer(MessageQueueConsumer):
         self._semaphore = asyncio.Semaphore(max_in_flight)
         self._in_flight: set[asyncio.Task[None]] = set()
         self._shutdown = asyncio.Event()
+        self._aborted = False
         self._notify_event = asyncio.Event()
         self._slot_freed = asyncio.Event()
         self._listen_conn: asyncpg.Connection | None = None
@@ -349,6 +351,14 @@ class PostgresQueueConsumer(MessageQueueConsumer):
 
     async def stop(self) -> None:
         self._shutdown.set()
+
+    def abort(self) -> None:
+        self._shutdown.set()
+        if self._aborted:
+            return  # cancelling again would interrupt handlers handing their row back
+        self._aborted = True
+        for task in self._in_flight:
+            task.cancel()
 
     async def _drain_in_flight(self) -> None:
         if not self._in_flight:
@@ -545,6 +555,8 @@ class PostgresQueueConsumer(MessageQueueConsumer):
             except DeliveryLostError:
                 # Marking the row would hide the command from the delivery that owns it.
                 logger.info("Outbox id %s left as is: another delivery owns it", outbox_id)
+            except DeliveryReleasedError:
+                await self._release_claimed([outbox_id])
             except Exception as e:
                 if self._retry_transient and is_transient_db_error(e):
                     await self._defer_after_transient_error(outbox_id, e)

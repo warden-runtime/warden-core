@@ -16,6 +16,10 @@ class DeliveryLostError(Exception):
     """
 
 
+class DeliveryReleasedError(Exception):
+    """Raised by a handler that gave up its message unfinished, so another can start it now."""
+
+
 class MessageQueueProducer(ABC):
     """Port: publish messages to the outbox in the same DB transaction as domain changes."""
 
@@ -59,5 +63,8 @@ class MessageQueueConsumer(ABC):
 
     @abstractmethod
     async def stop(self) -> None:
-        """Graceful shutdown."""
+        """Take no more messages; ``start`` returns once running handlers finish."""
         ...
+
+    def abort(self) -> None:  # noqa: B027 - optional: by default running handlers finish
+        """Like ``stop``, but cancel running handlers. They may still hand their message back."""

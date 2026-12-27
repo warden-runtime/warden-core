@@ -202,6 +202,15 @@ class Settings(BaseSettings):
         validation_alias="WORKER_MAX_IN_FLIGHT",
         description="Max concurrent worker commands per process (Postgres consumer semaphore).",
     )
+    worker_shutdown_grace_seconds: float = Field(
+        default=20.0,
+        ge=0,
+        validation_alias="WORKER_SHUTDOWN_GRACE_SECONDS",
+        description=(
+            "How long running steps may finish after SIGTERM or SIGINT. The rest are stopped "
+            "and handed to another worker."
+        ),
+    )
     gateway_url: str | None = Field(
         default=None,
         validation_alias="WARDEN_GATEWAY_URL",

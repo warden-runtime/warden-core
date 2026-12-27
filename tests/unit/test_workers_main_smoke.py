@@ -23,8 +23,12 @@ def worker_boot_mocks(mocker):
 
     mock_consumer = mocker.MagicMock()
 
+    aborted = asyncio.Event()
+
     async def _block_consumer() -> None:
-        await asyncio.Event().wait()
+        await aborted.wait()
+
+    mock_consumer.abort = aborted.set
 
     mock_consumer.start = AsyncMock(side_effect=_block_consumer)
     mock_consumer.stop = AsyncMock()
