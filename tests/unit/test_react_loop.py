@@ -452,19 +452,6 @@ async def test_submit_mode_empty_submit_payload():
 
 
 @pytest.mark.asyncio
-async def test_submit_mode_disallowed_tool_raises():
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="bad_tool", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await run_react_loop(
-            llm=llm,
-            initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(),
-            max_turns=5,
-        )
-    assert exc_info.value.tool == "bad_tool"
-
-
-@pytest.mark.asyncio
 async def test_submit_mode_tool_failure_raises():
     mock_tool = MagicMock()
     mock_tool.name = "some_tool"
@@ -678,24 +665,26 @@ async def test_rejected_arguments_are_recoverable_and_do_not_hide_facts(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_disallowed_tool_stops_the_whole_batch_before_side_effects():
+async def test_disallowed_tool_is_refused_and_the_model_told_so():
     allowed = MagicMock(ainvoke=AsyncMock(return_value="ok"))
     allowed.name = "write"
     batch = ChatResponse(
         tool_calls=[
-            ToolCall(name="write", args={}, id="1"),
-            ToolCall(name="drop_tables", args={}, id="2"),
+            ToolCall(name="drop_tables", args={}, id="1"),
+            ToolCall(name="write", args={}, id="2"),
         ]
     )
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await run_react_loop(
-            llm=_ScriptedLLM([batch]),
-            initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(allowed),
-            max_turns=5,
-        )
-    assert exc_info.value.error_details["code"] == "TOOL_NOT_ALLOWED"
-    allowed.ainvoke.assert_not_awaited()
+    result = await run_react_loop(
+        llm=_ScriptedLLM([batch, _call("_submit", result={"summary": "done"})]),
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(allowed),
+        max_turns=5,
+    )
+    refused, ran = result.tool_results or []
+    assert refused["rejected"] is True
+    assert "'drop_tables' not in allowlist. Allowed: write." in refused["result"]
+    assert ran == {"tool": "write", "result": "ok"}
+    assert result.submit_payload == {"summary": "done"}
 
 
 @pytest.mark.parametrize(

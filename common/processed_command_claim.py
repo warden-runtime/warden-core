@@ -62,17 +62,14 @@ async def claim_still_owned(
     *,
     idempotency_key: str,
     claim_token: UUID,
-    conn: BaseDBAsyncClient,
+    conn: BaseDBAsyncClient | None = None,
 ) -> ProcessedCommand | None:
-    return (
-        await ProcessedCommand.filter(
-            idempotency_key=idempotency_key,
-            claim_token=claim_token,
-            result_emitted=False,
-        )
-        .using_db(conn)
-        .first()
+    query = ProcessedCommand.filter(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        result_emitted=False,
     )
+    return await (query.using_db(conn) if conn is not None else query).first()
 
 
 async def renew_claim(*, idempotency_key: str, claim_token: UUID, namespace: str) -> bool:

@@ -91,3 +91,34 @@ def test_anthropic_worker_rejects_temperature():
         parse_worker_blueprint(body)
     del body["temperature"]
     assert parse_worker_blueprint(body).temperature is None
+
+
+def _agent_worker(**overrides: Any) -> dict[str, Any]:
+    return {
+        "kind": "worker",
+        "name": "w",
+        "version": "1.0.0",
+        "agent": {"url": "https://agent.internal/run"},
+        **overrides,
+    }
+
+
+def test_external_agent_needs_no_model_or_system_prompt():
+    blueprint = WorkerBlueprint(**_agent_worker())
+    assert blueprint.agent is not None
+    assert (blueprint.provider, blueprint.model_name, blueprint.system_prompt) == (None, None, "")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"provider": "openai", "model_name": "gpt-4o"}, "provider, model_name cannot be combined"),
+        ({"agent": {"url": "agent.internal"}}, "must be an http"),
+        ({"agent": {"url": "http://user:pw@agent.internal/"}}, "must not contain credentials"),
+        ({"agent": {"url": "http://a/", "token": "x"}}, "Extra inputs"),
+        ({"agent": None}, "provider, model_name, system_prompt required unless agent is set"),
+    ],
+)
+def test_external_agent_manifest_errors(overrides: dict[str, Any], message: str):
+    with pytest.raises(ValidationError, match=message):
+        WorkerBlueprint(**_agent_worker(**overrides))

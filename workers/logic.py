@@ -79,6 +79,7 @@ class _PreparedExecution:
     output_schema: dict[str, Any] | None
     prompt_template: str | None
     saga_vars: dict[str, Any]
+    step_id: str
     timeout_seconds: int
     max_turns: int
     max_step_tokens: int | None
@@ -109,6 +110,7 @@ async def _prepare_compensation_command(
         output_schema=None,
         prompt_template=None,
         saga_vars=dict(cmd.original_input or {}),
+        step_id=comp_step.step_id,
         timeout_seconds=comp_step.timeout_seconds,
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
@@ -175,6 +177,7 @@ async def _prepare_forward_command(
         output_schema=output_schema,
         prompt_template=prompt_template,
         saga_vars=dict(cmd.arguments or {}),
+        step_id=step.step_id,
         timeout_seconds=step.timeout_seconds,
         max_turns=step.max_turns,
         max_step_tokens=getattr(step, "max_step_tokens", None),
@@ -398,6 +401,7 @@ async def _run_forward_command(
         result = await run()
     except ClaimLostError:
         _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
+        raise
     except Exception as e:
         logger.exception("%s failed: %s", failure_log_prefix, e)
         wire_timing = timing_acc.to_wire() or None
@@ -463,6 +467,7 @@ async def _run_compensation_command(
         result = await run()
     except ClaimLostError:
         _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
+        raise
     except Exception as e:
         logger.exception("Compensation failed: %s", e)
         wire_timing = timing_acc.to_wire() or None
@@ -533,7 +538,7 @@ async def _finalize_success(
             handler_started_at=handler_started_at,
             conn=active_conn,
         ):
-            return
+            raise ClaimLostError(idempotency_key)
         await emit(active_conn)
         await get_registry().worker.on_execution_completed(
             scope=scope,
@@ -666,7 +671,7 @@ async def _finalize_failure(
             handler_started_at=handler_started_at,
             conn=active_conn,
         ):
-            return
+            raise ClaimLostError(idempotency_key)
         await report_result(
             namespace=namespace,
             trace_id=saga_trace_id,
@@ -715,6 +720,7 @@ class _WorkerCommandExecution:
     scope: ExecutionScope
     idempotency_key: str
     claim_token: uuid.UUID
+    claim: HeldClaim
     handler_started_at: datetime
     namespace: str
     saga_trace_id: str
@@ -726,11 +732,7 @@ class _WorkerCommandExecution:
         """Run the step's work under its timeout, for as long as this worker owns it."""
         return await run_while_claimed(
             run,
-            claim=HeldClaim(
-                idempotency_key=self.idempotency_key,
-                claim_token=self.claim_token,
-                namespace=self.namespace,
-            ),
+            claim=self.claim,
             timeout_s=self.prepared.timeout_seconds,
         )
 
@@ -838,7 +840,11 @@ async def _prepare_worker_command_execution(
         trace_context=trace_context,
     )
 
+    claim = HeldClaim(idempotency_key=idempotency_key, claim_token=claim_token, namespace=namespace)
     injection_context: dict[str, Any] = {
+        "claim": claim,
+        "step_id": prepared.step_id,
+        "timeout_seconds": prepared.timeout_seconds,
         "headers": headers_to_pass,
         "execution_scope": scope,
         "worker_definition": worker_definition,
@@ -907,6 +913,7 @@ async def _prepare_worker_command_execution(
         scope=scope,
         idempotency_key=idempotency_key,
         claim_token=claim_token,
+        claim=claim,
         handler_started_at=handler_started_at,
         namespace=namespace,
         saga_trace_id=saga_trace_id,
@@ -1213,6 +1220,8 @@ async def _resolve_provider_secret(
     namespace: str,
     worker_definition: WorkerBlueprint,
 ) -> ProviderSecret | SimpleNamespace:
+    if worker_definition.agent is not None:
+        return SimpleNamespace(api_key="")
     provider = (worker_definition.provider or "").strip().lower()
     secret = await ProviderSecret.get_or_none(
         namespace=namespace, provider=worker_definition.provider

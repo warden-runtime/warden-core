@@ -10,6 +10,7 @@ from common.telemetry import configure_logging, setup_telemetry
 from common.topics import TOPIC_WORKER_COMMANDS
 from workers.claim_reap import run_claim_reap_loop
 from workers.db import init_db
+from workers.gateway.server import agent_gateway
 from workers.logic import handle_worker_command
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ async def main():
         max_in_flight=settings.worker_max_in_flight,
         setting="WORKER_MAX_IN_FLIGHT",
     )
+    if settings.gateway_url:
+        await agent_gateway.start(
+            url=settings.gateway_url, host=settings.gateway_host, port=settings.gateway_port
+        )
     consumer = get_registry().messaging.create_consumer(
         topic=TOPIC_WORKER_COMMANDS,
         group_id="workers_consumer_group",
@@ -91,6 +96,7 @@ async def main():
         if not consumer_task.done():
             consumer_task.cancel()
         await _await_shutdown_task(consumer_task)
+        await agent_gateway.stop()  # last: steps still draining may need it
         logger.info("Worker shut down.")
 
 

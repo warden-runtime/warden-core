@@ -1,7 +1,7 @@
 # External agent contract
 
-Status: **agreed, not yet built**. Only step timeouts and claim renewal exist today
-(see [What has to change](#what-has-to-change-in-warden)).
+Status: **first version built** (see [First version](#first-version)). The model proxy is not.
+The user guide is `docs/guides/external-agents.md`; this file records the reasoning.
 
 This describes how Warden runs a `reason` step on an agent that is its own service, written
 in any language with any framework. Commit and compensation steps are not affected: they
@@ -71,7 +71,7 @@ Content-Type: application/json
     "namespace": "default",
     "saga_trace_id": "...",
     "step_span_id": "...",
-    "name": "assess-refund"
+    "id": "assess-refund"
   },
   "timeout_seconds": 600,
   "task": {
@@ -141,15 +141,18 @@ Every call goes through `ToolGateway`, with the checks it has today. What the ag
 | The tool reports an error | `isError`, the tool's text | Yes |
 | Arguments rejected | `isError`, the reason | Yes, the agent can correct them |
 | Tool not allowed | `isError`, `TOOL_NOT_ALLOWED` | Yes |
-| MCP source unavailable | `isError`, `MCP_UNAVAILABLE` | Yes |
+| The connection to the tool fails during a call | `isError`, `TOOL_INVOKE_FAILED` | Yes, but the tool may have acted |
 | Attempt is over (finished, timed out, replaced) | HTTP 401 | No |
 
 A refused call has no effect, so the agent may react to it. Every refusal is recorded through
 the tool hooks. A step that must not succeed without a tool can say so with `facts` or a
 policy, which use the results Warden saw.
 
-The built-in loop fails the step on a disallowed tool or a hard tool error today. It will
-follow the table above instead.
+An MCP source that cannot be reached when the step starts fails the step before the agent
+is called.
+
+The built-in loop follows the same rule for refused calls. It still fails the step on a hard
+tool error; that goes away when it moves onto this contract.
 
 ## Attempts, crashes, and lost claims
 
@@ -187,22 +190,24 @@ Warden governs what passes through it. An agent with its own database password o
 can still use them. For real containment, give the agent no other credentials and restrict
 its network to the two URLs.
 
-## What has to change in Warden
+## What changed in Warden
 
-1. **The worker serves HTTP.** It has no inbound port now. It needs one, plus an address
-   agents can reach it on (`WARDEN_GATEWAY_URL`, different for each replica).
-2. **Done: `timeout_seconds` is enforced** by the worker, for every kind of step.
-3. **Done: workers renew their claims** while a step runs, so a long step is not started
-   twice, and a crashed worker is replaced after about two minutes instead of thirty.
-4. **The gateway records tool results.** The built-in loop collects them for `facts` now.
-5. **`after_reason_step` gets a shorter transcript.** Its signature stays, but until the
-   proxy exists Warden knows only the prompt, the tool calls, and the output.
+1. **The worker serves HTTP** when `WARDEN_GATEWAY_URL` is set (`workers/gateway/server.py`).
+   The address is different for each replica.
+2. **`timeout_seconds` is enforced** by the worker, for every kind of step.
+3. **Workers renew their claims** while a step runs, so a long step is not started
+   twice, and a crashed worker is replaced after about two minutes instead of thirty. The
+   gateway also checks the claim before each call, for the built-in loop too.
+4. **Each attempt records its tool results** for `facts`.
+5. **`after_reason_step` gets a shorter transcript** for external agents. Its signature stays,
+   but until the proxy exists Warden knows only the prompt, the tool calls, and the output.
 6. **Refused tool calls are recorded** and no longer fail the step in the built-in loop.
 
 ## First version
 
-One `reason` step, on one external agent, with tools and no model proxy. It is done when a
-small example agent, using only a stock MCP client, passes tests for: a normal run, rejected
+One `reason` step, on one external agent, with tools and no model proxy.
+`tests/integration/test_external_agent.py` runs agents that use only a stock MCP client
+(one is `examples/external_agent`) through: a normal run, rejected
 arguments, a disallowed tool, invalid output, a timeout, a lost claim, and a worker crash.
 
 Not included: the model proxy, a standalone gateway service, resuming an attempt halfway,

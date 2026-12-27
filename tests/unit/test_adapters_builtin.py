@@ -13,9 +13,9 @@ from workers.adapters.builtin import (
     BuiltinAdapter,
     _human_message_content,
     _submit_tool,
-    _validate_structured_payload,
     _validate_submit_payload,
 )
+from workers.adapters.reason_result import validate_structured_payload
 
 
 def test_human_message_content_passes_string_prompts_through():
@@ -168,7 +168,7 @@ async def test_run_step_simple_adapter_returns_structured_output(mocker):
     mock_registry = MagicMock()
     mock_registry.tools.on_allowlist_passed = AsyncMock()
     mock_registry.adapter.after_reason_step = AsyncMock()
-    mocker.patch("workers.adapters.builtin.get_registry", return_value=mock_registry)
+    mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
 
     scope = MagicMock()
     scope.namespace = "default"
@@ -176,10 +176,10 @@ async def test_run_step_simple_adapter_returns_structured_output(mocker):
     scope.step_span_id = "step"
     scope.idempotency_key = "idem"
     mocker.patch(
-        "workers.adapters.builtin.execution_scope_from_injection",
+        "workers.adapters.reason_result.execution_scope_from_injection",
         return_value=scope,
     )
-    mocker.patch("workers.adapters.builtin.db_conn_from_injection", return_value=None)
+    mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
     adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
@@ -312,13 +312,13 @@ async def test_run_step_records_after_reason_step_when_output_schema_fails(mocke
         mock_registry = MagicMock()
         mock_registry.tools.on_allowlist_passed = AsyncMock()
         mock_registry.adapter.after_reason_step = mock_after
-        mocker.patch("workers.adapters.builtin.get_registry", return_value=mock_registry)
+        mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
         scope = MagicMock()
         mocker.patch(
-            "workers.adapters.builtin.execution_scope_from_injection",
+            "workers.adapters.reason_result.execution_scope_from_injection",
             return_value=scope,
         )
-        mocker.patch("workers.adapters.builtin.db_conn_from_injection", return_value=None)
+        mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
         adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
@@ -449,13 +449,13 @@ def test_validate_submit_payload_admits_nullable_union_types():
     assert admitted == {"feasible": True, "clone_url": None, "abandon_reason": None}
 
 
-def test_validate_structured_payload_admits_stringified_boolean():
+def testvalidate_structured_payload_admits_stringified_boolean():
     schema = {
         "type": "object",
         "required": ["feasible"],
         "properties": {"feasible": {"type": "boolean"}},
     }
-    admitted = _validate_structured_payload(
+    admitted = validate_structured_payload(
         {"feasible": "true"},
         output_schema=schema,
     )
@@ -549,13 +549,13 @@ async def test_run_step_soft_retry_exhausted_raises_schema_code(mocker, monkeypa
         mock_registry = MagicMock()
         mock_registry.tools.on_allowlist_passed = AsyncMock()
         mock_registry.adapter.after_reason_step = mock_after
-        mocker.patch("workers.adapters.builtin.get_registry", return_value=mock_registry)
+        mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
         scope = MagicMock()
         mocker.patch(
-            "workers.adapters.builtin.execution_scope_from_injection",
+            "workers.adapters.reason_result.execution_scope_from_injection",
             return_value=scope,
         )
-        mocker.patch("workers.adapters.builtin.db_conn_from_injection", return_value=None)
+        mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
         adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
@@ -585,28 +585,27 @@ async def test_run_step_soft_retry_exhausted_raises_schema_code(mocker, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_run_step_raises_when_tool_call_not_in_allowlist(mocker):
+async def test_run_step_survives_a_tool_call_not_in_allowlist(mocker):
     _patch_build_llm(
         mocker,
-        [ChatResponse(tool_calls=[ToolCall(name="disallowed_tool", args={}, id="1")])],
+        [
+            ChatResponse(tool_calls=[ToolCall(name="disallowed_tool", args={}, id="1")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"summary": "ok"}, id="2")]),
+        ],
     )
 
     adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await adapter.run_step(
-            system_prompt="You are helpful.",
-            prompt_template="Hi",
-            arguments={},
-            tool_specs=[],
-            context={},
-        )
-    assert "allowlist" in str(exc_info.value).lower() or "disallowed" in str(exc_info.value).lower()
-    assert exc_info.value.tool == "disallowed_tool"
-    assert "disallowed_tools" in (exc_info.value.error_details or {})
-    assert "allowed_tools" in (exc_info.value.error_details or {})
+    result = await adapter.run_step(
+        system_prompt="You are helpful.",
+        prompt_template="Hi",
+        arguments={},
+        tool_specs=[],
+        context={},
+    )
+    assert result.output["data"] == {"summary": "ok"}
 
 
 @pytest.mark.asyncio

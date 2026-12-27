@@ -19,7 +19,11 @@ from tortoise.transactions import in_transaction
 
 from common.config import get_settings
 from common.messaging.notify import topic_to_notify_channel
-from common.messaging.protocols import MessageQueueConsumer, MessageQueueProducer
+from common.messaging.protocols import (
+    DeliveryLostError,
+    MessageQueueConsumer,
+    MessageQueueProducer,
+)
 from common.models import OutboxEvent, OutboxStatus
 from common.outbox_timestamps import utc_now
 
@@ -538,6 +542,9 @@ class PostgresQueueConsumer(MessageQueueConsumer):
                         "outbox_completion_skipped_reaped id=%s reason=status_no_longer_in_progress",
                         outbox_id,
                     )
+            except DeliveryLostError:
+                # Marking the row would hide the command from the delivery that owns it.
+                logger.info("Outbox id %s left as is: another delivery owns it", outbox_id)
             except Exception as e:
                 if self._retry_transient and is_transient_db_error(e):
                     await self._defer_after_transient_error(outbox_id, e)

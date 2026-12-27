@@ -6,7 +6,7 @@ pagination_next: guides/manifests/step-manifests
 
 # Worker manifests
 
-A worker manifest tells Warden which LLM to use and which MCP servers to connect to. Run `warden deploy -f config/<worker-manifest>.yaml` to save the configuration in Postgres.
+A worker manifest tells Warden which LLM or external agent to use and which MCP servers to connect to. Run `warden deploy -f config/<worker-manifest>.yaml` to save the configuration in Postgres.
 
 Keep in mind that deploying this manifest doesn't start a worker process. It saves the config to the database. When your running worker pulls a task from the outbox, it reads this saved definition to figure out how to execute the step.
 
@@ -26,6 +26,8 @@ model_name: gpt-4o
 system_prompt: |
   You are a helpful assistant.
 ```
+
+To run your own agent service in place of the built-in loop, set `agent` and leave out `provider` and `model_name`: see [Bring your own agent](../external-agents.md).
 
 `name`, `namespace`, and `version` identify the saved worker (see [Manifests and artifacts → Deploy and identity](overview.md#deploy-and-identity)). Step manifests reference it with `worker` + `worker_version` in the same namespace.
 
@@ -97,6 +99,7 @@ Everything beyond the [required fields](#required-fields) is optional. Common ad
 | Field | Default | Purpose |
 |-------|---------|---------|
 | `description` | — | Short note for your team or deploy listings |
+| `agent` | — | `url` and optional `auth_env` of an [external agent](../external-agents.md) that runs this worker's reason steps |
 | `temperature` | unset | LLM sampling temperature. Unset means `0`, or the model's own default for OpenAI reasoning models that do not allow a choice. Rejected at deploy with `provider: anthropic`: the Claude API does not accept it |
 | `tool_sources` | `[]` | MCP servers — see [MCP tool sources](#mcp-tool-sources) |
 | `adapter` | `builtin` | How the worker runs agent steps internally. Leave at default unless you ship a custom adapter. **Not** the same as step-manifest `agent-adapter: react \| simple` — see [Saga manifests → Reason step execution](saga-manifests.md#reason-step-execution-agent-adapter) |

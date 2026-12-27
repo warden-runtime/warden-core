@@ -240,6 +240,9 @@ Adjust these for your workload and model context window. Large MCP tool returns 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore) |
+| `WARDEN_GATEWAY_URL` | unset | Address at which [external agents](../guides/external-agents.md) reach this worker process. Unset: no port is opened |
+| `WARDEN_GATEWAY_HOST` | `0.0.0.0` | Interface the worker listens on for external agents |
+| `WARDEN_GATEWAY_PORT` | `8090` | Port the worker listens on for external agents |
 | `WARDEN_REACT_SUBMIT_TEXT_RETRIES` | `1` | On `react` submit steps, how many soft recoveries to attempt when the model exits with prose instead of `_submit` (`0` = fail immediately) |
 | `WARDEN_MAX_STEP_TOKENS` | unset / `0` | Process-wide fallback token budget for reason steps that omit `max_step_tokens`; `0` or unset = no fallback |
 | `WARDEN_MAX_COMPLETION_TOKENS` | unset / `0` | Process-wide fallback per-call generation cap for reason steps that omit `max_completion_tokens`; `0` or unset = no Warden override |

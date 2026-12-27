@@ -1,5 +1,6 @@
 from enum import StrEnum
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
@@ -40,6 +41,29 @@ class MCPServerConfig(BaseModel):
         return self
 
 
+class ExternalAgentConfig(BaseModel):
+    """An agent that runs as its own service (``design/external-agent-contract.md``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    auth_env: str | None = Field(
+        default=None,
+        description="Worker environment variable whose value is sent as a bearer token.",
+    )
+
+    @field_validator("url")
+    @classmethod
+    def http_url(cls, value: str) -> str:
+        url = value.strip()
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("agent.url must be an http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("agent.url must not contain credentials; use agent.auth_env")
+        return url
+
+
 class WorkerBlueprint(BaseModel):
     kind: Literal["worker"]
     name: str  # The unique slug used by Sagas (e.g., "fraud-analyst")
@@ -47,18 +71,40 @@ class WorkerBlueprint(BaseModel):
     version: str
     description: str | None = None
 
-    # Model Configuration
-    provider: ModelProvider
-    model_name: str  # e.g., "gpt-4o" or "llama-3-70b"
+    # Runs reason steps in place of the built-in loop; brings its own model.
+    agent: ExternalAgentConfig | None = None
+
+    # Model Configuration (built-in loop only; required without ``agent``)
+    provider: ModelProvider | None = None
+    model_name: str | None = None  # e.g., "gpt-4o" or "llama-3-70b"
     temperature: float | None = None  # None: 0 where the model allows choosing
 
     # The "Soul" of the Agent
-    system_prompt: str
+    system_prompt: str = ""
 
     tool_sources: list[MCPServerConfig] = Field(default_factory=list)
     adapter: str = "builtin"
 
     model_config = ConfigDict(use_enum_values=True)
+
+    @model_validator(mode="after")
+    def validate_agent_or_model(self) -> Self:
+        """Exactly one of the two brains is configured."""
+        model_fields = ("provider", "model_name", "temperature")
+        if self.agent is not None:
+            used = [name for name in model_fields if getattr(self, name) is not None]
+            if used:
+                raise ValueError(
+                    f"{', '.join(used)} cannot be combined with agent: "
+                    "an external agent chooses its own model"
+                )
+            return self
+        missing = [name for name in ("provider", "model_name") if getattr(self, name) is None]
+        if "system_prompt" not in self.model_fields_set:
+            missing.append("system_prompt")
+        if missing:
+            raise ValueError(f"{', '.join(missing)} required unless agent is set")
+        return self
 
     @model_validator(mode="after")
     def validate_mock_model_name(self) -> Self:

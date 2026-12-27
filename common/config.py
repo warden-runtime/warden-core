@@ -202,6 +202,27 @@ class Settings(BaseSettings):
         validation_alias="WORKER_MAX_IN_FLIGHT",
         description="Max concurrent worker commands per process (Postgres consumer semaphore).",
     )
+    gateway_url: str | None = Field(
+        default=None,
+        validation_alias="WARDEN_GATEWAY_URL",
+        description=(
+            "Address at which external agents reach this worker process, e.g. "
+            "http://worker-0:8090. Must lead to this replica only. Unset: the worker opens "
+            "no port and cannot run external agents."
+        ),
+    )
+    gateway_host: str = Field(
+        default="0.0.0.0",
+        validation_alias="WARDEN_GATEWAY_HOST",
+        description="Interface the worker listens on for external agents.",
+    )
+    gateway_port: int = Field(
+        default=8090,
+        ge=1,
+        le=65535,
+        validation_alias="WARDEN_GATEWAY_PORT",
+        description="Port the worker listens on for external agents.",
+    )
     hitl_review_timeout_seconds: int = Field(
         default=86400,
         ge=60,

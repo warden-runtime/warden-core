@@ -78,6 +78,7 @@ const sidebars: SidebarsConfig = {
             'guides/manifests/compensation',
           ],
         },
+        'guides/external-agents',
         {
           type: 'category',
           label: 'CLI',

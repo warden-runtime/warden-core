@@ -54,6 +54,7 @@ def test_resolve_adapter_returns_builtin_adapter():
     """resolve_adapter returns BuiltinAdapter when adapter is builtin or missing."""
     worker_def = MagicMock()
     worker_def.adapter = "builtin"
+    worker_def.agent = None
     secret = MagicMock()
     secret.api_key = "sk-fake"
     port = resolve_adapter(worker_definition=worker_def, secret=secret)

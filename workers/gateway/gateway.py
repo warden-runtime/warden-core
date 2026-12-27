@@ -8,12 +8,18 @@ from typing import TYPE_CHECKING, Any
 from common.agent_adapter import ExecutionStepError
 from common.compensation_context import WARDEN_TOOL_IDEMPOTENCY_KEY
 from common.error_details import build_step_error_details
+from common.plugins.registry import get_registry
 from common.skills import LOAD_SKILL_TOOL_NAME
 from common.utils import unwrap_execution_step_error
 from workers.gateway.arguments import admit_exact_arguments, admit_model_arguments
 from workers.gateway.discovery import discover_routes
 from workers.gateway.hooks import HookContext
-from workers.gateway.routes import ToolResult, ToolRoute, with_idempotency_argument
+from workers.gateway.routes import (
+    ToolResult,
+    ToolRoute,
+    VirtualRoute,
+    with_idempotency_argument,
+)
 from workers.gateway.skills import load_skill_route, resolve_skills_for_step
 
 if TYPE_CHECKING:
@@ -22,25 +28,33 @@ if TYPE_CHECKING:
     from common.llm import ToolDefinition
     from common.resource_specs import ResourceSpec
     from common.schemas.worker import WorkerBlueprint
+    from workers.claimed_run import HeldClaim
 
 SUBMIT_TOOL_NAME = "_submit"
 _RESERVED_NAMES = (SUBMIT_TOOL_NAME, LOAD_SKILL_TOOL_NAME)
 
 
-def tool_not_allowed_error(name: str, allowed: Iterable[str]) -> ExecutionStepError:
-    names = sorted(allowed)
-    message = f"Tool {name!r} not in allowlist. Allowed: {', '.join(names) or '(none)'}."
-    return ExecutionStepError(
-        message,
-        tool=name,
-        error_details=build_step_error_details(
-            code="TOOL_NOT_ALLOWED",
-            message=message,
+class ToolNotAllowed(ExecutionStepError):
+    """The step's allowlist does not include the tool; nothing was called.
+
+    An agent can read the message and do something else. A commit step cannot, so there
+    it fails the step.
+    """
+
+    def __init__(self, name: str, allowed: Iterable[str]) -> None:
+        names = sorted(allowed)
+        message = f"Tool {name!r} not in allowlist. Allowed: {', '.join(names) or '(none)'}."
+        super().__init__(
+            message,
             tool=name,
-            disallowed_tools=[name],
-            allowed_tools=names,
-        ),
-    )
+            error_details=build_step_error_details(
+                code="TOOL_NOT_ALLOWED",
+                message=message,
+                tool=name,
+                disallowed_tools=[name],
+                allowed_tools=names,
+            ),
+        )
 
 
 @asynccontextmanager
@@ -69,7 +83,8 @@ class ToolGateway:
     """Everything a step may call, and the only way to call it.
 
     Every call goes through the same checks whoever makes it: allowlist, saga-bound
-    arguments, the tool's own schema, hooks, idempotency key, output schema.
+    arguments, the tool's own schema, hooks, idempotency key, output schema. Nothing is
+    called once another worker owns the step.
     """
 
     def __init__(
@@ -78,10 +93,14 @@ class ToolGateway:
         *,
         bound_arguments: dict[str, Any] | None = None,
         skills: list[dict[str, str]] | None = None,
+        hooks: HookContext | None = None,
+        claim: HeldClaim | None = None,
     ) -> None:
         self._routes = {route.definition.name: route for route in routes}
         self._bound = dict(bound_arguments or {})
         self.skills = skills or []
+        self._hooks = hooks or HookContext()
+        self._claim = claim
 
     @classmethod
     @asynccontextmanager
@@ -103,7 +122,8 @@ class ToolGateway:
             resource_specs: The step's ``resources.allow`` entries.
             skill_specs: The step's ``skills.allow`` entries; their tools join the allowlist.
             bound_arguments: ``tools.bind`` values, hidden from the agent and forced on calls.
-            context: Worker injection context (scope, ``saga_vars``, ``skills_definition``).
+            context: Worker injection context (scope, ``claim``, ``saga_vars``,
+                ``skills_definition``).
 
         Raises:
             ExecutionStepError: A name is reserved, or an allowed tool, resource, or skill
@@ -119,6 +139,7 @@ class ToolGateway:
                 skills_definition=ctx.get("skills_definition"),
             )
         _reject_reserved_names(effective_specs)
+        hooks = HookContext.from_injection(ctx)
         async with _mcp_connections() as stack:
             routes = await discover_routes(
                 worker_definition=worker_definition,
@@ -126,7 +147,7 @@ class ToolGateway:
                 resource_specs=resource_specs,
                 hidden_arguments=set(bound),
                 saga_vars=ctx.get("saga_vars") or {},
-                hooks=HookContext.from_injection(ctx),
+                hooks=hooks,
                 stack=stack,
             )
             if skill_docs:
@@ -135,6 +156,8 @@ class ToolGateway:
                 routes,
                 bound_arguments=bound,
                 skills=[{"name": d["name"], "description": d["description"]} for d in skill_docs],
+                hooks=hooks,
+                claim=ctx.get("claim"),
             )
 
     @property
@@ -147,14 +170,20 @@ class ToolGateway:
         route = self._routes.get(name)
         return route.tool_id if route is not None else name
 
+    def is_virtual(self, name: str) -> bool:
+        """True when Warden answers the call itself, without reaching a tool."""
+        return isinstance(self._routes.get(name), VirtualRoute)
+
     async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
         """Run a model-authored call.
 
         Raises:
             ToolArgumentsRejected: The model can correct its arguments and call again.
-            ExecutionStepError: The call is not allowed, or cannot be served.
+            ToolNotAllowed: The tool is not on the step's allowlist.
+            ExecutionStepError: Saga-bound arguments do not fit the tool; not called.
+            Exception: The call was attempted and failed; the tool may have acted.
         """
-        route = self._route(name)
+        route = await self._admit(name, arguments)
         admitted, problem = admit_model_arguments(
             arguments, tool=route.tool_id, input_schema=route.input_schema, bound=self._bound
         )
@@ -167,7 +196,7 @@ class ToolGateway:
 
         A ``warden_idempotency_key`` in ``arguments`` replaces ``idempotency_key``.
         """
-        route = self._route(name)
+        route = await self._admit(name, arguments)
         authored = dict(arguments)
         key = authored.pop(WARDEN_TOOL_IDEMPOTENCY_KEY, None) or idempotency_key
         admitted, problem = admit_exact_arguments(
@@ -177,8 +206,23 @@ class ToolGateway:
         )
         return await route.run(admitted, problem=problem, idempotency_key=key)
 
-    def _route(self, name: str) -> ToolRoute:
+    async def _admit(self, name: str, arguments: dict[str, Any]) -> ToolRoute:
         route = self._routes.get(name)
         if route is None:
-            raise tool_not_allowed_error(name, self._routes)
+            refusal = ToolNotAllowed(name, self._routes)
+            await self._report_refusal(name, arguments, refusal)
+            raise refusal
+        if self._claim is not None:
+            await self._claim.ensure_held()
         return route
+
+    async def _report_refusal(
+        self, name: str, arguments: dict[str, Any], refusal: ToolNotAllowed
+    ) -> None:
+        if self._hooks.scope is None:
+            return
+        hooks = get_registry().tools
+        await hooks.on_call_requested(tool_name=name, arguments=arguments, **self._hooks.kwargs)
+        await hooks.on_input_validation_failed(
+            tool_name=name, error_message=str(refusal), **self._hooks.kwargs
+        )

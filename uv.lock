@@ -3077,6 +3077,8 @@ worker = [
     { name = "mcp" },
     { name = "openai" },
     { name = "opentelemetry-instrumentation-httpx" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -3116,9 +3118,11 @@ requires-dist = [
     { name = "radon", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "semgrep", marker = "extra == 'dev'", specifier = ">=1.60" },
+    { name = "starlette", marker = "extra == 'worker'", specifier = ">=1.0" },
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'dev'", specifier = ">=4.9" },
     { name = "tortoise-orm", specifier = ">=0.25" },
     { name = "typer", marker = "extra == 'cli'", specifier = ">=0.21" },
+    { name = "uvicorn", marker = "extra == 'worker'", specifier = ">=0.40" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'engine'", specifier = ">=0.40" },
     { name = "vulture", marker = "extra == 'dev'", specifier = ">=2.14" },
     { name = "watchfiles", specifier = ">=1.1" },

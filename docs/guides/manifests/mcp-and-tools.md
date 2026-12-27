@@ -61,9 +61,12 @@ Every tool call goes through the worker's **tool gateway**, which checks the arg
 | Step | What happens on a rejected call |
 |------|--------------------------------|
 | **`react`** reason step | The tool is not called. The model gets the reason as the tool result and can correct the call. Common LLM slips (`"5"` for `5`, JSON inside a string) are repaired first. |
+| Reason step on an [external agent](../external-agents.md) | Same: the agent gets the reason as an MCP tool error. |
 | Commit and compensation | The step fails with `TOOL_ARGUMENTS_INVALID` before the call. Values are never repaired, because policy and reviewers saw them as they are; only `null` for an argument that does not allow it is dropped. |
 
-A value from `tools.bind` that the tool's schema rejects fails the step with `TOOL_BIND_INVALID`: the model cannot fix it. A step also fails before running if a tool on its allowlist cannot be found on any connected source (`MCP_UNAVAILABLE`).
+A call to a tool **outside the allowlist** is refused in the same way: the agent is told, and the step continues. The refusal reaches plugins through `on_input_validation_failed`.
+
+A value from `tools.bind` that the tool's schema rejects fails the step with `TOOL_BIND_INVALID`: the model cannot fix it. An external agent sees it as a tool error instead. A step also fails before running if a tool on its allowlist cannot be found on any connected source (`MCP_UNAVAILABLE`).
 
 The model sees the full schema, including descriptions, enums, and nested types, minus `tools.bind` keys and `warden_idempotency_key`.
 

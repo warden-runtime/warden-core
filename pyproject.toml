@@ -42,6 +42,9 @@ worker = [
     "anthropic>=2.25,<3",
     "jsonpath-ng>=1.8",
     "mcp>=2.0,<3",
+    # workers.gateway.server: tools for external agents
+    "starlette>=1.0",
+    "uvicorn>=0.40",
     "opentelemetry-instrumentation-httpx>=0.60b1",
 ]
 cli = [

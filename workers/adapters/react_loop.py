@@ -38,7 +38,7 @@ from workers.adapters.react_otel import (
     react_llm_span,
     react_tool_span,
 )
-from workers.gateway import ToolArgumentsRejected, tool_not_allowed_error
+from workers.gateway import ToolArgumentsRejected, ToolNotAllowed
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm.finish import ensure_complete
 
@@ -167,6 +167,9 @@ async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[str, bo
     except ToolArgumentsRejected as exc:
         logger.warning("Rejected tool arguments fed back to the model: %s", exc)
         return f"Error: {exc}. The tool was not called; fix the arguments and retry.", True
+    except ToolNotAllowed as exc:
+        logger.warning("Refused tool call fed back to the model: %s", exc)
+        return f"Error: {exc} The tool was not called.", True
     except ExecutionStepError:
         raise
     except Exception as exc:
@@ -284,17 +287,6 @@ async def _run_one_tool_call(
     _append_tool_role_message(messages, tool_call=tool_call, content=recorded)
 
 
-def _check_batch_allowed(tool_calls: list[ToolCall], gateway: ToolGateway) -> None:
-    """Fail a turn that names a disallowed tool before any of its calls have side effects.
-
-    The gateway checks each call too, but only when it is that call's turn to run.
-    """
-    allowed = {SUBMIT_TOOL_NAME, *(tool.name for tool in gateway.tools)}
-    for tool_call in tool_calls:
-        if tool_call.name not in allowed:
-            raise tool_not_allowed_error(tool_call.name, allowed)
-
-
 async def _process_tool_calls(
     *,
     response: ChatResponse,
@@ -318,7 +310,6 @@ async def _process_tool_calls(
             tool_calls=tool_calls,
         )
     )
-    _check_batch_allowed(tool_calls, gateway)
     only_submit = len(tool_calls) == 1 and tool_calls[0].name == SUBMIT_TOOL_NAME
     if only_submit and not tool_calls[0].args_error:
         return _submit_payload_from_call(tool_calls[0])

@@ -9,6 +9,13 @@ from collections.abc import Awaitable, Callable
 from tortoise.backends.base.client import BaseDBAsyncClient
 
 
+class DeliveryLostError(Exception):
+    """Raised by a handler that no longer owns its message.
+
+    The consumer must neither acknowledge nor fail it: another delivery owns it, or will.
+    """
+
+
 class MessageQueueProducer(ABC):
     """Port: publish messages to the outbox in the same DB transaction as domain changes."""
 

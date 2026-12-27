@@ -96,9 +96,9 @@ class MyAgentAdapter(AgentAdapterPort):
         return StepResult(output={"data": {...}})
 ```
 
-The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. An MCP session your adapter opens itself is outside all of that.
+The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. A tool outside the allowlist raises `ToolNotAllowed`, which you can also give back to the model. An MCP session your adapter opens itself is outside all of that.
 
-An adapter runs inside the worker process. There is no way yet to connect an agent that runs as its own service.
+An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md).
 
 See `common/agent_adapter.py` for the full parameter list and output envelope.
 
@@ -119,7 +119,7 @@ When a command is claimed, the flow is:
 1. Worker loads `WorkerBlueprint` from `WorkerDefinition.body` and the provider secret.
 
 2. For commit and compensation commands, the worker opens a `ToolGateway` and calls the step's one tool. No adapter or model is involved.
-3. For reason steps, `resolve_adapter()` returns an `AgentAdapterPort` (today: `BuiltinAdapter`), which calls `build_llm(provider=..., model_name=..., api_key=...)` for a `ChatModelPort`.
+3. For reason steps, `resolve_adapter()` returns an `AgentAdapterPort` (`ExternalAgentAdapter` when the manifest sets `agent`, otherwise `BuiltinAdapter`). The built-in one calls `build_llm(provider=..., model_name=..., api_key=...)` for a `ChatModelPort`.
 4. `run_step` runs the agent; its tool calls go through a `ToolGateway`. Optional `AdapterHooks.after_reason_step` runs when a plugin registers hooks.
 
 Manifest fields: [Worker manifests](../guides/manifests/worker-manifests.md).

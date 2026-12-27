@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from common.agent_adapter import ExecutionStepError, StepResult
+from common.messaging.postgres import PostgresQueueConsumer
+from common.messaging.protocols import DeliveryLostError
 from common.models import OutboxEvent, OutboxStatus, ProcessedCommand
 from common.processed_command_claim import renew_claim
 from common.processed_command_reap import reap_stale_processed_commands
@@ -206,5 +208,46 @@ async def test_step_that_lost_its_claim_reports_nothing(mocker, fast_heartbeat) 
         await ProcessedCommand.filter(idempotency_key=KEY).update(claim_token=successor)
         return await _Work()()
 
-    assert await _handle_step(mocker, timeout_seconds=30, run_step=superseded) == []
+    with pytest.raises(DeliveryLostError):
+        await _handle_step(mocker, timeout_seconds=30, run_step=superseded)
+    assert not await OutboxEvent.filter(destination_topic=TOPIC_ORCHESTRATOR_EVENTS).exists()
     assert (await ProcessedCommand.get(idempotency_key=KEY)).claim_token == successor
+
+
+async def test_side_effects_stop_as_soon_as_the_claim_is_gone() -> None:
+    claim = await _claim()
+    acted = []
+
+    async def act_twice() -> StepResult:
+        await claim.ensure_held()
+        acted.append("while held")
+        await ProcessedCommand.filter(idempotency_key=KEY).delete()
+        await claim.ensure_held()
+        acted.append("after losing it")
+        return StepResult(output={})
+
+    # Default windows: nothing here waits for the next scheduled renewal.
+    with pytest.raises(ClaimLostError):
+        await asyncio.wait_for(run_while_claimed(act_twice, claim=claim, timeout_s=60), 5)
+    assert acted == ["while held"]
+
+
+async def test_consumer_leaves_a_command_it_no_longer_owns_for_its_next_delivery() -> None:
+    async def lost(_payload: dict) -> None:
+        raise ClaimLostError(KEY)
+
+    row = await OutboxEvent.create(
+        namespace="default",
+        saga_trace_id="a" * 32,
+        step_span_id="b" * 16,
+        event_type="DO_STEP",
+        destination_topic=TOPIC_WORKER_COMMANDS,
+        idempotency_key=KEY,
+        payload={},
+        status=OutboxStatus.IN_PROGRESS,
+    )
+    consumer = PostgresQueueConsumer(topic=TOPIC_WORKER_COMMANDS, group_id="g", handler=lost)
+    [claimed] = await OutboxEvent.filter(id=row.id).values()
+    await consumer._process_row(claimed)
+    await row.refresh_from_db()
+    assert row.status == OutboxStatus.IN_PROGRESS

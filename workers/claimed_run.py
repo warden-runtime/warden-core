@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from common.agent_adapter import ExecutionStepError
 from common.config import get_settings
-from common.processed_command_claim import renew_claim
+from common.messaging.protocols import DeliveryLostError
+from common.processed_command_claim import claim_still_owned, renew_claim
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -26,7 +28,7 @@ _STOP_GRACE_S = 10.0
 _BEATS_PER_STALE_WINDOW = 4
 
 
-class ClaimLostError(Exception):
+class ClaimLostError(DeliveryLostError):
     """Another worker may own the command now, so this one must not report a result."""
 
 
@@ -37,6 +39,7 @@ class HeldClaim:
     idempotency_key: str
     claim_token: UUID
     namespace: str
+    lost: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
     async def renew(self) -> bool:
         return await renew_claim(
@@ -44,6 +47,18 @@ class HeldClaim:
             claim_token=self.claim_token,
             namespace=self.namespace,
         )
+
+    async def ensure_held(self) -> None:
+        """Return only while this worker owns the command; call before a side effect.
+
+        Otherwise it signals the loss and waits: ``run_while_claimed`` cancels the caller.
+        """
+        row = await claim_still_owned(
+            idempotency_key=self.idempotency_key, claim_token=self.claim_token
+        )
+        if row is None:
+            self.lost.set()
+            await asyncio.Event().wait()
 
 
 def _stale_after_s() -> float:
@@ -60,7 +75,9 @@ async def _renew_until_lost(claim: HeldClaim, *, stale_after_s: float) -> None:
     clock = asyncio.get_running_loop().time
     renewed_at = clock()
     while True:
-        await asyncio.sleep(interval)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(claim.lost.wait(), timeout=interval)
+            return
         started = clock()
         try:
             async with asyncio.timeout(interval / 2):
