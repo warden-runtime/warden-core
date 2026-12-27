@@ -754,3 +754,35 @@ async def test_disallowed_tool_stops_the_whole_batch_before_side_effects():
         )
     assert exc_info.value.error_details["code"] == "TOOL_NOT_ALLOWED"
     allowed.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("finish", "code"), [("truncated", "MODEL_OUTPUT_TRUNCATED"), ("refused", "MODEL_REFUSED")]
+)
+async def test_unfinished_turn_does_not_act_on_its_tool_calls(finish, code):
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="1")
+    llm = _ScriptedLLM([ChatResponse(tool_calls=[submit], finish=finish)])
+    with pytest.raises(ExecutionStepError) as exc_info:
+        await run_react_loop(
+            llm=llm,
+            initial_messages=[ChatMessage(role="human", content="go")],
+            gateway=gateway_for(),
+            max_turns=5,
+        )
+    assert (exc_info.value.error_details or {})["code"] == code
+
+
+async def test_unreadable_submit_arguments_go_back_to_the_model():
+    broken = ToolCall(name="_submit", id="1", args_error="arguments are not valid JSON")
+    fixed = ToolCall(name="_submit", args={"result": {"ok": True}}, id="2")
+    llm = _ScriptedLLM([ChatResponse(tool_calls=[broken]), ChatResponse(tool_calls=[fixed])])
+    result = await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=5,
+    )
+    assert result.submit_payload == {"ok": True}
+    feedback = next(msg for msg in result.transcript if msg.role == "tool")
+    assert "not valid JSON" in feedback.content
+    assert feedback.tool_call_id == "1"

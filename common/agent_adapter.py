@@ -1,5 +1,5 @@
 """
-Port and DTOs for agent adapters. No LangChain or MCP imports.
+Port and DTOs for agent adapters. No provider or MCP imports.
 
 An adapter runs reason steps only. Commit and compensation steps call one tool with no
 agent involved, so the worker makes those calls itself (``workers.tool_steps``).

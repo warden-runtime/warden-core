@@ -1,4 +1,4 @@
-# Cyclomatic complexity grade C+ blocks intentionally deferred (FSM hot path, LangChain / ReAct).
+# Cyclomatic complexity grade C+ blocks intentionally deferred (FSM hot path, ReAct).
 # One block name per line; matched against xenon error output.
 # Prefer extracting helpers over expanding this list when touching these paths.
 handle_hitl_approved
@@ -8,7 +8,7 @@ _apply_step_failure_lifecycle
 handle_possible_loop_boundary
 _step_create_fields
 run_step
-LangChainAdapter
+BuiltinAdapter
 _react_loop_turn
 partition_messages
 _digest_bullets_for_group

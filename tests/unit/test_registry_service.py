@@ -20,7 +20,7 @@ provider: openai
 model_name: gpt-4o
 system_prompt: You are helpful.
 tool_sources: []
-adapter: langchain
+adapter: builtin
 """
 
 STEP_YAML = """
@@ -134,8 +134,8 @@ async def test_register_manifest_worker_creates_definition():
     assert w.body["model_name"] == "gpt-4o"
     assert w.version == "1.0.0"
     assert w.body["system_prompt"] == "You are helpful."
-    assert w.body["adapter"] == "langchain"
-    assert w.body.get("temperature") == 0.0
+    assert w.body["adapter"] == "builtin"
+    assert "temperature" not in w.body
 
 
 @pytest.mark.asyncio

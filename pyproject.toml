@@ -23,6 +23,8 @@ dependencies = [
     "jsonschema>=4.26",
     # common.prompts (engine + worker): FileSystemLoader / {% include %}
     "jinja2>=3.1",
+    # common.skills (engine + worker): SKILL.md front matter
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -32,17 +34,15 @@ engine = [
     "uvicorn[standard]>=0.40",
     "opentelemetry-instrumentation-fastapi>=0.60b1",
     "jsonpath-ng>=1.8",
-    "pyyaml>=6.0",
     "cel-python>=0.5.0",
 ]
 worker = [
-    "httpx>=0.28",
-    "langchain-openai>=1.2",
-    "langchain-core>=1.4",
+    "httpx2>=2.0",
+    "openai>=3.76,<4",
+    "anthropic>=2.25,<3",
     "jsonpath-ng>=1.8",
     "mcp>=2.0,<3",
     "opentelemetry-instrumentation-httpx>=0.60b1",
-    "langchain-anthropic>=1.4.0",
 ]
 cli = [
     "typer>=0.21",

@@ -260,7 +260,7 @@ def _reason_step_output_envelope(
     return envelope
 
 
-class LangChainAdapter(AgentAdapterPort):
+class BuiltinAdapter(AgentAdapterPort):
     """
     Agent adapter using ToolGateway and ChatModelPort. MCP sessions are short-lived
     per step; do not hold connections across commands.
@@ -362,7 +362,7 @@ class LangChainAdapter(AgentAdapterPort):
         llm = build_llm(
             provider=self._worker_definition.provider,
             model_name=self._worker_definition.model_name,
-            temperature=float(self._worker_definition.temperature),
+            temperature=self._worker_definition.temperature,
             api_key=self._secret.api_key,
             max_tokens=max_completion_tokens,
         )
@@ -495,7 +495,7 @@ class LangChainAdapter(AgentAdapterPort):
             llm = build_llm(
                 provider=self._worker_definition.provider,
                 model_name=self._worker_definition.model_name,
-                temperature=float(self._worker_definition.temperature),
+                temperature=self._worker_definition.temperature,
                 api_key=self._secret.api_key,
                 max_tokens=max_completion_tokens,
             )

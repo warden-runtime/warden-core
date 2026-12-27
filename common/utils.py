@@ -2,8 +2,6 @@ import hashlib
 import json
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
-
 
 def status_value(status: Any) -> str:
     """Normalize Tortoise enum or string status for audit payloads and hooks."""
@@ -445,108 +443,6 @@ def hash_canonical_dict(data: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _sanitize_model_name(name: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name)
-    if not cleaned or cleaned[0].isdigit():
-        cleaned = f"M_{cleaned}"
-    return cleaned
-
-
-_PRIMITIVE_JSON_TYPES: dict[str, type[Any]] = {
-    "integer": int,
-    "number": float,
-    "boolean": bool,
-    "string": str,
-}
-
-
-def _object_field_type(field_info: dict[str, Any], *, model_name: str) -> type[Any]:
-    properties = field_info.get("properties")
-    if isinstance(properties, dict) and properties:
-        return create_pydantic_model_from_schema(field_info, model_name=model_name)
-    return dict[str, Any]
-
-
-def _array_field_type(field_info: dict[str, Any], *, model_name: str) -> type[Any]:
-    items_info = field_info.get("items", {})
-    if not isinstance(items_info, dict):
-        items_info = {}
-    items_type, _ = _split_nullable_json_type(items_info.get("type", "string"))
-    if items_type == "object" and isinstance(items_info.get("properties"), dict):
-        item_model = create_pydantic_model_from_schema(items_info, model_name=f"{model_name}Item")
-        return list[item_model]  # type: ignore[valid-type]
-    item_primitive = _PRIMITIVE_JSON_TYPES.get(
-        items_type if isinstance(items_type, str) else "", str
-    )
-    return list[item_primitive]  # type: ignore[valid-type]
-
-
-def _field_type_from_json_schema(
-    field_info: dict[str, Any],
-    *,
-    model_name: str,
-) -> Any:
-    json_type, nullable = _split_nullable_json_type(field_info.get("type", "string"))
-    if json_type == "object":
-        base: Any = _object_field_type(field_info, model_name=model_name)
-    elif json_type == "array":
-        base = _array_field_type(field_info, model_name=model_name)
-    elif isinstance(json_type, str) and json_type in _PRIMITIVE_JSON_TYPES:
-        base = _PRIMITIVE_JSON_TYPES[json_type]
-    else:
-        base = str
-    if nullable:
-        return base | None
-    return base
-
-
-def create_pydantic_model_from_schema(
-    schema: dict[str, Any], model_name: str = "DynamicOutput"
-) -> type[BaseModel]:
-    """Dynamically creates a Pydantic model from a simplified JSON Schema subset.
-
-    Used for structured LLM output. Supports: string, integer, number, boolean,
-    nested objects (``type: object`` with ``properties``), arrays of primitives or
-    objects, and nullable unions via ``type: ["T", "null"]``. Optional fields use
-    default None. Extra keys use ``extra="forbid"`` only when the schema sets
-    ``additionalProperties: false``; otherwise extras are allowed (aligned with
-    typical JSON Schema defaults).
-
-    Args:
-        schema: Dict with "properties" (and optional "required"). Each
-            property may have "type", "items" (for arrays), "properties" (for
-            nested objects), and "description".
-        model_name: Name of the generated model class.
-
-    Returns:
-        A Pydantic BaseModel subclass with fields derived from schema.
-    """
-    fields: dict[str, Any] = {}
-    safe_root = _sanitize_model_name(model_name)
-
-    properties = schema.get("properties", {})
-    required_fields = set(schema.get("required", []))
-    extra = "forbid" if schema.get("additionalProperties") is False else "allow"
-
-    for field_name, field_info in properties.items():
-        if not isinstance(field_info, dict):
-            field_info = {}
-        nested_name = _sanitize_model_name(f"{safe_root}_{field_name}")
-        field_type = _field_type_from_json_schema(field_info, model_name=nested_name)
-        description = field_info.get("description", "")
-
-        if field_name in required_fields:
-            fields[field_name] = (field_type, Field(..., description=description))
-        else:
-            fields[field_name] = (field_type | None, Field(None, description=description))
-
-    return create_model(
-        safe_root,
-        __config__=ConfigDict(extra=extra),
-        **fields,
-    )
-
-
 _OUTPUT_SCHEMA_UNSUPPORTED_KEYWORDS = frozenset(
     {
         "if",
@@ -563,7 +459,7 @@ _OUTPUT_SCHEMA_UNSUPPORTED_KEYWORDS = frozenset(
 
 
 def assert_output_schema_bind_supported(schema: dict[str, Any], *, path: str = "$") -> None:
-    """Reject composition/conditional keywords that silently no-op at Pydantic bind.
+    """Reject composition/conditional keywords that structured output cannot express.
 
     Validation-only constraints (``minLength``, ``enum``, ``additionalProperties``,
     ``type: ["T","null"]``, etc.) are allowed. Raises ``ValueError`` with the JSON

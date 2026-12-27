@@ -98,7 +98,7 @@ async def test_get_definitions_worker_by_id_200_with_body(read_app):
     assert "adapter" not in data
     assert data["body"]["kind"] == "worker"
     assert data["body"]["provider"] == "mock"
-    assert data["body"]["adapter"] == "langchain"
+    assert data["body"]["adapter"] == "builtin"
     assert data["body"]["system_prompt"] == "You are a test worker."
 
 

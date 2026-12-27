@@ -126,7 +126,7 @@ You normally do not run `make migrate` for a first boot — the one-shot **migra
 | `MANIFEST_MAX_BODY_BYTES` | **engine** | Max `POST /v1/manifests` body size (default 2 MiB) |
 | `ENGINE_MAX_IN_FLIGHT` | **engine** | Engine events ingested concurrently per engine process (default `4`). Concurrency is across sagas; one saga's events are still applied one at a time, in order. See [Throughput and parallelism](#throughput-and-parallelism) |
 | `OPENAI_API_KEY` | worker | when `provider: openai` — not required for `provider: local` or `provider: mock`. Checked at **step runtime**, not at deploy |
-| `ANTHROPIC_API_KEY` | worker | when `provider: anthropic` — Claude via LangChain. Checked at **step runtime**, not at deploy |
+| `ANTHROPIC_API_KEY` | worker | when `provider: anthropic` — Claude models. Checked at **step runtime**, not at deploy |
 | `AZURE_OPENAI_API_KEY` | worker | when `provider: azure` — Azure OpenAI / Foundry API key. Checked at **step runtime**, not at deploy |
 | `AZURE_OPENAI_ENDPOINT` | worker | when `provider: azure` — Foundry / Azure OpenAI host from the deployment Code sample (e.g. `https://YOUR-RESOURCE.services.ai.azure.com` or `https://YOUR-RESOURCE.openai.azure.com/`). Project portal URLs (`…/api/projects/…`) are normalized. Warden uses `/openai/v1/`. Required at step runtime |
 | `WARDEN_AZURE_USE_RESPONSES_API` | worker | when `provider: azure` — set `1`/`true` to use the Responses API; default is Chat Completions (preferred for Azure prompt-cache hits) |

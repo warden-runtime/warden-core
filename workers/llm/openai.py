@@ -1,119 +1,168 @@
-"""
-OpenAI chat model adapter implementing the common ChatModelPort.
-"""
+"""OpenAI chat adapter: Chat Completions through the official SDK."""
 
-import logging
-from collections.abc import Sequence
-from typing import Any
+from __future__ import annotations
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
-from langchain_core.messages import AIMessage
-from langchain_openai import ChatOpenAI
-from workers.llm.message_content import aimessage_to_chat_response, chat_message_to_langchain
-from workers.llm.structured import SchemaBoundChatModel
+import json
+import re
+from typing import TYPE_CHECKING, Any, Literal
+
+from common.llm import ChatMessage, ChatResponse, TokenUsage, ToolCall
+from openai import AsyncOpenAI
+from workers.llm.base import SdkChatAdapter, joined_text, parsed_tool_call, token_usage
 from workers.llm.tool_schema import openai_tool
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from openai.types.chat import ChatCompletion
+
+# These models accept only the default temperature.
+_FIXED_TEMPERATURE_RE = re.compile(r"(o\d|gpt-[5-9](?!.*chat))", re.IGNORECASE)
+JSON_SCHEMA_NAME = "step_output"
 
 
-class OpenAIChatAdapter(ChatModelPort):
+def request_temperature(model_name: str, configured: float | None) -> float | None:
+    """What the manifest says, else 0 where the model lets us choose."""
+    if configured is not None:
+        return configured
+    return None if _FIXED_TEMPERATURE_RE.match(model_name) else 0.0
+
+
+def function_arguments(call: ToolCall) -> str:
+    return json.dumps(call.args, ensure_ascii=False)
+
+
+def _message_param(msg: ChatMessage) -> dict[str, Any]:
+    if msg.role == "tool":
+        return {"role": "tool", "content": msg.content, "tool_call_id": msg.tool_call_id or ""}
+    if msg.role == "assistant" and msg.tool_calls:
+        return {
+            "role": "assistant",
+            "content": msg.content or None,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": function_arguments(call)},
+                }
+                for call in msg.tool_calls
+            ],
+        }
+    return {"role": "user" if msg.role == "human" else msg.role, "content": msg.content}
+
+
+def _content_text(content: Any) -> str | None:
+    """Some OpenAI-compatible servers answer with a list of content blocks."""
+    if isinstance(content, list):
+        return joined_text(
+            [
+                block.get("text") if block.get("type", "text") == "text" else None
+                for block in content
+                if isinstance(block, dict)
+            ]
+        )
+    return joined_text([content])
+
+
+class OpenAIChatAdapter(SdkChatAdapter):
+    """OpenAI, and any server that speaks its Chat Completions API.
+
+    Prompt caching is automatic on supported models (identical prefix, ≥~1024 tokens):
+    keep the system prompt and tool schemas stable across ReAct turns.
     """
-    Chat model port implementation using OpenAI via LangChain.
 
-    Holds a ChatOpenAI instance; bind_tools returns a new adapter wrapping
-    the bound model. ainvoke accepts our ChatMessage list and returns ChatResponse.
-
-    Prompt caching is automatic on supported models (identical prefix, ≥~1024
-    tokens). This adapter does not force the Responses API or mutate message
-    prefixes — keep system + tool schemas stable across ReAct turns (saga
-    allowlists + per-step transcripts already do that).
-    """
+    provider_label = "OpenAI"
+    json_requires_all_properties = True
 
     def __init__(
         self,
         model_name: str,
         api_key: str,
-        temperature: float = 0.0,
+        temperature: float | None = None,
         *,
         base_url: str | None = None,
         max_tokens: int | None = None,
-        _llm: Any = None,
+        client: AsyncOpenAI | None = None,
     ) -> None:
         """
         Args:
-            model_name: OpenAI model identifier (e.g. gpt-4o).
-            api_key: OpenAI API key.
-            temperature: Sampling temperature.
-            base_url: Optional OpenAI-compatible API base (e.g. local Ollama/vLLM).
-            max_tokens: Optional per-call completion cap.
-            _llm: Optional pre-bound LLM (used by bind_tools).
+            model_name: Model identifier (e.g. gpt-4o).
+            api_key: API key.
+            temperature: Sampling temperature; None uses 0, or the model's own default
+                where the model does not allow a choice.
+            base_url: OpenAI-compatible API base (e.g. local Ollama/vLLM).
+            max_tokens: Per-call completion cap.
+            client: SDK client to use instead of building one.
         """
-        self._base_url = base_url
+        super().__init__(model_name)
+        self._temperature = request_temperature(model_name, temperature)
         self._max_tokens = max_tokens
-        self._llm: Any
-        if _llm is not None:
-            self._llm = _llm
-        else:
-            llm_kwargs: dict[str, Any] = {
-                "api_key": api_key,
-                "model": model_name,
-                "temperature": temperature,
-                "max_retries": 0,
+        # Retries live in wrap_llm_with_retry; do not stack the SDK's own.
+        self._client = client or AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+
+    def _request_params(self) -> dict[str, Any]:
+        """Request fields shared by every call, whichever API it goes to."""
+        params: dict[str, Any] = {"model": self._model_name}
+        if self._temperature is not None:
+            params["temperature"] = self._temperature
+        return params
+
+    async def _request(
+        self, messages: Sequence[ChatMessage], schema: dict[str, Any] | None
+    ) -> ChatResponse:
+        params = self._request_params()
+        params["messages"] = [_message_param(msg) for msg in messages]
+        if self._max_tokens is not None:
+            params["max_completion_tokens"] = self._max_tokens
+        if schema is not None:
+            params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": JSON_SCHEMA_NAME, "schema": schema, "strict": True},
             }
-            if base_url:
-                llm_kwargs["base_url"] = base_url
-            if max_tokens is not None:
-                llm_kwargs["max_tokens"] = max_tokens
-            self._llm = ChatOpenAI(**llm_kwargs)
+        elif self._tools:
+            params["tools"] = [openai_tool(tool) for tool in self._tools]
+        return _chat_response(await self._client.chat.completions.create(**params))
 
-    def get_underlying_model(self) -> Any:
-        """Return the underlying LangChain chat model (legacy agent integration)."""
-        return self._llm
 
-    def bind_tools(self, tools: Sequence[ToolDefinition]) -> "OpenAIChatAdapter":
-        """
-        Return a new adapter that uses the given tools when ainvoke is called.
+def _finish(choice: Any) -> Literal["complete", "truncated", "refused"]:
+    if choice.finish_reason == "length":
+        return "truncated"
+    if choice.finish_reason == "content_filter" or getattr(choice.message, "refusal", None):
+        return "refused"
+    return "complete"
 
-        Args:
-            tools: Tools the model may call (names, descriptions, JSON Schemas).
 
-        Returns:
-            New OpenAIChatAdapter wrapping the bound model.
-        """
-        bound = self._llm.bind_tools([openai_tool(tool) for tool in tools])
-        llm_temperature = self._llm.temperature
-        return OpenAIChatAdapter(
-            model_name=self._llm.model_name or "",
-            api_key=getattr(self._llm, "api_key", "") or "",
-            temperature=0.0 if llm_temperature is None else float(llm_temperature),
-            base_url=self._base_url,
-            max_tokens=self._max_tokens,
-            _llm=bound,
-        )
+def _usage(completion: ChatCompletion) -> TokenUsage:
+    usage = completion.usage
+    if usage is None:
+        return token_usage(model_id=completion.model, prompt=0, completion=0)
+    prompt_details = usage.prompt_tokens_details
+    completion_details = usage.completion_tokens_details
+    return token_usage(
+        model_id=completion.model,
+        prompt=usage.prompt_tokens,
+        completion=usage.completion_tokens,
+        total=usage.total_tokens,
+        cache_read_tokens=prompt_details and prompt_details.cached_tokens,
+        cache_write_tokens=prompt_details and prompt_details.cache_write_tokens,
+        reasoning_tokens=completion_details and completion_details.reasoning_tokens,
+    )
 
-    def bind_json_schema(self, schema: dict[str, Any]) -> SchemaBoundChatModel:
-        return SchemaBoundChatModel(self, schema)
 
-    async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
-        """
-        Run the model on the given messages; return content and/or tool calls.
-
-        Args:
-            messages: Ordered list of chat messages (system, human, assistant, tool).
-
-        Returns:
-            ChatResponse with content and/or tool_calls.
-
-        Raises:
-            Exception: Re-raised after logging on LLM or conversion failure.
-        """
-        try:
-            lc_messages = [chat_message_to_langchain(m) for m in messages]
-            aimessage = await self._llm.ainvoke(lc_messages)
-            if not isinstance(aimessage, AIMessage):
-                logger.error("Unexpected response type: %s", type(aimessage), exc_info=False)
-                raise TypeError(f"Expected AIMessage, got {type(aimessage)}")
-            return aimessage_to_chat_response(aimessage)
-        except Exception:
-            logger.exception("OpenAI adapter ainvoke failed")
-            raise
+def _chat_response(completion: ChatCompletion) -> ChatResponse:
+    if not completion.choices:
+        raise ValueError("the model server returned no choices")
+    choice = completion.choices[0]
+    message = choice.message
+    return ChatResponse(
+        content=_content_text(message.content) or getattr(message, "refusal", None),
+        tool_calls=[
+            parsed_tool_call(
+                name=call.function.name, arguments=call.function.arguments, call_id=call.id
+            )
+            for call in message.tool_calls or []
+            if call.type != "custom"
+        ],
+        usage=_usage(completion),
+        finish=_finish(choice),
+    )

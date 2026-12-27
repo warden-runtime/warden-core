@@ -34,7 +34,7 @@ WORKER_MEMORY_COUNTERS: tuple[str, ...] = (
     "max_tier",
 )
 
-# Stable aliases from LangChain / provider detail blobs → Warden canonical keys.
+# Stable aliases from provider detail blobs → Warden canonical keys.
 _DETAIL_KEY_ALIASES: dict[str, str] = {
     # Cache reads
     "cache_read": "cache_read_tokens",

@@ -1,8 +1,5 @@
 """
-Shared helpers for agent adapters that consume message-like objects.
-
-Supports LangChain message mocks and ``ChatMessage`` transcripts where still needed
-by structured output parsing and ReAct tool-failure classification.
+Shared helpers for structured output parsing and ReAct tool-failure classification.
 """
 
 import json

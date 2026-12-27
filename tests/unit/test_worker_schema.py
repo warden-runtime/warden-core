@@ -81,3 +81,13 @@ def test_parse_worker_blueprint_round_trips_body():
     assert dumped["temperature"] == 0.3
     again = parse_worker_blueprint(dumped)
     assert again.model_name == "demo"
+
+
+def test_anthropic_worker_rejects_temperature():
+    from common.schemas.worker import parse_worker_blueprint
+
+    body = {**_minimal_worker(), "provider": "anthropic", "temperature": 0.0}
+    with pytest.raises(ValidationError, match="temperature is not supported"):
+        parse_worker_blueprint(body)
+    del body["temperature"]
+    assert parse_worker_blueprint(body).temperature is None

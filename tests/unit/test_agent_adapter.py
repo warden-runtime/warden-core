@@ -10,7 +10,7 @@ from common.agent_adapter import (
     StepResult,
 )
 from workers.adapter_resolver import resolve_adapter
-from workers.adapters.langchain import LangChainAdapter
+from workers.adapters.builtin import BuiltinAdapter
 
 
 def test_step_result_output():
@@ -50,18 +50,18 @@ def test_execution_step_error_default_error_details():
     assert err.error_details == {"error": "Oops", "tool": "my_tool"}
 
 
-def test_resolve_adapter_returns_langchain_adapter():
-    """resolve_adapter returns LangChainAdapter when adapter is langchain or missing."""
+def test_resolve_adapter_returns_builtin_adapter():
+    """resolve_adapter returns BuiltinAdapter when adapter is builtin or missing."""
     worker_def = MagicMock()
-    worker_def.adapter = "langchain"
+    worker_def.adapter = "builtin"
     secret = MagicMock()
     secret.api_key = "sk-fake"
     port = resolve_adapter(worker_definition=worker_def, secret=secret)
-    assert isinstance(port, LangChainAdapter)
+    assert isinstance(port, BuiltinAdapter)
 
 
-def test_resolve_adapter_defaults_to_langchain_when_adapter_missing():
-    """resolve_adapter defaults to langchain when worker_definition has no adapter attr."""
+def test_resolve_adapter_defaults_to_builtin_when_adapter_missing():
+    """resolve_adapter defaults to builtin when worker_definition has no adapter attr."""
     worker_def = SimpleNamespace(
         model_provider="openai",
         model_name="gpt-4o",
@@ -70,7 +70,7 @@ def test_resolve_adapter_defaults_to_langchain_when_adapter_missing():
     )
     secret = SimpleNamespace(api_key="sk-fake")
     port = resolve_adapter(worker_definition=worker_def, secret=secret)
-    assert isinstance(port, LangChainAdapter)
+    assert isinstance(port, BuiltinAdapter)
 
 
 def test_resolve_adapter_raises_for_unknown_adapter():

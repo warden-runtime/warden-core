@@ -1,5 +1,5 @@
 """
-Port and DTOs for chat-model abstraction. No LangChain or provider imports.
+Port and DTOs for chat-model abstraction. No provider imports.
 """
 
 from __future__ import annotations
@@ -41,12 +41,14 @@ class ToolCall(BaseModel):
     name: str
     args: dict = Field(default_factory=dict)
     id: str = ""
+    # Set when the model's arguments were not a JSON object; such a call must not run.
+    args_error: str | None = None
 
 
 class TokenUsage(BaseModel):
     """Provider-reported token counts for one chat-model invocation.
 
-    Core counters map to LangChain ``usage_metadata``. Provider-specific extras
+    ``prompt_tokens`` includes tokens read from or written to a prompt cache. Provider extras
     (cache read/write, reasoning tokens, …) live in ``details`` so the wire/DB
     shape can grow without schema migrations.
     """
@@ -61,27 +63,23 @@ class TokenUsage(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """Response from a chat model: content and/or tool calls."""
+    """Response from a chat model: content and/or tool calls.
+
+    ``finish`` is ``complete`` unless the model hit its token limit (``truncated``) or the
+    provider declined to answer (``refused``). Do not act on the content or tool calls of
+    a response that is not complete.
+    """
 
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage: TokenUsage | None = None
+    finish: Literal["complete", "truncated", "refused"] = "complete"
 
     model_config = {"extra": "forbid"}
 
 
 class ChatModelPort(ABC):
     """Port for chat models. Implementations live in workers (e.g. OpenAI adapter)."""
-
-    def get_underlying_model(self) -> Any:
-        """Return the underlying model for use by agent frameworks (e.g. LangGraph), or None if not supported.
-
-        When an adapter (e.g. LangChainAdapter) needs to pass the model to an agent runtime that
-        expects a framework-specific type (e.g. LangChain BaseChatModel), it calls this instead of
-        relying on implementation details. Implementations that support agent frameworks override
-        and return the appropriate instance; others rely on the default None.
-        """
-        return None
 
     @abstractmethod
     def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
@@ -107,11 +105,13 @@ class ChatModelPort(ABC):
         """
         ...
 
-    def bind_json_schema(self, schema: dict[str, Any]) -> Self:
-        """Return a port that constrains ainvoke to JSON matching schema.
+    async def ainvoke_json(
+        self, messages: Sequence[ChatMessage], schema: dict[str, Any]
+    ) -> ChatResponse | None:
+        """Answer with JSON that the provider itself constrains to ``schema``.
 
-        Default: not supported; provider adapters override or wrap with SchemaBoundChatModel.
+        Returns None when the provider cannot do that for this schema; the caller then asks
+        for JSON in the prompt. The answer still needs validating: providers do not enforce
+        every keyword, and may return null for an optional property. Bound tools are not used.
         """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support bind_json_schema; use a provider adapter."
-        )
+        return None

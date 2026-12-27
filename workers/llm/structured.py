@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable
 
     from common.execution_timing import WorkerTimingAccumulator
     from common.execution_usage import WorkerUsageAccumulator
-    from common.llm import TokenUsage
 
 from common.agent_adapter import ExecutionStepError
 from common.config import get_settings
@@ -21,10 +21,10 @@ from common.execution_timing import elapsed_ms
 from common.execution_usage import enforce_step_token_budget
 from common.governance import admit_and_validate
 from common.llm import ChatMessage, ChatModelPort, ChatResponse
-from common.utils import create_pydantic_model_from_schema
 from workers.adapters.simple_schema import resolve_effective_schema
 from workers.adapters.state_utils import parse_json_object_from_assistant_text
-from workers.llm.message_content import token_usage_from_aimessage
+from workers.llm.finish import ensure_complete
+from workers.llm.output_schema import drop_absent_nulls
 
 logger = logging.getLogger(__name__)
 
@@ -41,32 +41,9 @@ _SCHEMA_RETRY_FEEDBACK = (
 )
 
 
-class SchemaBoundChatModel(ChatModelPort):
-    """ChatModelPort wrapper that constrains ainvoke to schema-shaped JSON output."""
-
-    def __init__(self, inner: ChatModelPort, schema: dict[str, Any]) -> None:
-        self._inner = inner
-        self._schema = schema
-
-    def get_underlying_model(self) -> Any:
-        return self._inner.get_underlying_model()
-
-    def bind_tools(self, tools: Sequence[Any]) -> SchemaBoundChatModel:
-        return SchemaBoundChatModel(self._inner.bind_tools(tools), self._schema)
-
-    def bind_json_schema(self, schema: dict[str, Any]) -> SchemaBoundChatModel:
-        return SchemaBoundChatModel(self._inner, schema)
-
-    async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
-        payload = await invoke_structured_output(
-            self._inner,
-            list(messages),
-            self._schema,
-        )
-        return ChatResponse(content=json.dumps(payload, ensure_ascii=False))
-
-
 _RESPONSE_PREVIEW_LEN = 500
+# 500/501 included: local servers answer that when they cannot compile a grammar.
+_REJECTED_REQUEST_STATUS = frozenset({400, 404, 415, 422, 500, 501})
 
 
 def _raise_structured_output_failed(
@@ -139,35 +116,73 @@ def _append_schema_validation_feedback(
     ]
 
 
+@dataclass(frozen=True)
+class _CallAccounting:
+    """Charges each model call to the step; a fallback means two calls."""
+
+    timing_acc: WorkerTimingAccumulator | None
+    usage_acc: WorkerUsageAccumulator | None
+    max_step_tokens: int | None
+
+    async def run(self, call: Awaitable[ChatResponse | None]) -> ChatResponse | None:
+        start = time.perf_counter()
+        try:
+            response = await call
+        finally:
+            if self.timing_acc is not None:
+                self.timing_acc.add_ms("llm_ms", elapsed_ms(start))
+        if response is None:
+            return None
+        if self.usage_acc is not None:
+            self.usage_acc.add(response.usage)
+            enforce_step_token_budget(self.usage_acc, self.max_step_tokens)
+        ensure_complete(response)
+        return response
+
+
+def _provider_rejected_request(exc: Exception) -> bool:
+    """The provider answered, but not to this request; asking in the prompt may work."""
+    return getattr(exc, "status_code", None) in _REJECTED_REQUEST_STATUS
+
+
+async def _native_payload(
+    llm: ChatModelPort,
+    messages: list[ChatMessage],
+    schema: dict[str, Any],
+    accounting: _CallAccounting,
+) -> dict[str, Any] | None:
+    try:
+        response = await accounting.run(llm.ainvoke_json(messages, schema))
+    except Exception as exc:
+        if not _provider_rejected_request(exc):
+            raise
+        logger.warning("Native structured output rejected; asking for JSON instead: %s", exc)
+        return None
+    if response is None:
+        return None
+    payload = parse_json_object_from_assistant_text(response.content or "")
+    return drop_absent_nulls(payload, schema) if payload is not None else None
+
+
 async def _structured_completion_attempt(
     llm: ChatModelPort,
     messages: list[ChatMessage],
     schema: dict[str, Any],
-    *,
-    timing_acc: WorkerTimingAccumulator | None,
-    usage_acc: WorkerUsageAccumulator | None,
-    max_step_tokens: int | None,
+    accounting: _CallAccounting,
 ) -> dict[str, Any]:
     """One native→json-mode attempt; raises on unparseable or empty payload."""
-    llm_start: float | None = time.perf_counter() if timing_acc is not None else None
-    payload, last_error, usage = await _try_native_structured_output(llm, messages, schema)
-    response_preview: str | None = None
+    payload = await _native_payload(llm, messages, schema, accounting)
     if payload is None:
-        payload, last_error, response_preview, usage = await _try_json_mode_output(
-            llm, messages, schema
+        response = await accounting.run(
+            llm.ainvoke(_append_json_mode_instruction(messages, schema))
         )
-
-    if timing_acc is not None and llm_start is not None:
-        timing_acc.add_ms("llm_ms", elapsed_ms(llm_start))
-    if usage_acc is not None:
-        usage_acc.add(usage)
-        enforce_step_token_budget(usage_acc, max_step_tokens)
-
-    if payload is None:
-        _raise_structured_output_failed(
-            last_error=last_error,
-            response_preview=response_preview,
-        )
+        content = (response.content if response else None) or ""
+        payload = parse_json_object_from_assistant_text(content)
+        if payload is None:
+            _raise_structured_output_failed(
+                last_error="model response was not parseable JSON",
+                response_preview=content or None,
+            )
     if not payload:
         _raise_empty_structured_result()
     return payload
@@ -213,19 +228,18 @@ async def invoke_structured_output(
 
     On ``OUTPUT_SCHEMA_VALIDATION_FAILED``, optionally re-invokes with validation
     feedback (see ``WARDEN_LLM_SCHEMA_RETRY_*``). Distinct from transient provider
-    retries on ``ainvoke``.
+    retries, which the port handles.
     """
     working = list(messages)
     max_attempts = _schema_retry_max_attempts()
+    accounting = _CallAccounting(timing_acc, usage_acc, max_step_tokens)
 
     for attempt in range(1, max_attempts + 1):
         payload = await _structured_completion_attempt(
             llm,
             working,
             schema,
-            timing_acc=timing_acc,
-            usage_acc=usage_acc,
-            max_step_tokens=max_step_tokens,
+            accounting,
         )
         outcome = _admit_structured_or_feedback(
             payload=payload,
@@ -239,83 +253,6 @@ async def invoke_structured_output(
         working = outcome
 
     _raise_schema_validation_failed(RuntimeError("schema soft-retry loop exhausted"))
-
-
-def _payload_from_parsed(parsed: Any) -> dict[str, Any] | None:
-    if hasattr(parsed, "model_dump"):
-        dumped = parsed.model_dump(mode="json", exclude_none=False)
-        return dumped if isinstance(dumped, dict) else None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _unpack_structured_result(
-    result: Any,
-) -> tuple[dict[str, Any] | None, TokenUsage | None]:
-    if isinstance(result, dict) and ("parsed" in result or "raw" in result):
-        raw = result.get("raw")
-        usage = token_usage_from_aimessage(raw) if raw is not None else None
-        return _payload_from_parsed(result.get("parsed")), usage
-    return _payload_from_parsed(result), None
-
-
-async def _ainvoke_native_structured(
-    underlying: Any,
-    messages: list[ChatMessage],
-    schema: dict[str, Any],
-    *,
-    include_raw: bool,
-) -> tuple[dict[str, Any] | None, TokenUsage | None]:
-    model_cls = create_pydantic_model_from_schema(schema, model_name="SimpleStepOutput")
-    kwargs: dict[str, Any] = {"method": "json_schema"}
-    if include_raw:
-        kwargs["include_raw"] = True
-    structured = underlying.with_structured_output(model_cls, **kwargs)
-    lc_messages = [_chat_message_to_langchain(m) for m in messages]
-    return _unpack_structured_result(await structured.ainvoke(lc_messages))
-
-
-async def _try_native_structured_output(
-    llm: ChatModelPort,
-    messages: list[ChatMessage],
-    schema: dict[str, Any],
-) -> tuple[dict[str, Any] | None, str | None, TokenUsage | None]:
-    underlying = llm.get_underlying_model()
-    if underlying is None:
-        return None, "provider does not expose native structured output", None
-    try:
-        try:
-            payload, usage = await _ainvoke_native_structured(
-                underlying, messages, schema, include_raw=True
-            )
-        except TypeError:
-            payload, usage = await _ainvoke_native_structured(
-                underlying, messages, schema, include_raw=False
-            )
-    except Exception as exc:
-        logger.debug("Native structured output failed: %s", exc)
-        return None, f"native structured output failed: {exc}", None
-    if payload is None:
-        return None, "native structured output returned unexpected type", usage
-    return payload, None, usage
-
-
-async def _try_json_mode_output(
-    llm: ChatModelPort,
-    messages: list[ChatMessage],
-    schema: dict[str, Any],
-) -> tuple[dict[str, Any] | None, str | None, str | None, TokenUsage | None]:
-    augmented = _append_json_mode_instruction(messages, schema)
-    try:
-        response = await llm.ainvoke(augmented)
-    except Exception as exc:
-        logger.debug("JSON-mode ainvoke failed: %s", exc)
-        return None, f"json-mode invoke failed: {exc}", None, None
-
-    content = response.content or ""
-    payload = parse_json_object_from_assistant_text(content)
-    if payload is None:
-        return None, "model response was not parseable JSON", content or None, response.usage
-    return payload, None, None, response.usage
 
 
 def _append_json_mode_instruction(
@@ -337,31 +274,7 @@ def _append_json_mode_instruction(
     return out
 
 
-def _chat_message_to_langchain(msg: ChatMessage) -> Any:
-    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-
-    if msg.role == "system":
-        return SystemMessage(content=msg.content)
-    if msg.role == "human":
-        return HumanMessage(content=msg.content)
-    if msg.role == "assistant":
-        lc_tool_calls = None
-        if msg.tool_calls:
-            lc_tool_calls = [
-                {"name": tc.name, "args": tc.args, "id": tc.id} for tc in msg.tool_calls
-            ]
-        return AIMessage(content=msg.content, tool_calls=lc_tool_calls or [])
-    if msg.role == "tool":
-        return ToolMessage(
-            content=msg.content,
-            tool_call_id=msg.tool_call_id or "",
-            name=msg.name or "",
-        )
-    raise ValueError(f"Unknown ChatMessage role: {msg.role!r}")
-
-
 __all__ = [
-    "SchemaBoundChatModel",
     "invoke_structured_output",
     "resolve_effective_schema",
 ]

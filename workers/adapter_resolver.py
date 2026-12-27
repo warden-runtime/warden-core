@@ -8,7 +8,7 @@ from typing import Any
 from common.agent_adapter import AgentAdapterPort
 from common.models import ProviderSecret
 from common.schemas.worker import WorkerBlueprint
-from workers.adapters.langchain import LangChainAdapter
+from workers.adapters.builtin import BuiltinAdapter
 
 ProviderCredential = ProviderSecret | SimpleNamespace
 
@@ -26,17 +26,17 @@ def resolve_adapter(
         context: Optional context passed to the adapter (e.g. headers).
 
     Returns:
-        AgentAdapterPort instance (e.g. LangChainAdapter).
+        AgentAdapterPort instance (e.g. BuiltinAdapter).
 
     Raises:
         ValueError: If adapter name is unknown.
     """
-    adapter_name = str(getattr(worker_definition, "adapter", None) or "langchain").strip().lower()
-    adapter_name = adapter_name or "langchain"
-    if adapter_name == "langchain":
-        return LangChainAdapter(
+    adapter_name = str(getattr(worker_definition, "adapter", None) or "builtin").strip().lower()
+    adapter_name = adapter_name or "builtin"
+    if adapter_name == "builtin":
+        return BuiltinAdapter(
             worker_definition=worker_definition,
             secret=secret,
             context=context,
         )
-    raise ValueError(f"Unknown adapter {adapter_name!r}. Supported: langchain.")
+    raise ValueError(f"Unknown adapter {adapter_name!r}. Supported: builtin.")

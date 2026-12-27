@@ -49,6 +49,7 @@ from workers.adapters.react_otel import (
 )
 from workers.gateway import ToolArgumentsRejected, tool_not_allowed_error
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
+from workers.llm.finish import ensure_complete
 
 logger = logging.getLogger(__name__)
 _transcript_logger = logging.getLogger("warden.react.transcript")
@@ -111,7 +112,7 @@ class ReactLoopResult:
 def _ensure_tool_call_id(tool_call: ToolCall) -> ToolCall:
     if tool_call.id:
         return tool_call
-    return ToolCall(name=tool_call.name, args=tool_call.args, id=str(uuid.uuid4()))
+    return tool_call.model_copy(update={"id": str(uuid.uuid4())})
 
 
 def _submit_payload_from_call(tool_call: ToolCall) -> dict[str, Any]:
@@ -167,6 +168,9 @@ def _log_react_summary(
 
 async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[str, bool]:
     """Return the text for the model, and whether the call was rejected before running."""
+    if tool_call.args_error:
+        logger.warning("Unreadable arguments for tool %s: %s", tool_call.name, tool_call.args_error)
+        return f"Error: {tool_call.args_error}. The tool was not called; retry.", True
     try:
         result = await gateway.call(tool_call.name, tool_call_args_to_dict(tool_call.args))
     except ToolArgumentsRejected as exc:
@@ -289,6 +293,17 @@ async def _run_one_tool_call(
     _append_tool_role_message(messages, tool_call=tool_call, content=recorded)
 
 
+def _check_batch_allowed(tool_calls: list[ToolCall], gateway: ToolGateway) -> None:
+    """Fail a turn that names a disallowed tool before any of its calls have side effects.
+
+    The gateway checks each call too, but only when it is that call's turn to run.
+    """
+    allowed = {SUBMIT_TOOL_NAME, *(tool.name for tool in gateway.tools)}
+    for tool_call in tool_calls:
+        if tool_call.name not in allowed:
+            raise tool_not_allowed_error(tool_call.name, allowed)
+
+
 async def _process_tool_calls(
     *,
     response: ChatResponse,
@@ -312,16 +327,12 @@ async def _process_tool_calls(
             tool_calls=tool_calls,
         )
     )
-    # The gateway checks each call too; checking the batch first means a turn that names a
-    # disallowed tool fails before any of its other calls have side effects.
-    allowed = {SUBMIT_TOOL_NAME, *(tool.name for tool in gateway.tools)}
-    for tool_call in tool_calls:
-        if tool_call.name not in allowed:
-            raise tool_not_allowed_error(tool_call.name, allowed)
-    if len(tool_calls) == 1 and tool_calls[0].name == SUBMIT_TOOL_NAME:
+    _check_batch_allowed(tool_calls, gateway)
+    only_submit = len(tool_calls) == 1 and tool_calls[0].name == SUBMIT_TOOL_NAME
+    if only_submit and not tool_calls[0].args_error:
         return _submit_payload_from_call(tool_calls[0])
     for tool_call in tool_calls:
-        if tool_call.name == SUBMIT_TOOL_NAME:
+        if tool_call.name == SUBMIT_TOOL_NAME and not only_submit:
             logger.warning("ReAct _submit deferred: it shared a turn with other tool calls")
             _record_submit_must_be_alone(
                 messages=messages, tool_call=tool_call, tool_results=tool_results
@@ -428,6 +439,7 @@ async def _react_loop_turn(
     if usage_acc is not None:
         usage_acc.add(response.usage)
         enforce_step_token_budget(usage_acc, max_step_tokens)
+    ensure_complete(response)
     if response.tool_calls:
         submit_payload = await _process_tool_calls(
             response=response,

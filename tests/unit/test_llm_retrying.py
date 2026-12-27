@@ -18,9 +18,6 @@ class _FlakyLLM:
         clone.bound_tools = tools
         return clone
 
-    def get_underlying_model(self) -> None:
-        return None
-
     async def ainvoke(self, messages: list[ChatMessage]) -> ChatResponse:
         self.ainvoke_calls += 1
         if self.ainvoke_calls < 3:
@@ -43,7 +40,6 @@ async def test_retrying_port_ainvoke_retries_then_succeeds():
 async def test_retrying_port_exhausts_attempts():
     inner = MagicMock()
     inner.ainvoke = AsyncMock(side_effect=ConnectionError("still down"))
-    inner.get_underlying_model = MagicMock(return_value=None)
     policy = LlmRetryPolicy(max_attempts=2, base_delay_s=0.01, max_delay_s=0.02)
     llm = RetryingChatModelPort(inner, policy)
     with patch("common.retry.asyncio.sleep", new_callable=AsyncMock):
@@ -56,7 +52,6 @@ def test_bind_tools_returns_retrying_wrapper():
     inner = MagicMock()
     bound_inner = MagicMock()
     inner.bind_tools = MagicMock(return_value=bound_inner)
-    inner.get_underlying_model = MagicMock(return_value="model")
     policy = LlmRetryPolicy(max_attempts=3, base_delay_s=1.0, max_delay_s=60.0)
     llm = RetryingChatModelPort(inner, policy)
     tools = [MagicMock(name="tool")]
@@ -70,19 +65,12 @@ def test_bind_tools_returns_retrying_wrapper():
     inner.bind_tools.assert_called_once_with(tools)
 
 
-def test_bind_json_schema_wraps_retrying_port():
-    """bind_json_schema must wrap the retry decorator so simple path keeps retries."""
-    from workers.llm.structured import SchemaBoundChatModel
-
+@pytest.mark.parametrize("answer", [ChatResponse(content="{}"), None])
+async def test_ainvoke_json_is_retried_too(answer):
     inner = MagicMock()
-    policy = LlmRetryPolicy(max_attempts=3, base_delay_s=1.0, max_delay_s=60.0)
-    llm = RetryingChatModelPort(inner, policy)
-    schema = {"type": "object", "properties": {"summary": {"type": "string"}}}
-
-    bound = llm.bind_json_schema(schema)
-
-    assert isinstance(bound, SchemaBoundChatModel)
-    assert bound._inner is llm
-    assert bound._schema == schema
-    # Do not unwrap past the retry layer (would drop retries on JSON-mode ainvoke).
-    inner.bind_json_schema.assert_not_called()
+    inner.ainvoke_json = AsyncMock(side_effect=[ConnectionError("blip"), answer])
+    llm = RetryingChatModelPort(
+        inner, LlmRetryPolicy(max_attempts=2, base_delay_s=0.01, max_delay_s=0.02)
+    )
+    with patch("common.retry.asyncio.sleep", new_callable=AsyncMock):
+        assert await llm.ainvoke_json([], {"type": "object"}) is answer

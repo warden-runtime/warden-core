@@ -1,222 +1,164 @@
-"""Unit tests for the Anthropic chat adapter."""
-
-from unittest.mock import AsyncMock, MagicMock
+"""Anthropic adapter against a fake (streamed) Messages API."""
 
 import pytest
-from common.llm import ChatMessage, ChatResponse, ToolDefinition
-from langchain_core.messages import AIMessage, SystemMessage
-from workers.adapters.simple_schema import FALLBACK_SIMPLE_OUTPUT_SCHEMA
-from workers.llm.anthropic import _CACHE_CONTROL, AnthropicChatAdapter
-from workers.llm.structured import SchemaBoundChatModel, invoke_structured_output
+from common.llm import ChatMessage, ToolCall, ToolDefinition
+from tests.fake_llm_http import (
+    FakeEndpoint,
+    claude_cut_off_stream,
+    claude_message,
+    claude_stream_error,
+    error_reply,
+)
+from workers.llm.anthropic import DEFAULT_MAX_TOKENS, AnthropicChatAdapter
+from workers.llm.retry_policy import is_transient_llm_error
+
+CACHE = {"type": "ephemeral", "ttl": "5m"}
+HI = [ChatMessage(role="human", content="Hi")]
+SCHEMA = {
+    "type": "object",
+    "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+    "required": ["a"],
+}
 
 
-@pytest.fixture
-def mock_llm():
-    """Mock ChatAnthropic instance."""
-    return MagicMock()
+def _adapter(endpoint: FakeEndpoint, **kwargs) -> AnthropicChatAdapter:
+    return AnthropicChatAdapter("claude-test", "k", client=endpoint.anthropic(), **kwargs)
 
 
-@pytest.fixture
-def adapter(mock_llm):
-    """AnthropicChatAdapter with mocked underlying LLM."""
-    return AnthropicChatAdapter(
-        model_name="claude-3-5-sonnet-20241022",
-        api_key="sk-ant-fake",
-        _llm=mock_llm,
-    )
-
-
-def _force_json_mode_fallback(mock_llm: MagicMock) -> None:
-    """Make native with_structured_output fail so simple falls back to llm.ainvoke."""
-    mock_llm.with_structured_output.side_effect = RuntimeError("native structured unavailable")
-
-
-@pytest.mark.asyncio
-async def test_ainvoke_returns_chat_response_with_content(adapter, mock_llm):
-    """Adapter ainvoke returns ChatResponse with content when LLM returns text."""
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(content="Hello", tool_calls=[]),
-    )
-    messages = [
-        ChatMessage(role="system", content="You are helpful."),
-        ChatMessage(role="human", content="Hi"),
-    ]
-    response = await adapter.ainvoke(messages)
-    assert isinstance(response, ChatResponse)
-    assert response.content == "Hello"
-    assert response.tool_calls == []
-
-
-@pytest.mark.asyncio
-async def test_ainvoke_flattens_content_blocks(adapter, mock_llm):
-    """Anthropic list content blocks are flattened into a single string."""
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(
-            content=[
-                {"type": "text", "text": "Part one."},
-                {"type": "tool_use", "id": "tool_1", "name": "lookup", "input": {}},
-                {"type": "text", "text": "Part two."},
-            ],
-            tool_calls=[
-                {"name": "lookup", "args": {}, "id": "tool_1"},
-            ],
-        ),
-    )
-    response = await adapter.ainvoke([ChatMessage(role="human", content="Go")])
-    assert response.content == "Part one.\nPart two."
-    assert len(response.tool_calls) == 1
-    assert response.tool_calls[0].name == "lookup"
-
-
-@pytest.mark.asyncio
-async def test_ainvoke_returns_tool_calls(adapter, mock_llm):
-    """Adapter ainvoke returns ChatResponse with tool_calls when LLM returns tool calls."""
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(
-            content="",
-            tool_calls=[
-                {"name": "get_weather", "args": {"city": "Paris"}, "id": "call_1"},
-            ],
-        ),
-    )
-    messages = [
-        ChatMessage(role="human", content="What's the weather in Paris?"),
-    ]
-    response = await adapter.ainvoke(messages)
-    assert isinstance(response, ChatResponse)
-    assert response.content is None
-    assert len(response.tool_calls) == 1
-    assert response.tool_calls[0].name == "get_weather"
-    assert response.tool_calls[0].args == {"city": "Paris"}
-    assert response.tool_calls[0].id == "call_1"
-
-
-@pytest.mark.asyncio
-async def test_ainvoke_converts_messages_to_llm(adapter, mock_llm):
-    """Adapter passes converted LangChain messages to the LLM."""
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(content="Ok", tool_calls=[]),
-    )
-    messages = [
-        ChatMessage(role="system", content="Sys"),
-        ChatMessage(role="human", content="User"),
-    ]
-    await adapter.ainvoke(messages)
-    mock_llm.ainvoke.assert_awaited_once()
-    call_args = mock_llm.ainvoke.call_args[0][0]
-    assert len(call_args) == 2
-    assert call_args[0].__class__.__name__ == "SystemMessage"
-    assert call_args[1].__class__.__name__ == "HumanMessage"
-
-
-@pytest.mark.asyncio
-async def test_ainvoke_enables_prompt_caching(adapter, mock_llm):
-    """ainvoke tags the system message and passes top-level cache_control."""
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(content="Ok", tool_calls=[]),
-    )
-    await adapter.ainvoke(
+async def test_transcript_is_sent_in_anthropic_form():
+    endpoint = FakeEndpoint(claude_message("ok"))
+    await _adapter(endpoint).ainvoke(
         [
-            ChatMessage(role="system", content="Stable system prompt"),
-            ChatMessage(role="human", content="User"),
+            ChatMessage(role="system", content="sys"),
+            ChatMessage(role="human", content="hi"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(name="f", args={"q": 1}, id="a1"),
+                    ToolCall(name="f", args={"q": 2}, id="a2"),
+                ],
+            ),
+            ChatMessage(role="tool", content="r1", tool_call_id="a1"),
+            ChatMessage(role="tool", content="r2", tool_call_id="a2"),
+            ChatMessage(role="human", content="go on"),
         ]
     )
-    mock_llm.ainvoke.assert_awaited_once()
-    args, kwargs = mock_llm.ainvoke.call_args
-    assert kwargs["cache_control"] == _CACHE_CONTROL
-    system = args[0][0]
-    assert isinstance(system, SystemMessage)
-    assert system.content == [
+    body = endpoint.body
+    assert body["system"] == [{"type": "text", "text": "sys", "cache_control": CACHE}]
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
         {
-            "type": "text",
-            "text": "Stable system prompt",
-            "cache_control": _CACHE_CONTROL,
-        }
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "a1", "name": "f", "input": {"q": 1}},
+                {"type": "tool_use", "id": "a2", "name": "f", "input": {"q": 2}},
+            ],
+        },
+        # Both results and the follow-up belong to one user turn.
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "a1", "content": "r1"},
+                {"type": "tool_result", "tool_use_id": "a2", "content": "r2"},
+                {"type": "text", "text": "go on"},
+            ],
+        },
     ]
 
 
-@pytest.mark.asyncio
-async def test_ainvoke_logs_and_reraises_on_failure(adapter, mock_llm):
-    """Adapter logs and re-raises when LLM raises."""
-    mock_llm.ainvoke = AsyncMock(side_effect=RuntimeError("API error"))
-    messages = [ChatMessage(role="human", content="Hi")]
-    with pytest.raises(RuntimeError, match="API error"):
-        await adapter.ainvoke(messages)
+async def test_blank_assistant_turn_is_left_out():
+    endpoint = FakeEndpoint(claude_message("ok"))
+    blank = ChatMessage(role="assistant", content="  ")
+    await _adapter(endpoint).ainvoke([*HI, blank, ChatMessage(role="human", content="again")])
+    (turn,) = endpoint.body["messages"]
+    assert [block["text"] for block in turn["content"]] == ["Hi", "again"]
 
 
-def test_bind_tools_returns_new_adapter(adapter, mock_llm):
-    """bind_tools returns a new AnthropicChatAdapter with bound LLM."""
-    mock_tool = MagicMock()
-    mock_tool.name = "test_tool"
-    mock_tool.ainvoke = AsyncMock(return_value="ok")
-    mock_llm.bind_tools = MagicMock(return_value=MagicMock())
-    bound = adapter.bind_tools([mock_tool])
-    assert isinstance(bound, AnthropicChatAdapter)
-    assert bound is not adapter
-    mock_llm.bind_tools.assert_called_once()
-
-
-def test_bind_tools_tags_only_the_last_tool_for_cache(adapter, mock_llm):
-    mock_llm.bind_tools = MagicMock(return_value=MagicMock())
-    adapter.bind_tools([ToolDefinition(name="first"), ToolDefinition(name="last")])
-    first, last = mock_llm.bind_tools.call_args[0][0]
-    assert (first["name"], last["name"]) == ("first", "last")
+async def test_caching_covers_tools_and_growing_prefix():
+    endpoint = FakeEndpoint(claude_message("ok"))
+    tools = [ToolDefinition(name="first"), ToolDefinition(name="last")]
+    await _adapter(endpoint).bind_tools(tools).ainvoke(HI)
+    first, last = endpoint.body["tools"]
     assert "cache_control" not in first
-    assert last["cache_control"] == _CACHE_CONTROL
+    assert last["cache_control"] == CACHE
+    assert endpoint.body["cache_control"] == CACHE
 
 
-def test_bind_json_schema_returns_schema_bound_wrapper(adapter):
-    """Anthropic bind_json_schema returns the shared SchemaBoundChatModel wrapper."""
-    bound = adapter.bind_json_schema(FALLBACK_SIMPLE_OUTPUT_SCHEMA)
-    assert isinstance(bound, SchemaBoundChatModel)
-    assert bound is not adapter
+async def test_max_tokens_always_sent_and_temperature_never():
+    endpoint = FakeEndpoint(claude_message("a"), claude_message("b"))
+    await _adapter(endpoint).ainvoke(HI)
+    await _adapter(endpoint, max_tokens=99).bind_tools([]).ainvoke(HI)
+    assert [body["max_tokens"] for body in endpoint.bodies] == [DEFAULT_MAX_TOKENS, 99]
+    assert all("temperature" not in body for body in endpoint.bodies)
 
 
-@pytest.mark.asyncio
-async def test_bind_json_schema_json_mode_uses_flattened_list_content(adapter, mock_llm):
-    """simple path: native structured fails; JSON-mode needs list-block flattening.
-
-    Without flattening, list content becomes ChatResponse.content=None and
-    invoke_structured_output cannot parse JSON.
-    """
-    _force_json_mode_fallback(mock_llm)
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(
-            content=[
-                {
-                    "type": "text",
-                    "text": '{"summary": "reachable via flattened blocks"}',
-                },
-                {"type": "tool_use", "id": "ignored", "name": "noop", "input": {}},
-            ],
-            tool_calls=[],
-        ),
+async def test_text_tool_calls_and_usage_are_returned():
+    endpoint = FakeEndpoint(
+        claude_message(
+            "Part one.", "Part two.", tool_calls=[("f", '{"q": 1}', "t1")], stop_reason="tool_use"
+        )
     )
+    response = await _adapter(endpoint).ainvoke(HI)
+    assert response.content == "Part one.\nPart two."
+    assert response.tool_calls == [ToolCall(name="f", args={"q": 1}, id="t1")]
+    assert response.finish == "complete"
+    assert response.usage is not None
+    # Cached input counts as prompt tokens: 10 fresh + 3 read + 2 written.
+    assert response.usage.model_dump() == {
+        "prompt_tokens": 15,
+        "completion_tokens": 5,
+        "total_tokens": 20,
+        "model_id": "claude-test",
+        "details": {"cache_read_tokens": 3, "cache_write_tokens": 2, "reasoning_tokens": 4},
+    }
 
-    bound = adapter.bind_json_schema(FALLBACK_SIMPLE_OUTPUT_SCHEMA)
-    response = await bound.ainvoke([ChatMessage(role="human", content="go")])
 
-    assert isinstance(response, ChatResponse)
-    assert response.content is not None
-    assert "reachable via flattened blocks" in response.content
-    mock_llm.ainvoke.assert_awaited()
-    mock_llm.with_structured_output.assert_called()
+@pytest.mark.parametrize(
+    ("stop_reason", "finish"),
+    [
+        ("max_tokens", "truncated"),
+        ("model_context_window_exceeded", "truncated"),
+        ("refusal", "refused"),
+    ],
+)
+async def test_unfinished_answers_are_marked(stop_reason, finish):
+    endpoint = FakeEndpoint(claude_message("cut", stop_reason=stop_reason))
+    assert (await _adapter(endpoint).ainvoke(HI)).finish == finish
 
 
-@pytest.mark.asyncio
-async def test_invoke_structured_output_json_mode_with_anthropic_list_blocks(adapter, mock_llm):
-    """invoke_structured_output JSON fallback parses flattened Anthropic blocks."""
-    _force_json_mode_fallback(mock_llm)
-    mock_llm.ainvoke = AsyncMock(
-        return_value=AIMessage(
-            content=[{"type": "text", "text": '{"summary": "from blocks"}'}],
-            tool_calls=[],
-        ),
-    )
+async def test_ainvoke_json_sends_a_closed_schema_uncached():
+    endpoint = FakeEndpoint(claude_message('{"a": "x"}'))
+    messages = [ChatMessage(role="system", content="sys"), *HI]
+    response = await _adapter(endpoint).ainvoke_json(messages, SCHEMA)
+    assert response is not None
+    assert response.content == '{"a": "x"}'
+    assert endpoint.body["output_config"] == {
+        "format": {"type": "json_schema", "schema": {**SCHEMA, "additionalProperties": False}}
+    }
+    assert "cache_control" not in str(endpoint.body)
 
-    payload = await invoke_structured_output(
-        adapter,
-        [ChatMessage(role="human", content="go")],
-        FALLBACK_SIMPLE_OUTPUT_SCHEMA,
-    )
-    assert payload == {"summary": "from blocks"}
+
+async def test_schema_enforcement_failure_discards_the_answer_but_counts_it():
+    endpoint = FakeEndpoint(claude_message('{"a":', stop_reason="schema_enforcement_failed"))
+    response = await _adapter(endpoint).ainvoke_json(HI, SCHEMA)
+    assert response is not None
+    assert response.content is None
+    assert response.usage is not None
+    assert response.usage.total_tokens == 20
+
+
+@pytest.mark.parametrize(
+    ("reply", "transient"),
+    [
+        (error_reply(529), True),
+        (error_reply(400), False),
+        (claude_stream_error("overloaded_error"), True),
+        (claude_stream_error("invalid_request_error"), False),
+        (claude_cut_off_stream(), True),
+    ],
+)
+async def test_failures_are_raised_and_classified(reply, transient):
+    with pytest.raises(Exception) as exc_info:
+        await _adapter(FakeEndpoint(reply)).ainvoke(HI)
+    assert is_transient_llm_error(exc_info.value) is transient

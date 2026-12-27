@@ -48,6 +48,8 @@ _NOISY_LOGGERS = (
     "asyncio",
     "httpx",
     "httpcore",
+    "httpx2",
+    "httpcore2",
     "openai",
     "anthropic",
     "urllib3",

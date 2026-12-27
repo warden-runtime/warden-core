@@ -1,22 +1,25 @@
-"""
-Anthropic chat model adapter implementing the common ChatModelPort.
-"""
+"""Anthropic chat adapter: the Messages API through the official SDK."""
 
-import logging
-from collections.abc import Sequence
-from typing import Any
+from __future__ import annotations
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
-from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
-from workers.llm.message_content import aimessage_to_chat_response, chat_message_to_langchain
-from workers.llm.structured import SchemaBoundChatModel
+from typing import TYPE_CHECKING, Any, Literal
+
+from anthropic import AsyncAnthropic
+from common.llm import ChatMessage, ChatResponse, TokenUsage
+from workers.llm.base import SdkChatAdapter, joined_text, parsed_tool_call, token_usage
 from workers.llm.tool_schema import anthropic_tool
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
-# Anthropic prompt caching: 5m ephemeral (default TTL). Always-on for this adapter.
+    from anthropic.types import Message
+    from common.llm import ToolDefinition
+
+# Anthropic prompt caching: 5m ephemeral (default TTL). Always on for tool loops.
 _CACHE_CONTROL: dict[str, str] = {"type": "ephemeral", "ttl": "5m"}
+# The API requires a cap. Thinking counts towards it, so leave room.
+DEFAULT_MAX_TOKENS = 32_000
+_TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})
 
 
 def _anthropic_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
@@ -27,152 +30,140 @@ def _anthropic_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
     return converted
 
 
-def _system_message_with_cache_control(msg: SystemMessage) -> SystemMessage | None:
-    """Return a copy of ``msg`` with cache_control on the last content block, or None."""
-    content = msg.content
-    if isinstance(content, str) and content:
-        return SystemMessage(
-            content=[
-                {
-                    "type": "text",
-                    "text": content,
-                    "cache_control": dict(_CACHE_CONTROL),
-                }
-            ]
-        )
-    if not isinstance(content, list) or not content:
-        return None
-    new_content = list(content)
-    last = new_content[-1]
-    if isinstance(last, dict):
-        new_content[-1] = {**last, "cache_control": dict(_CACHE_CONTROL)}
-    elif isinstance(last, str) and last:
-        new_content[-1] = {
-            "type": "text",
-            "text": last,
-            "cache_control": dict(_CACHE_CONTROL),
-        }
-    else:
-        return None
-    return SystemMessage(content=new_content)
+def _text_blocks(text: str) -> list[dict[str, Any]]:
+    """The API refuses blank text blocks."""
+    return [{"type": "text", "text": text}] if text.strip() else []
 
 
-def _tag_system_message_for_cache(messages: list[BaseMessage]) -> list[BaseMessage]:
-    """Put cache_control on the first non-empty system message content block."""
-    out: list[BaseMessage] = []
-    tagged = False
+def _content_blocks(msg: ChatMessage) -> list[dict[str, Any]]:
+    if msg.role == "tool":
+        return [
+            {"type": "tool_result", "tool_use_id": msg.tool_call_id or "", "content": msg.content}
+        ]
+    return _text_blocks(msg.content) + [
+        {"type": "tool_use", "id": call.id, "name": call.name, "input": call.args}
+        for call in msg.tool_calls or []
+    ]
+
+
+def _system_and_turns(
+    messages: Sequence[ChatMessage],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split off the system prompt and merge neighbours with the same role.
+
+    Merging matters for tool results: all results of one turn belong in one user message.
+    """
+    system: list[dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
     for msg in messages:
-        if not tagged and isinstance(msg, SystemMessage):
-            rewritten = _system_message_with_cache_control(msg)
-            if rewritten is not None:
-                out.append(rewritten)
-                tagged = True
-                continue
-        out.append(msg)
-    return out
+        if msg.role == "system":
+            system.extend(_text_blocks(msg.content))
+            continue
+        blocks = _content_blocks(msg)
+        role = "assistant" if msg.role == "assistant" else "user"
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"].extend(blocks)
+        elif blocks:
+            turns.append({"role": role, "content": blocks})
+    return system, turns
 
 
-class AnthropicChatAdapter(ChatModelPort):
+class AnthropicChatAdapter(SdkChatAdapter):
+    """Claude models.
+
+    Tool loops always use prompt caching (ephemeral, 5m TTL): the last tool and the system
+    prompt get cache breakpoints, and top-level ``cache_control`` caches the growing
+    message prefix across ReAct turns.
+
+    There is no ``temperature``: the Claude API refuses sampling parameters.
     """
-    Chat model port implementation using Anthropic Claude via LangChain.
 
-    Holds a ChatAnthropic instance; bind_tools returns a new adapter wrapping
-    the bound model. ainvoke accepts our ChatMessage list and returns ChatResponse.
-
-    Prompt caching is always enabled (ephemeral, 5m TTL): the last bound tool and
-    the system message get cache breakpoints, and each ainvoke passes top-level
-    ``cache_control`` so Anthropic can cache the growing message prefix across
-    ReAct turns.
-    """
+    provider_label = "Anthropic"
 
     def __init__(
         self,
         model_name: str,
         api_key: str,
-        temperature: float = 0.0,
         *,
         max_tokens: int | None = None,
-        _llm: Any = None,
+        client: AsyncAnthropic | None = None,
     ) -> None:
         """
         Args:
-            model_name: Anthropic model identifier (e.g. claude-3-5-sonnet-20241022).
+            model_name: Anthropic model identifier.
             api_key: Anthropic API key.
-            temperature: Sampling temperature.
-            max_tokens: Optional per-call completion cap.
-            _llm: Optional pre-bound LLM (used by bind_tools).
+            max_tokens: Per-call completion cap; None uses ``DEFAULT_MAX_TOKENS``.
+            client: SDK client to use instead of building one.
         """
-        self._max_tokens = max_tokens
-        self._llm: Any
-        if _llm is not None:
-            self._llm = _llm
+        super().__init__(model_name)
+        self._max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
+        # Retries live in wrap_llm_with_retry; do not stack the SDK's own.
+        self._client = client or AsyncAnthropic(api_key=api_key, max_retries=0)
+
+    async def _request(
+        self, messages: Sequence[ChatMessage], schema: dict[str, Any] | None
+    ) -> ChatResponse:
+        system, turns = _system_and_turns(messages)
+        params: dict[str, Any] = {
+            "model": self._model_name,
+            "max_tokens": self._max_tokens,
+            "messages": turns,
+        }
+        if schema is not None:
+            # One-shot answer: writing it to the cache would cost more than it saves.
+            params["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
         else:
-            llm_kwargs: dict[str, Any] = {
-                "api_key": api_key,
-                "model": model_name,
-                "temperature": temperature,
-                # Retries live in wrap_llm_with_retry; avoid stacking provider retries.
-                "max_retries": 0,
-            }
-            if max_tokens is not None:
-                llm_kwargs["max_tokens"] = max_tokens
-            self._llm = ChatAnthropic(**llm_kwargs)
+            params["cache_control"] = dict(_CACHE_CONTROL)
+            if system:
+                system[-1]["cache_control"] = dict(_CACHE_CONTROL)
+            if self._tools:
+                params["tools"] = _anthropic_tools(self._tools)
+        if system:
+            params["system"] = system
+        # Streamed so that a long generation does not sit on an idle connection.
+        message = None
+        async with self._client.messages.stream(**params) as stream:
+            async for event in stream:
+                if event.type == "message_stop":
+                    message = event.message
+        if message is None:
+            raise ConnectionError("the response stream ended before the message was complete")
+        return _chat_response(message)
 
-    def get_underlying_model(self) -> Any:
-        """Return the underlying LangChain chat model (legacy agent integration)."""
-        return self._llm
 
-    def bind_tools(self, tools: Sequence[ToolDefinition]) -> "AnthropicChatAdapter":
-        """
-        Return a new adapter that uses the given tools when ainvoke is called.
+def _usage(message: Message) -> TokenUsage:
+    usage = message.usage
+    cache_read = usage.cache_read_input_tokens or 0
+    cache_write = usage.cache_creation_input_tokens or 0
+    details = usage.output_tokens_details
+    return token_usage(
+        model_id=message.model,
+        # Anthropic reports cached input separately; Warden's prompt count is all of it.
+        prompt=(usage.input_tokens or 0) + cache_read + cache_write,
+        completion=usage.output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        reasoning_tokens=details.thinking_tokens if details else None,
+    )
 
-        Tags the last tool with ``cache_control`` so Anthropic can cache the contiguous
-        tools block across turns.
 
-        Args:
-            tools: Tools the model may call (names, descriptions, JSON Schemas).
+def _finish(message: Message) -> Literal["complete", "truncated", "refused"]:
+    if message.stop_reason in _TRUNCATED:
+        return "truncated"
+    return "refused" if message.stop_reason == "refusal" else "complete"
 
-        Returns:
-            New AnthropicChatAdapter wrapping the bound model.
-        """
-        bound = self._llm.bind_tools(_anthropic_tools(tools))
-        llm_temperature = self._llm.temperature
-        return AnthropicChatAdapter(
-            model_name=self._llm.model or "",
-            api_key=getattr(self._llm, "api_key", "") or "",
-            temperature=0.0 if llm_temperature is None else float(llm_temperature),
-            max_tokens=self._max_tokens,
-            _llm=bound,
-        )
 
-    def bind_json_schema(self, schema: dict[str, Any]) -> SchemaBoundChatModel:
-        return SchemaBoundChatModel(self, schema)
-
-    async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
-        """
-        Run the model on the given messages; return content and/or tool calls.
-
-        Args:
-            messages: Ordered list of chat messages (system, human, assistant, tool).
-
-        Returns:
-            ChatResponse with content and/or tool_calls.
-
-        Raises:
-            Exception: Re-raised after logging on LLM or conversion failure.
-        """
-        try:
-            lc_messages = _tag_system_message_for_cache(
-                [chat_message_to_langchain(m) for m in messages]
-            )
-            aimessage = await self._llm.ainvoke(
-                lc_messages,
-                cache_control=dict(_CACHE_CONTROL),
-            )
-            if not isinstance(aimessage, AIMessage):
-                logger.error("Unexpected response type: %s", type(aimessage), exc_info=False)
-                raise TypeError(f"Expected AIMessage, got {type(aimessage)}")
-            return aimessage_to_chat_response(aimessage)
-        except Exception:
-            logger.exception("Anthropic adapter ainvoke failed")
-            raise
+def _chat_response(message: Message) -> ChatResponse:
+    if message.stop_reason == "schema_enforcement_failed":
+        # The provider gave up on the schema; what it wrote is not usable.
+        return ChatResponse(usage=_usage(message))
+    return ChatResponse(
+        content=joined_text([block.text for block in message.content if block.type == "text"]),
+        tool_calls=[
+            parsed_tool_call(name=block.name, arguments=block.input, call_id=block.id)
+            for block in message.content
+            if block.type == "tool_use"
+        ],
+        usage=_usage(message),
+        finish=_finish(message),
+    )

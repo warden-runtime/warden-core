@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -98,27 +98,16 @@ def _is_json_mode(messages: Sequence[ChatMessage]) -> bool:
     return False
 
 
-class MockStructuredChatAdapter(ChatModelPort):
-    """Mock LLM for simple agent-adapter tests: returns schema-shaped JSON content."""
-
-    def __init__(self, schema: dict[str, Any] | None = None) -> None:
-        self._schema = schema
-
-    def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
-        return self
-
-    def bind_json_schema(self, schema: dict[str, Any]) -> MockStructuredChatAdapter:
-        return MockStructuredChatAdapter(schema)
-
-    async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
-        human_text = _first_human_text(messages)
-        if greeting := _extract_summarize_greeting(human_text):
-            payload = {"summary": f"Greeting was: {greeting}"}
-        elif name := _regex_extract_name(human_text):
-            payload = {"summary": f"Hello, {name}!"}
-        else:
-            payload = {"summary": "Mock model is reachable."}
-        return ChatResponse(content=json.dumps(payload))
+def _structured_answer(messages: Sequence[ChatMessage]) -> ChatResponse:
+    """Schema-shaped JSON for ``agent-adapter: simple`` demo steps."""
+    human_text = _first_human_text(messages)
+    if greeting := _extract_summarize_greeting(human_text):
+        payload = {"summary": f"Greeting was: {greeting}"}
+    elif name := _regex_extract_name(human_text):
+        payload = {"summary": f"Hello, {name}!"}
+    else:
+        payload = {"summary": "Mock model is reachable."}
+    return ChatResponse(content=json.dumps(payload))
 
 
 class MockChatAdapter(ChatModelPort):
@@ -127,12 +116,9 @@ class MockChatAdapter(ChatModelPort):
     def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
         return self
 
-    def bind_json_schema(self, schema: dict[str, Any]) -> MockStructuredChatAdapter:
-        return MockStructuredChatAdapter(schema)
-
     async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse:
         if _is_json_mode(messages):
-            return await MockStructuredChatAdapter().ainvoke(messages)
+            return _structured_answer(messages)
         human_text = _first_human_text(messages)
         tool_count = _tool_message_count(messages)
         if greeting := _extract_summarize_greeting(human_text):

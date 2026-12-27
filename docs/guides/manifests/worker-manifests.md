@@ -36,7 +36,7 @@ Warden currently supports five inference providers:
 | Provider | Credentials | Notes |
 |----------|-------------|-------|
 | `openai` | `OPENAI_API_KEY` (or `provider_secrets` row) | Any OpenAI-compatible cloud model |
-| `anthropic` | `ANTHROPIC_API_KEY` (or `provider_secrets` row) | Claude models via LangChain |
+| `anthropic` | `ANTHROPIC_API_KEY` (or `provider_secrets` row) | Claude models |
 | `azure` | `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` (or `provider_secrets` for the key) | Azure OpenAI / Microsoft Foundry via OpenAI-compatible `/openai/v1/` (Chat Completions by default for prompt caching; optional Responses via `WARDEN_AZURE_USE_RESPONSES_API`); copy host+key from the deployment Code sample; `model_name` is the deployment name |
 | `local` | None — optional `WARDEN_LOCAL_LLM_BASE_URL` | OpenAI-compatible local endpoint (Ollama, vLLM, etc.). Under Compose, see [Configuration → Local LLM under Docker (Ollama)](../../getting-started/configuration.md#local-llm-under-docker-ollama) |
 | `mock` | None | Credential-free demo — [Demo: Mock LLM and MCP](../../getting-started/demo-mock-llm-and-mcp.md) |
@@ -97,9 +97,9 @@ Everything beyond the [required fields](#required-fields) is optional. Common ad
 | Field | Default | Purpose |
 |-------|---------|---------|
 | `description` | — | Short note for your team or deploy listings |
-| `temperature` | `0.0` | LLM sampling temperature (persisted on the worker definition `body` and passed to the model at runtime) |
+| `temperature` | unset | LLM sampling temperature. Unset means `0`, or the model's own default for OpenAI reasoning models that do not allow a choice. Rejected at deploy with `provider: anthropic`: the Claude API does not accept it |
 | `tool_sources` | `[]` | MCP servers — see [MCP tool sources](#mcp-tool-sources) |
-| `adapter` | `langchain` | How the worker runs agent steps internally. Leave at default unless you ship a custom adapter. **Not** the same as step-manifest `agent-adapter: react \| simple` — see [Saga manifests → Reason step execution](saga-manifests.md#reason-step-execution-agent-adapter) |
+| `adapter` | `builtin` | How the worker runs agent steps internally. Leave at default unless you ship a custom adapter. **Not** the same as step-manifest `agent-adapter: react \| simple` — see [Saga manifests → Reason step execution](saga-manifests.md#reason-step-execution-agent-adapter) |
 
 ### How many times the agent can loop (`max_turns`)
 

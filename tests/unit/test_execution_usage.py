@@ -14,56 +14,6 @@ from common.telemetry import log_context
 from engine.execution_timing import clear_step_timing_fields
 from engine.execution_usage import finalize_step_execution_usage
 from opentelemetry import trace
-from workers.llm.message_content import aimessage_to_chat_response, token_usage_from_aimessage
-
-
-def test_token_usage_from_aimessage_openai_shape():
-    from langchain_core.messages import AIMessage
-
-    msg = AIMessage(
-        content="hi",
-        usage_metadata={
-            "input_tokens": 12,
-            "output_tokens": 4,
-            "total_tokens": 16,
-            "input_token_details": {"cache_read": 8},
-            "output_token_details": {"reasoning": 2},
-        },
-        response_metadata={"model_name": "gpt-4o-mini"},
-    )
-    usage = token_usage_from_aimessage(msg)
-    assert usage is not None
-    assert usage.prompt_tokens == 12
-    assert usage.completion_tokens == 4
-    assert usage.total_tokens == 16
-    assert usage.model_id == "gpt-4o-mini"
-    assert usage.details.get("cache_read_tokens") == 8
-    assert usage.details.get("reasoning_tokens") == 2
-    resp = aimessage_to_chat_response(msg)
-    assert resp.usage == usage
-
-
-def test_token_usage_from_aimessage_anthropic_shape():
-    from langchain_core.messages import AIMessage
-
-    msg = AIMessage(
-        content="hi",
-        usage_metadata={
-            "input_tokens": 100,
-            "output_tokens": 20,
-            "total_tokens": 120,
-            "input_token_details": {
-                "cache_read": 40,
-                "cache_creation": 10,
-            },
-        },
-        response_metadata={"model": "claude-sonnet-4-20250514"},
-    )
-    usage = token_usage_from_aimessage(msg)
-    assert usage is not None
-    assert usage.model_id == "claude-sonnet-4-20250514"
-    assert usage.details.get("cache_read_tokens") == 40
-    assert usage.details.get("cache_write_tokens") == 10
 
 
 def test_normalize_usage_details_maps_legacy_cache_creation_tokens():
@@ -73,12 +23,6 @@ def test_normalize_usage_details_maps_legacy_cache_creation_tokens():
     assert normalize_usage_details({"cache_write": 5, "cache_creation": 3}) == {
         "cache_write_tokens": 8
     }
-
-
-def test_token_usage_absent_returns_none():
-    from langchain_core.messages import AIMessage
-
-    assert token_usage_from_aimessage(AIMessage(content="no usage")) is None
 
 
 def test_worker_usage_accumulator_sums_turns(memory_span_exporter):

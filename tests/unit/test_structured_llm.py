@@ -3,7 +3,8 @@
 import pytest
 from common.agent_adapter import ExecutionStepError
 from common.execution_timing import WorkerTimingAccumulator
-from common.llm import ChatMessage, ChatModelPort, ChatResponse
+from common.execution_usage import WorkerUsageAccumulator
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, TokenUsage
 from workers.adapters.simple_schema import FALLBACK_SIMPLE_OUTPUT_SCHEMA, resolve_effective_schema
 from workers.adapters.state_utils import parse_json_object_from_assistant_text
 from workers.llm.structured import invoke_structured_output
@@ -16,12 +17,6 @@ class _JsonContentLLM(ChatModelPort):
 
     def bind_tools(self, tools):
         return self
-
-    def bind_json_schema(self, schema):
-        return self
-
-    def get_underlying_model(self):
-        return None
 
     async def ainvoke(self, messages):
         return ChatResponse(content=self._content, usage=self._usage)
@@ -100,9 +95,6 @@ async def test_invoke_structured_output_fails_on_unparseable_content():
 
 @pytest.mark.asyncio
 async def test_invoke_structured_output_enforces_token_budget():
-    from common.execution_usage import WorkerUsageAccumulator
-    from common.llm import TokenUsage
-
     llm = _JsonContentLLM(
         '{"summary": "hello"}',
         usage=TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
@@ -131,12 +123,6 @@ class _ScriptedJsonLLM(ChatModelPort):
 
     def bind_tools(self, tools):
         return self
-
-    def bind_json_schema(self, schema):
-        return self
-
-    def get_underlying_model(self):
-        return None
 
     async def ainvoke(self, messages):
         self.ainvoke_calls += 1
@@ -227,3 +213,81 @@ async def test_invoke_structured_output_soft_retry_disabled(monkeypatch):
     finally:
         monkeypatch.delenv("WARDEN_LLM_SCHEMA_RETRY_ENABLED", raising=False)
         get_settings.cache_clear()
+
+
+class _RejectedRequestError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+class _NativeLLM(ChatModelPort):
+    """Native structured output gives ``native``; the prompt fallback gives ``fallback``."""
+
+    def __init__(self, native, fallback=None) -> None:
+        self._native = native
+        self._fallback = fallback
+        self.fallback_calls = 0
+
+    def bind_tools(self, tools):
+        return self
+
+    async def ainvoke_json(self, messages, schema):
+        if isinstance(self._native, Exception):
+            raise self._native
+        return self._native
+
+    async def ainvoke(self, messages):
+        self.fallback_calls += 1
+        return self._fallback
+
+
+_SCHEMA = {
+    "type": "object",
+    "required": ["summary"],
+    "properties": {"summary": {"type": "string"}, "note": {"type": "string"}},
+}
+_GO = [ChatMessage(role="human", content="go")]
+
+
+def _usage(total: int) -> TokenUsage:
+    return TokenUsage(prompt_tokens=total, total_tokens=total)
+
+
+async def test_native_answer_is_used_and_stand_in_nulls_dropped():
+    llm = _NativeLLM(ChatResponse(content='{"summary": "ok", "note": null}'))
+    assert await invoke_structured_output(llm, _GO, _SCHEMA) == {"summary": "ok"}
+    assert llm.fallback_calls == 0
+
+
+@pytest.mark.parametrize(
+    "native",
+    [None, _RejectedRequestError(400), ChatResponse(content=None, usage=_usage(7))],
+)
+async def test_falls_back_to_asking_in_the_prompt(native):
+    llm = _NativeLLM(native, ChatResponse(content='{"summary": "ok"}', usage=_usage(5)))
+    usage_acc = WorkerUsageAccumulator()
+    payload = await invoke_structured_output(llm, _GO, _SCHEMA, usage_acc=usage_acc)
+    assert payload == {"summary": "ok"}
+    # A native answer that could not be used was still paid for.
+    assert usage_acc.total_tokens == (12 if isinstance(native, ChatResponse) else 5)
+
+
+@pytest.mark.parametrize("error", [_RejectedRequestError(401), ConnectionError("down")])
+async def test_other_provider_failures_are_not_retried_in_the_prompt(error):
+    llm = _NativeLLM(error)
+    with pytest.raises(type(error)):
+        await invoke_structured_output(llm, _GO, _SCHEMA)
+    assert llm.fallback_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("finish", "code"), [("truncated", "MODEL_OUTPUT_TRUNCATED"), ("refused", "MODEL_REFUSED")]
+)
+async def test_unfinished_answer_fails_the_step(finish, code):
+    llm = _NativeLLM(ChatResponse(content='{"summary": "o"}', usage=_usage(9), finish=finish))
+    usage_acc = WorkerUsageAccumulator()
+    with pytest.raises(ExecutionStepError) as exc_info:
+        await invoke_structured_output(llm, _GO, _SCHEMA, usage_acc=usage_acc)
+    assert exc_info.value.error_details["code"] == code
+    assert usage_acc.total_tokens == 9

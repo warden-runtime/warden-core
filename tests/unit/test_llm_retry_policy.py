@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import anthropic
+import httpx2
+import openai
 import pytest
 from workers.llm.retry_policy import is_transient_llm_error, suggested_retry_delay_s
 
@@ -44,6 +47,11 @@ class _HintError(Exception):
         (_StatusError(429), True),
         (_StatusError(503), True),
         (_NestedStatusError(504), True),
+        (_StatusError(408), True),
+        (_StatusError(500), True),
+        (_StatusError(529), True),
+        (_StatusError(501), False),
+        (_StatusError(200), False),
         (_StatusError(400), False),
         (_StatusError(404), False),
         (ValueError("bad"), False),
@@ -54,13 +62,15 @@ def test_is_transient_llm_error(exc: BaseException, expected: bool):
     assert is_transient_llm_error(exc) is expected
 
 
-def test_is_transient_llm_error_openai_rate_limit_when_available():
-    openai = pytest.importorskip("openai")
-    exc = openai.RateLimitError(
-        message="rate limited",
-        response=MagicMock(status_code=429, request=MagicMock()),
-        body=None,
-    )
+@pytest.mark.parametrize(
+    "exc",
+    [
+        openai.APITimeoutError(request=MagicMock()),
+        anthropic.APIConnectionError(request=MagicMock()),
+        httpx2.RemoteProtocolError("peer closed connection mid-stream"),
+    ],
+)
+def test_lost_connections_are_transient(exc: Exception):
     assert is_transient_llm_error(exc) is True
 
 

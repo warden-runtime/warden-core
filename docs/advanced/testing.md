@@ -129,7 +129,7 @@ For a reference integration flow — seed saga rows, process outbox events, asse
 The suite never calls real inference providers or live MCP servers during unit or integration runs. That keeps tests deterministic and avoids surprise usage bills.
 
 - **LLM provider wiring** — `build_llm(provider="mock", …)` returns `MockChatAdapter`, a scripted responder that parses prompt text and emits predictable tool calls. See `tests/unit/test_llm_factory.py` and `tests/unit/test_llm_mock.py`.
-- **Reason-step logic** — pass a small `_ScriptedLLM` (or patch `build_llm`) to exercise the ReAct loop without network I/O. See `tests/unit/test_react_loop.py` and `tests/unit/test_adapters_langchain.py`.
+- **Reason-step logic** — pass a small `_ScriptedLLM` (or patch `build_llm`) to exercise the ReAct loop without network I/O. See `tests/unit/test_react_loop.py` and `tests/unit/test_adapters_builtin.py`.
 - **Engine ↔ worker wiring** — integration tests patch `workers.logic.resolve_adapter` with a fake adapter whose `run_step` returns canned outputs, and `workers.logic.run_commit_step` / `run_compensation_step` for steps that call one tool. See `patch_successful_run_step` in `tests/integration/test_worker_engine_wiring.py`.
 - **MCP tool plumbing** — `tests/fake_mcp.py` runs an MCP server in memory, so gateway tests use the real MCP client without opening Streamable HTTP/stdio transports. See `tests/unit/test_tool_gateway.py`; transport setup is covered in `tests/unit/test_mcp_sources.py`.
 

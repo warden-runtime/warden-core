@@ -50,13 +50,13 @@ class WorkerBlueprint(BaseModel):
     # Model Configuration
     provider: ModelProvider
     model_name: str  # e.g., "gpt-4o" or "llama-3-70b"
-    temperature: float = 0.0
+    temperature: float | None = None  # None: 0 where the model allows choosing
 
     # The "Soul" of the Agent
     system_prompt: str
 
     tool_sources: list[MCPServerConfig] = Field(default_factory=list)
-    adapter: str = "langchain"
+    adapter: str = "builtin"
 
     model_config = ConfigDict(use_enum_values=True)
 
@@ -64,6 +64,12 @@ class WorkerBlueprint(BaseModel):
     def validate_mock_model_name(self) -> Self:
         if self.provider == ModelProvider.MOCK and not str(self.model_name).strip():
             raise ValueError("mock provider requires a non-empty model_name (demo script label)")
+        return self
+
+    @model_validator(mode="after")
+    def reject_unsupported_temperature(self) -> Self:
+        if self.provider == ModelProvider.ANTHROPIC and self.temperature is not None:
+            raise ValueError("temperature is not supported for provider 'anthropic'; remove it")
         return self
 
 

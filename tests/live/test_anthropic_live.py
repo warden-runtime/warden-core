@@ -15,12 +15,9 @@ import os
 
 import pytest
 from common.llm import ChatMessage
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from workers.adapters.simple_schema import FALLBACK_SIMPLE_OUTPUT_SCHEMA
 from workers.llm import build_llm
-from workers.llm.anthropic import AnthropicChatAdapter
-from workers.llm.retrying import RetryingChatModelPort
-from workers.llm.structured import SchemaBoundChatModel, invoke_structured_output
+from workers.llm.structured import invoke_structured_output
 
 pytestmark = [
     pytest.mark.live,
@@ -43,15 +40,6 @@ def _api_key() -> str:
     return (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
 
 
-def _unwrap_anthropic(llm) -> AnthropicChatAdapter:
-    if isinstance(llm, RetryingChatModelPort):
-        inner = llm._inner
-        assert isinstance(inner, AnthropicChatAdapter)
-        return inner
-    assert isinstance(llm, AnthropicChatAdapter)
-    return llm
-
-
 @pytest.fixture
 def anthropic_llm():
     return build_llm(
@@ -64,25 +52,13 @@ def anthropic_llm():
 @pytest.mark.asyncio
 async def test_live_anthropic_ainvoke_content_is_str_or_none(anthropic_llm):
     """Adapter never surfaces raw list content blocks as ChatResponse.content."""
-    adapter = _unwrap_anthropic(anthropic_llm)
-    underlying = adapter.get_underlying_model()
 
     messages = [
         ChatMessage(role="system", content="Reply with one short sentence only."),
         ChatMessage(role="human", content="Say hello."),
     ]
 
-    raw = await underlying.ainvoke(
-        [
-            SystemMessage(content=messages[0].content),
-            HumanMessage(content=messages[1].content),
-        ]
-    )
-    assert isinstance(raw, AIMessage)
-    # Observe provider shape: LangChain may give str or list blocks.
-    print(f"\n[live] raw AIMessage.content type={type(raw.content).__name__!r}")
-
-    response = await adapter.ainvoke(messages)
+    response = await anthropic_llm.ainvoke(messages)
     assert response.content is None or isinstance(response.content, str)
     assert not isinstance(response.content, list)
     assert response.content  # expect some text for this prompt
@@ -90,12 +66,9 @@ async def test_live_anthropic_ainvoke_content_is_str_or_none(anthropic_llm):
 
 
 @pytest.mark.asyncio
-async def test_live_anthropic_bind_json_schema_simple_summary(anthropic_llm):
-    """agent-adapter: simple path via bind_json_schema against a live Claude model."""
-    bound = anthropic_llm.bind_json_schema(FALLBACK_SIMPLE_OUTPUT_SCHEMA)
-    assert isinstance(bound, SchemaBoundChatModel)
-
-    response = await bound.ainvoke(
+async def test_live_anthropic_ainvoke_json_simple_summary(anthropic_llm):
+    """agent-adapter: simple path via ainvoke_json against a live Claude model."""
+    response = await anthropic_llm.ainvoke_json(
         [
             ChatMessage(
                 role="system",
@@ -111,13 +84,15 @@ async def test_live_anthropic_bind_json_schema_simple_summary(anthropic_llm):
                     "in the structured summary field."
                 ),
             ),
-        ]
+        ],
+        FALLBACK_SIMPLE_OUTPUT_SCHEMA,
     )
+    assert response is not None
     assert response.content
     payload = json.loads(response.content)
     assert isinstance(payload.get("summary"), str)
     assert payload["summary"].strip()
-    print(f"\n[live] bind_json_schema payload={payload!r}")
+    print(f"\n[live] ainvoke_json payload={payload!r}")
 
 
 @pytest.mark.asyncio

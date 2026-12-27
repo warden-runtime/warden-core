@@ -97,11 +97,11 @@ steps:
 
 ## Reason step execution (agent-adapter)
 
-Reason steps choose **how** the worker completes the step — separate from the worker manifest's `adapter` field (usually `langchain`).
+Reason steps choose **how** the worker completes the step — separate from the worker manifest's `adapter` field (usually `builtin`).
 
 | YAML field | Where | Meaning |
 |------------|-------|---------|
-| `adapter: langchain` | [Worker manifest](worker-manifests.md#optional-fields) | Which agent runtime implementation the worker loads |
+| `adapter: builtin` | [Worker manifest](worker-manifests.md#optional-fields) | Which agent runtime implementation the worker loads |
 | `agent-adapter: react \| simple` | Reason step in [step manifest](step-manifests.md) | Execution strategy **inside** that port |
 
 ### Decision matrix
@@ -166,6 +166,8 @@ tools:
 | `react` | `empty_submit_result` | `_submit` called with `{}` |
 | `simple` | `structured_output_failed` | Model response was not parseable JSON (common on weak local models) |
 | `simple` | `empty_structured_result` | Parsed JSON object was empty |
+| either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
+| either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
 | either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
 
@@ -483,11 +485,11 @@ There is no built-in reviewer UI — the kernel exposes CLI and HTTP only. For c
 |-------|------------|---------|---------|
 | `max_turns` | **`react` only** | **25** (max **200**) | Cap on back-and-forth tool/LLM rounds. **`simple`** ignores it (always one LLM call). |
 | `max_step_tokens` | **`react` and `simple`** | unlimited (omit / null) | Financial guardrail: abort when accumulated provider-reported **`total_tokens`** (prompt + completion across the step) exceed this budget. |
-| `max_completion_tokens` | **`react` and `simple`** | no Warden override (omit / null) | Per-call generation cap passed to the provider as `max_tokens`. Distinct from `max_step_tokens`. |
+| `max_completion_tokens` | **`react` and `simple`** | no Warden override (omit / null) | Per-call generation cap passed to the provider. On reasoning models, thinking counts towards it. Distinct from `max_step_tokens`. |
 
 `max_step_tokens` counts **gross physical tokens** from the provider usage metadata — not cache-discounted billed tokens. Prompt caching can make the invoice much smaller than the counted total; the budget still uses the raw counter. Token budgets apply to **reason** steps only; compensation undo is a single MCP call and does not use LLM budgets.
 
-`max_completion_tokens` limits how much the model may generate **on each LLM call** (every ReAct turn shares the same cap). Omit it to leave the provider default (Anthropic via LangChain may still default to 8192).
+`max_completion_tokens` limits how much the model may generate **on each LLM call** (every ReAct turn shares the same cap). Omit it to leave the provider default; Claude requires a cap, so Warden sends 32000. A response that hits the cap fails the step with `MODEL_OUTPUT_TRUNCATED`, and its tool calls are not run.
 
 Optional process-wide fallbacks: set worker env `WARDEN_MAX_STEP_TOKENS` / `WARDEN_MAX_COMPLETION_TOKENS` (see [Configuration](../../getting-started/configuration.md)). Each applies only when the step omits the matching field. Unset or `0` means no fallback.
 
@@ -527,14 +529,14 @@ Reason steps can require a fixed JSON shape for worker output in `output.data`. 
 
 ### Supported schema subset
 
-Warden binds `output_schema` for **`simple`** structured output via a Pydantic subset, then validates with JSON Schema for both adapters. Supported structural pieces:
+For **`simple`** steps Warden asks the provider to constrain the answer to `output_schema`, or asks for JSON in the prompt when the provider cannot express the schema. For both adapters it then validates the answer with JSON Schema. Supported structural pieces:
 
 - `type`: `object`, `string`, `integer`, `number`, `boolean`, `array`, and nullable unions like `["string","null"]`
 - `properties`, `required`, `items`, `description`
 - Validation-only constraints such as `minLength`, `enum`, `minimum`
-- `additionalProperties: false` — also applied at bind (`extra="forbid"` on the Pydantic model for `simple` / `_submit`); omit it or set `true` and bind allows extra keys (JSON Schema gate still follows the keyword)
+- `additionalProperties` — provider-constrained answers contain only the listed properties. Set it to `true` (or a schema) when extra keys matter: Warden then asks for JSON in the prompt
 
-**Rejected at deploy / saga start** (silent no-ops at the structured-output binder): `if`, `then`, `else`, `allOf`, `anyOf`, `oneOf`, `$ref`, `$defs`, `definitions`. Flatten conditionals into always-required fields or split steps; inline `$ref` targets.
+**Rejected at deploy / saga start** (structured output cannot express them): `if`, `then`, `else`, `allOf`, `anyOf`, `oneOf`, `$ref`, `$defs`, `definitions`. Flatten conditionals into always-required fields or split steps; inline `$ref` targets.
 
 On `triage` (`react`):
 

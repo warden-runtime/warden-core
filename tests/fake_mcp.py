@@ -118,7 +118,7 @@ def install_servers(
     return SimpleNamespace(
         name="test-worker",
         version="1.0.0",
-        adapter="langchain",
+        adapter="builtin",
         provider="openai",
         model_name="gpt-4o",
         system_prompt="You are helpful.",
