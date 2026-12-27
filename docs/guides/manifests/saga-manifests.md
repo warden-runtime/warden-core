@@ -167,6 +167,7 @@ tools:
 | `simple` | `structured_output_failed` | Model response was not parseable JSON (common on weak local models) |
 | `simple` | `empty_structured_result` | Parsed JSON object was empty |
 | either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
+| either | `CONTEXT_OVERFLOW` | The conversation no longer fits the model's context window. Return less from tools, lower `max_turns`, or split the step |
 | either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
 | either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |

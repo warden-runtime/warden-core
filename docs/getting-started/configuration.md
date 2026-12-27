@@ -235,14 +235,11 @@ Repo defaults under `./config/` are `prompts`, `skills`, `policies`, and `schema
 
 ## Worker tuning
 
-Adjust these for your workload and model context window. Large MCP tool returns are governed at the **tool contract** layer (pagination, field projection) — see [MCP and tools → Tool payload hygiene](../guides/manifests/mcp-and-tools.md#tool-payload-hygiene). Warden does not truncate tool payloads in the ReAct transcript.
+Adjust these for your workload and model context window. Large MCP tool returns are governed at the **tool contract** layer (pagination, field projection) — see [MCP and tools → Tool payload hygiene](../guides/manifests/mcp-and-tools.md#tool-payload-hygiene). Warden does not truncate tool payloads or shorten the ReAct transcript: every turn sends the whole conversation, which keeps prompt caching effective. A step that outgrows the model's context window fails with `CONTEXT_OVERFLOW`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore) |
-| `WARDEN_REACT_MEMORY_COMPRESSION` | `1` | Master switch for golden-ratio ReAct memory compression; set `0` / `false` / `off` to disable (A/B vs unbounded transcript) |
-| `WARDEN_REACT_CONTEXT_LIMIT` | unset / `0` | Optional token-axis budget for golden-ratio ReAct memory compression; `0` or unset = turn-axis only (when compression is on) |
-| `WARDEN_REACT_CONTEXT_HEADROOM` | `0.9` | Fraction of `WARDEN_REACT_CONTEXT_LIMIT` used for φ budgets (absorbs EMA estimator lag); clamped to `(0, 1]` |
 | `WARDEN_REACT_SUBMIT_TEXT_RETRIES` | `1` | On `react` submit steps, how many soft recoveries to attempt when the model exits with prose instead of `_submit` (`0` = fail immediately) |
 | `WARDEN_MAX_STEP_TOKENS` | unset / `0` | Process-wide fallback token budget for reason steps that omit `max_step_tokens`; `0` or unset = no fallback |
 | `WARDEN_MAX_COMPLETION_TOKENS` | unset / `0` | Process-wide fallback per-call generation cap for reason steps that omit `max_completion_tokens`; `0` or unset = no Warden override |

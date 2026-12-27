@@ -9,6 +9,5 @@ handle_possible_loop_boundary
 _step_create_fields
 run_step
 BuiltinAdapter
-_react_loop_turn
 partition_messages
 _digest_bullets_for_group

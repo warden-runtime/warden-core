@@ -173,7 +173,8 @@ Warden does **not** truncate MCP tool returns in the ReAct loop. The same string
 - Prefer **summary tools** in `tools.allow` when the step only needs counts or ids for `when.cel` / `facts`.
 - Use **`facts`** JSONPath on small stable fields (e.g. `total_count` from `list_issues`) instead of trusting `_submit` prose for branching — see the [GitHub MCP demo](../../getting-started/demo-github-mcp.md).
 - Bind saga **`with`** values onto tool args via **`tools.bind`** (e.g. fixed page size, repo scope) so the model cannot request unbounded pages.
-- When context is still tight after tool design: golden-ratio **memory compression** (digest/drop on **historical** turns only), step **`max_turns`**, and optional **`WARDEN_REACT_CONTEXT_LIMIT`** — see [Configuration → Worker tuning](../../getting-started/configuration.md#worker-tuning).
+- When context is still tight after tool design, lower **`max_turns`** or split the step. Warden sends the whole conversation on every turn; one that no longer fits the model's context window fails with `CONTEXT_OVERFLOW`.
+- Some local servers drop the oldest messages instead of returning an error when a conversation is too long. Configure the server's context size for your longest step.
 
 ### Third-party MCP servers
 

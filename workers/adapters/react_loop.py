@@ -32,17 +32,8 @@ from common.utils import (
     unwrap_execution_step_error,
 )
 from workers.adapters import state_utils
-from workers.adapters.react_memory import (
-    CalibratedEstimator,
-    compress_if_needed,
-    context_headroom_from_env,
-    context_limit_from_env,
-    memory_compression_enabled_from_env,
-    serialize_for_estimate,
-)
 from workers.adapters.react_otel import (
     mark_llm_response,
-    mark_memory_compression,
     mark_tool_output,
     react_llm_span,
     react_tool_span,
@@ -408,34 +399,14 @@ async def _react_loop_turn(
     max_step_tokens: int | None,
     turns_used: int,
     max_turns: int,
-    estimator: CalibratedEstimator | None = None,
-    context_limit: int | None = None,
-    context_headroom: float | None = None,
     allow_submit_text_recovery: bool = False,
 ) -> ReactLoopResult | _TurnContinue:
-    memory_stats = None
-    if estimator is not None:
-        compressed, memory_stats = compress_if_needed(
-            messages,
-            max_turns=max_turns,
-            context_limit=context_limit,
-            estimator=estimator,
-            headroom=context_headroom,
-        )
-        messages[:] = compressed
-        if usage_acc is not None and memory_stats is not None:
-            usage_acc.add_memory_stats(memory_stats)
-
     llm_start = time.perf_counter() if timing_acc is not None else None
     with react_llm_span(turn_index=turns_used, message_count=len(messages)) as llm_span:
-        if memory_stats is not None:
-            mark_memory_compression(llm_span, memory_stats)
         response = await llm.ainvoke(messages)
         mark_llm_response(llm_span, response)
     if timing_acc is not None and llm_start is not None:
         timing_acc.add_ms("llm_ms", elapsed_ms(llm_start))
-    if estimator is not None and response.usage and response.usage.prompt_tokens > 0:
-        estimator.calibrate(serialize_for_estimate(messages), response.usage.prompt_tokens)
     if usage_acc is not None:
         usage_acc.add(response.usage)
         enforce_step_token_budget(usage_acc, max_step_tokens)
@@ -515,20 +486,7 @@ async def run_react_loop(
     """
     messages = list(initial_messages)
     tool_results: list[dict[str, Any]] = []
-    compression_on = memory_compression_enabled_from_env()
-    estimator = CalibratedEstimator() if compression_on else None
-    context_limit = context_limit_from_env() if compression_on else None
-    context_headroom = context_headroom_from_env() if compression_on else None
     submit_text_recoveries_left = submit_text_retries_from_env()
-    if compression_on:
-        logger.debug(
-            "ReAct memory compression enabled context_limit=%s headroom=%s",
-            context_limit,
-            context_headroom,
-        )
-    else:
-        logger.debug("ReAct memory compression disabled")
-
     # Soft text-exit recovery may grant one bonus LLM call past max_turns when the
     # prose exit happens on the final scheduled turn (still capped by recoveries_left).
     effective_max_turns = max_turns
@@ -546,9 +504,6 @@ async def run_react_loop(
             max_step_tokens=max_step_tokens,
             turns_used=turns_used,
             max_turns=max_turns,
-            estimator=estimator,
-            context_limit=context_limit,
-            context_headroom=context_headroom,
             allow_submit_text_recovery=submit_text_recoveries_left > 0,
         )
         if isinstance(turn_result, ReactLoopResult):

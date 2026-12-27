@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from common.execution_timing import clamp_nonneg
 from common.llm import ChatMessage, ChatModelPort, ChatResponse, TokenUsage, ToolCall
+from workers.llm.context_overflow import context_overflow_error, is_context_overflow
 from workers.llm.output_schema import closed_schema
 
 if TYPE_CHECKING:
@@ -52,7 +53,9 @@ class SdkChatAdapter(ChatModelPort):
     ) -> ChatResponse:
         try:
             return await self._request(messages, schema)
-        except Exception:
+        except Exception as exc:
+            if is_context_overflow(exc):
+                raise context_overflow_error(exc) from exc
             logger.exception("%s request failed", self.provider_label)
             raise
 

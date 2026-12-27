@@ -33,64 +33,6 @@ class _ScriptedLLM:
 
 
 @pytest.mark.asyncio
-async def test_memory_compression_toggle_skips_compress(monkeypatch):
-    """WARDEN_REACT_MEMORY_COMPRESSION=0 must not call compress_if_needed."""
-    calls: list[int] = []
-
-    def _track(messages, **kwargs):
-        from workers.adapters.react_memory import CompressionStats
-
-        calls.append(len(messages))
-        return list(messages), CompressionStats()
-
-    monkeypatch.setattr("workers.adapters.react_loop.compress_if_needed", _track)
-    monkeypatch.setenv("WARDEN_REACT_MEMORY_COMPRESSION", "0")
-
-    llm = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="_submit",
-                        args={"result": {"ok": True}},
-                        id="1",
-                    )
-                ]
-            )
-        ]
-    )
-    await run_react_loop(
-        llm=llm,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        gateway=gateway_for(),
-        max_turns=5,
-    )
-    assert calls == []
-
-    monkeypatch.setenv("WARDEN_REACT_MEMORY_COMPRESSION", "1")
-    llm2 = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="_submit",
-                        args={"result": {"ok": True}},
-                        id="2",
-                    )
-                ]
-            )
-        ]
-    )
-    await run_react_loop(
-        llm=llm2,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        gateway=gateway_for(),
-        max_turns=5,
-    )
-    assert len(calls) == 1
-
-
-@pytest.mark.asyncio
 async def test_submit_mode_returns_payload_on_submit_call():
     llm = _ScriptedLLM(
         [
@@ -786,3 +728,31 @@ async def test_unreadable_submit_arguments_go_back_to_the_model():
     feedback = next(msg for msg in result.transcript if msg.role == "tool")
     assert "not valid JSON" in feedback.content
     assert feedback.tool_call_id == "1"
+
+
+async def test_transcript_only_grows_across_turns():
+    """Prompt caching needs each request to start with the whole previous one."""
+
+    class _RecordingLLM(_ScriptedLLM):
+        requests: list[list[ChatMessage]] = []
+
+        async def ainvoke(self, messages: list[ChatMessage]) -> ChatResponse:
+            self.requests.append(list(messages))
+            return await super().ainvoke(messages)
+
+    turns = 12
+    unreadable = [
+        ChatResponse(tool_calls=[ToolCall(name="_submit", id=str(n), args_error="bad JSON")])
+        for n in range(turns - 1)
+    ]
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="done")
+    llm = _RecordingLLM([*unreadable, ChatResponse(tool_calls=[submit])])
+    await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=turns,
+    )
+    assert len(llm.requests) == turns
+    for before, after in zip(llm.requests, llm.requests[1:], strict=False):
+        assert after[: len(before)] == before
