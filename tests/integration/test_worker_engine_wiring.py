@@ -733,9 +733,10 @@ async def test_two_step_clean_failure_compensates_via_worker(
     saga = await SagaInstance.get(trace_id=trace_id)
 
     fake_adapter = patch_successful_run_step(mocker)
-    fake_adapter.run_compensation = AsyncMock(
-        return_value=MagicMock(output={"refund_id": "rf-1", "data": {"status": "voided"}}),
+    run_compensation = AsyncMock(
+        return_value=MagicMock(output={"refund_id": "rf-1", "data": {"status": "voided"}})
     )
+    mocker.patch("workers.logic.run_compensation_step", run_compensation)
 
     do0 = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
     assert do0 is not None
@@ -1053,9 +1054,10 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     saga = await SagaInstance.get(trace_id=trace_id)
 
     fake_adapter = patch_successful_run_step(mocker)
-    fake_adapter.run_compensation = AsyncMock(
-        return_value=MagicMock(output={"refund_id": "rf-dirty", "data": {"status": "voided"}}),
+    run_compensation = AsyncMock(
+        return_value=MagicMock(output={"refund_id": "rf-dirty", "data": {"status": "voided"}})
     )
+    mocker.patch("workers.logic.run_compensation_step", run_compensation)
 
     do0 = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
     assert do0 is not None
@@ -1112,4 +1114,4 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     assert undo0.status == StepStatus.COMPENSATED
     assert saga.status == SagaStatus.COMPENSATED
     assert await latest_outbox(trace_id, "SAGA_COMPENSATED") is not None
-    assert fake_adapter.run_compensation.await_count == 2
+    assert run_compensation.await_count == 2

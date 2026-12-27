@@ -1,12 +1,14 @@
 """
-Port and DTOs for agent adapters. No LangChain, MCP, or ADK imports.
+Port and DTOs for agent adapters. No LangChain or MCP imports.
+
+An adapter runs reason steps only. Commit and compensation steps call one tool with no
+agent involved, so the worker makes those calls itself (``workers.tool_steps``).
 
 Adapter contract (any run_step implementation must satisfy):
-- Allowlist: every tool name that appears in the execution state (e.g. in tool_calls)
-  must be in the step's allowed tools (from tool_specs) or the designated submit tool
-  (e.g. _submit). Reject with ExecutionStepError (disallowed_tools, allowed_tools) otherwise.
-- Final output: reason steps emit ``{ \"data\": <business dict>, \"facts\": <dict>? }`` when
-  tool-facts extractors are configured; commit steps emit ``{ \"data\": <MCP JSON> }`` only.
+- Tools: reach MCP only through ``workers.gateway.ToolGateway``. It enforces the allowlist,
+  ``tools.bind``, tool schemas, and hooks; an MCP session opened elsewhere is ungoverned.
+- Final output: ``{ \"data\": <business dict>, \"facts\": <dict>? }``, with ``facts`` when
+  tool-facts extractors are configured.
   Reason-step reasoning audit
   is recorded via ``AdapterHooks.after_reason_step`` at the adapter boundary, not on ``StepResult``.
 - output_schema: validates the **inner** business object (the ``data`` value), enforced by the
@@ -37,7 +39,7 @@ class StepResult(BaseModel):
 
 
 class CompensationResult(BaseModel):
-    """Result of run_compensation: output payload from the compensation flow."""
+    """Result of a compensation step."""
 
     output: dict[str, Any] = Field(default_factory=dict)
 
@@ -45,7 +47,7 @@ class CompensationResult(BaseModel):
 
 
 class ExecutionStepError(Exception):
-    """Raised by adapters when run_step or run_compensation fails; handler uses it for STEP_FAILED."""
+    """A step failed for a known reason; ``error_details`` is reported to the engine."""
 
     def __init__(
         self, message: str, tool: str | None = None, error_details: dict[str, Any] | None = None
@@ -57,8 +59,7 @@ class ExecutionStepError(Exception):
 
 class AgentAdapterPort(ABC):
     """
-    Port for agent adapters: reason steps (LLM + tools), commit steps (one MCP call),
-    and compensation (one deterministic MCP undo). Tool invocations go through governance.
+    Port for agent adapters: run a reason step (LLM + tools) to a structured result.
     """
 
     @abstractmethod
@@ -80,7 +81,7 @@ class AgentAdapterPort(ABC):
         agent_adapter: AgentAdapterMode = "react",
         tool_bind_keys: list[str] | None = None,
     ) -> StepResult:
-        """Run agentic loop: LLM with tools, execute tool_calls through governance, repeat until done.
+        """Run agentic loop: LLM with tools, execute tool calls through the gateway, repeat until done.
 
         Implements the adapter contract: allowlist on every tool name in state, final output
         via submit tool or fallback, output_schema validation when set, tool failure detection.
@@ -89,7 +90,7 @@ class AgentAdapterPort(ABC):
             system_prompt: System prompt for the model.
             prompt_template: User prompt template (e.g. Jinja); filled with arguments.
             arguments: Resolved arguments for the template.
-            tool_specs: List of tool dicts (name, optional strict_schema/output_schema); used as allowlist.
+            tool_specs: List of tool dicts (name, optional output_schema); used as allowlist.
             resource_specs: Optional list of resource dicts (uri, optional metadata).
             context: Optional extra context (e.g. headers).
             output_schema: Optional step-level JSON Schema for final output; adapter validates payload when set.
@@ -103,66 +104,6 @@ class AgentAdapterPort(ABC):
         Returns:
 
         Raises:
-            ExecutionStepError: When a tool call fails or governance rejects (e.g. tool not in allowlist).
-        """
-        ...
-
-    @abstractmethod
-    async def run_commit(
-        self,
-        *,
-        arguments: dict[str, Any],
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec] | None = None,
-        context: dict[str, Any] | None = None,
-        output_schema: dict[str, Any] | None = None,
-    ) -> StepResult:
-        """Run a commit step: invoke exactly one governed MCP tool with arguments (no LLM).
-
-        Args:
-            arguments: Resolved kwargs for the single allowed tool.
-            tool_specs: Exactly one tool dict (name, optional strict_schema/output_schema).
-            resource_specs: Optional list of resource dicts (uri, optional metadata).
-            context: Optional extra context (e.g. headers for MCP).
-            output_schema: Optional step-level JSON Schema for the returned output dict.
-
-        Returns:
-            StepResult with output dict (adapter-defined shape, e.g. tool name + result).
-
-        Raises:
-            ExecutionStepError: When tool_specs is not exactly one tool, tool fails, or validation fails.
-        """
-        ...
-
-    @abstractmethod
-    async def run_compensation(
-        self,
-        *,
-        original_input: dict[str, Any],
-        step_output: dict[str, Any] | None,
-        failure_reason: dict[str, Any] | None,
-        context_snapshot: dict[str, Any],
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec] | None = None,
-        context: dict[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> CompensationResult:
-        """Run single-tool compensation (undo): one deterministic MCP invoke.
-
-        Args:
-            original_input: Resolved compensation ``with`` arguments for the undo tool.
-            step_output: Output from the step being compensated (or None).
-            failure_reason: Error details that triggered compensation.
-            context_snapshot: Saga context at time of compensation.
-            tool_specs: Must contain exactly one tool (same contract as commit).
-            resource_specs: Optional resource allowlist for compensation.
-            context: Optional extra context (e.g. headers).
-            idempotency_key: Command idempotency key injected into undo tool arguments.
-
-        Returns:
-            CompensationResult with output payload.
-
-        Raises:
-            ExecutionStepError: When tool_specs is not exactly one tool, or the tool fails.
+            ExecutionStepError: When a tool call fails or the gateway refuses it (e.g. tool not in allowlist).
         """
         ...

@@ -10,7 +10,7 @@ def test_union_collapses_raw_and_sanitized_names():
         extras=[
             {
                 "name": "github_get_issue",
-                "strict_schema": {"type": "object"},
+                "output_schema": {"type": "object"},
             }
         ],
         skill_tool_names=["github.get_issue", "list_issues"],
@@ -19,7 +19,7 @@ def test_union_collapses_raw_and_sanitized_names():
     assert names.count("github_get_issue") == 1 or names.count("github.get_issue") == 1
     assert len(effective) == 2
     get_issue = next(s for s in effective if "get_issue" in s["name"].replace(".", "_"))
-    assert get_issue.get("strict_schema") == {"type": "object"}
+    assert get_issue.get("output_schema") == {"type": "object"}
     assert any(s["name"] == "list_issues" for s in effective)
 
 

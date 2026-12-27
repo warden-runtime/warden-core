@@ -3,15 +3,15 @@ Anthropic chat model adapter implementing the common ChatModelPort.
 """
 
 import logging
-from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from collections.abc import Sequence
+from typing import Any
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolProtocol
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
-from langchain_core.tools import BaseTool
 from workers.llm.message_content import aimessage_to_chat_response, chat_message_to_langchain
 from workers.llm.structured import SchemaBoundChatModel
+from workers.llm.tool_schema import anthropic_tool
 
 logger = logging.getLogger(__name__)
 
@@ -19,28 +19,12 @@ logger = logging.getLogger(__name__)
 _CACHE_CONTROL: dict[str, str] = {"type": "ephemeral", "ttl": "5m"}
 
 
-def _tag_last_tool_for_cache(tools: Sequence[Any]) -> list[Any]:
-    """Attach cache_control to the last tool so the whole tools block is cacheable.
-
-    Supports LangChain ``BaseTool`` (via ``extras``) and raw Anthropic/OpenAI-style
-    tool dicts (top-level ``cache_control``). Other shapes are left unchanged.
-    """
-    if not tools:
-        return list(tools)
-
-    tagged = list(tools)
-    last = tagged[-1]
-
-    if isinstance(last, BaseTool):
-        new_extras = {**(last.extras or {}), "cache_control": dict(_CACHE_CONTROL)}
-        tagged[-1] = last.model_copy(update={"extras": new_extras})
-        return tagged
-
-    if isinstance(last, Mapping):
-        tagged[-1] = {**dict(last), "cache_control": dict(_CACHE_CONTROL)}
-        return tagged
-
-    return tagged
+def _anthropic_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
+    """Convert tools, with cache_control on the last so the whole block is cacheable."""
+    converted = [anthropic_tool(tool) for tool in tools]
+    if converted:
+        converted[-1]["cache_control"] = dict(_CACHE_CONTROL)
+    return converted
 
 
 def _system_message_with_cache_control(msg: SystemMessage) -> SystemMessage | None:
@@ -138,21 +122,20 @@ class AnthropicChatAdapter(ChatModelPort):
         """Return the underlying LangChain chat model (legacy agent integration)."""
         return self._llm
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> "AnthropicChatAdapter":
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> "AnthropicChatAdapter":
         """
         Return a new adapter that uses the given tools when ainvoke is called.
 
-        Tags the last ``BaseTool`` or tool dict with ``cache_control`` so Anthropic
-        can cache the contiguous tools block across turns.
+        Tags the last tool with ``cache_control`` so Anthropic can cache the contiguous
+        tools block across turns.
 
         Args:
-            tools: Tools the model may call (e.g. LangChain StructuredTool list).
+            tools: Tools the model may call (names, descriptions, JSON Schemas).
 
         Returns:
             New AnthropicChatAdapter wrapping the bound model.
         """
-        tagged_tools = _tag_last_tool_for_cache(cast("Sequence[Any]", tools))
-        bound = self._llm.bind_tools(cast("Any", tagged_tools))
+        bound = self._llm.bind_tools(_anthropic_tools(tools))
         llm_temperature = self._llm.temperature
         return AnthropicChatAdapter(
             model_name=self._llm.model or "",

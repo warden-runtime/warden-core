@@ -4,7 +4,6 @@ Native ReAct loop on ChatModelPort: tool rounds and _submit completion.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import time
@@ -13,10 +12,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-
     from common.execution_timing import WorkerTimingAccumulator
     from common.execution_usage import WorkerUsageAccumulator
+    from workers.gateway import ToolGateway
 
 from common.agent_adapter import ExecutionStepError
 from common.error_details import build_step_error_details
@@ -29,7 +27,6 @@ from common.tool_failure import (
     tool_invoke_exception_is_infrastructure,
 )
 from common.utils import (
-    coerce_llm_json_from_schema,
     format_exception_chain,
     tool_call_args_to_dict,
     unwrap_execution_step_error,
@@ -50,11 +47,11 @@ from workers.adapters.react_otel import (
     react_llm_span,
     react_tool_span,
 )
-from workers.tools import get_warden_tool_input_schema, get_warden_tool_mcp_name
+from workers.gateway import ToolArgumentsRejected, tool_not_allowed_error
+from workers.gateway.gateway import SUBMIT_TOOL_NAME
 
 logger = logging.getLogger(__name__)
 _transcript_logger = logging.getLogger("warden.react.transcript")
-SUBMIT_TOOL_NAME = "_submit"
 _DEFAULT_PREVIEW_LEN = 500
 _TOOL_ERROR_PREVIEW_LEN = 500
 _MAX_LAST_TOOL_ERRORS = 5
@@ -125,33 +122,6 @@ def _submit_payload_from_call(tool_call: ToolCall) -> dict[str, Any]:
     return args if isinstance(args, dict) else {}
 
 
-def _check_allowlist_tool_name(
-    name: str,
-    allowed_tool_names: Sequence[str],
-    *,
-    allow_submit: bool,
-) -> None:
-    allowed = set(allowed_tool_names)
-    if allow_submit:
-        allowed.add(SUBMIT_TOOL_NAME)
-    if name and name not in allowed:
-        msg_text = (
-            f"Tool {name!r} not in allowlist. Allowed: {', '.join(sorted(allowed)) or '(none)'}."
-        )
-        logger.error("Step (governance): %s", msg_text)
-        raise ExecutionStepError(
-            msg_text,
-            tool=name,
-            error_details=build_step_error_details(
-                code="TOOL_NOT_ALLOWED",
-                message=msg_text,
-                tool=name,
-                disallowed_tools=[name],
-                allowed_tools=sorted(allowed),
-            ),
-        )
-
-
 def _log_transcript(
     messages: list[ChatMessage],
     *,
@@ -195,101 +165,31 @@ def _log_react_summary(
     )
 
 
-def _tool_not_found_result(*, tool_name: str, strict_errors: bool) -> str:
-    output = f"Error: Tool {tool_name} not found."
-    if strict_errors:
-        raise ExecutionStepError(
-            output,
-            tool=tool_name,
-            error_details=build_step_error_details(
-                code="TOOL_NOT_FOUND",
-                message=output,
-                tool=tool_name,
-            ),
-        )
-    return output
-
-
-def _resolve_mcp_tool_args(
-    *,
-    tool_call: ToolCall,
-    selected: Any,
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
-) -> dict[str, Any]:
-    llm_args = tool_call_args_to_dict(tool_call.args)
-    schema = get_warden_tool_input_schema(selected)
-    resolved = (
-        merge_tool_args(llm_args, merge_context, schema)
-        if merge_tool_args is not None
-        else llm_args
-    )
-    if schema:
-        return coerce_llm_json_from_schema(resolved, schema)
-    return resolved
-
-
-async def _call_mcp_tool(selected: Any, resolved: dict[str, Any]) -> str:
-    """Invoke a LangChain/MCP tool, preserving args omitted from LLM args_schema.
-
-    Prefer the raw coroutine so saga-wins / bind overlays survive when the
-    LLM-facing ``args_schema`` omits bound keys (``ainvoke`` would drop them).
-    Fall back to ``ainvoke`` for test doubles / tools without a real coroutine.
-    """
-    coro = getattr(selected, "coroutine", None)
-    if callable(coro):
-        maybe = coro(**resolved)
-        if inspect.isawaitable(maybe):
-            return str(await maybe)
-    return str(await selected.ainvoke(resolved))
-
-
-async def _invoke_mcp_tool(
-    *,
-    tool_call: ToolCall,
-    mcp_tools: Sequence[Any],
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
-    strict_errors: bool,
-) -> str:
-    selected = next((t for t in mcp_tools if t.name == tool_call.name), None)
-    if selected is None:
-        return _tool_not_found_result(tool_name=tool_call.name, strict_errors=strict_errors)
-
-    resolved = _resolve_mcp_tool_args(
-        tool_call=tool_call,
-        selected=selected,
-        merge_tool_args=merge_tool_args,
-        merge_context=merge_context,
-    )
+async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[str, bool]:
+    """Return the text for the model, and whether the call was rejected before running."""
     try:
-        return await _call_mcp_tool(selected, resolved)
+        result = await gateway.call(tool_call.name, tool_call_args_to_dict(tool_call.args))
+    except ToolArgumentsRejected as exc:
+        logger.warning("Rejected tool arguments fed back to the model: %s", exc)
+        return f"Error: {exc}. The tool was not called; fix the arguments and retry.", True
     except ExecutionStepError:
         raise
-    except Exception as e:
-        return _tool_invoke_exception_result(
-            tool_call=tool_call, exc=e, strict_errors=strict_errors
-        )
+    except Exception as exc:
+        return _tool_invoke_exception_result(tool_call=tool_call, exc=exc), False
+    return result.text, False
 
 
 def _tool_invoke_exception_result(
     *,
     tool_call: ToolCall,
     exc: Exception,
-    strict_errors: bool,
 ) -> str:
     nested = unwrap_execution_step_error(exc)
     if nested is not None:
         raise nested from exc
     detail = format_exception_chain(exc)
     logger.exception("Tool %s failed: %s", tool_call.name, exc)
-    if strict_errors and tool_invoke_exception_is_infrastructure(exc):
+    if tool_invoke_exception_is_infrastructure(exc):
         raise ExecutionStepError(
             detail,
             tool=tool_call.name,
@@ -302,17 +202,12 @@ def _tool_invoke_exception_result(
     return format_tool_invoke_exception(exc)
 
 
-def _handle_tool_output_content(
-    content: str,
-    *,
-    tool_name: str,
-    strict_errors: bool,
-) -> None:
+def _fail_on_hard_tool_error(content: str, *, tool_name: str) -> None:
     if not state_utils.tool_output_indicates_failure(content):
         return
     # Recoverable mismatches (e.g. search_replace old_text not found): feed the tool
     # result into the transcript so the model can re-read and retry. Hard failures
-    # (MCP transport, invalid args) still abort the step in submit mode.
+    # (MCP transport) still abort the step.
     if state_utils.tool_output_is_recoverable(content):
         logger.warning(
             "Recoverable tool error fed to ReAct transcript (%s): %s",
@@ -321,26 +216,17 @@ def _handle_tool_output_content(
         )
         return
     logger.error("Tool returned error output in state: %s", content[:500])
-    if strict_errors:
-        message = content[:1000]
-        raise ExecutionStepError(
-            message,
+    message = content[:1000]
+    raise ExecutionStepError(
+        message,
+        tool=tool_name or None,
+        error_details=build_step_error_details(
+            code="TOOL_OUTPUT_ERROR",
+            message=message,
             tool=tool_name or None,
-            error_details=build_step_error_details(
-                code="TOOL_OUTPUT_ERROR",
-                message=message,
-                tool=tool_name or None,
-                error=content[:2000],
-            ),
-        )
-
-
-def _mcp_fact_tool_name(tool_call: ToolCall, mcp_tools: Sequence[Any]) -> str:
-    """Original MCP id for facts/tool_results; fall back to the LLM wire name."""
-    selected = next((t for t in mcp_tools if t.name == tool_call.name), None)
-    if selected is None:
-        return tool_call.name
-    return get_warden_tool_mcp_name(selected) or tool_call.name
+            error=content[:2000],
+        ),
+    )
 
 
 def _append_tool_role_message(
@@ -375,108 +261,39 @@ def _record_submit_must_be_alone(
     )
 
 
-async def _run_one_mcp_tool_call(
+async def _run_one_tool_call(
     *,
     tool_call: ToolCall,
     messages: list[ChatMessage],
-    mcp_tools: Sequence[Any],
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
+    gateway: ToolGateway,
     tool_results: list[dict[str, Any]],
-    strict_errors: bool,
     timing_acc: WorkerTimingAccumulator | None,
     turn_index: int,
 ) -> None:
     tool_start = time.perf_counter() if timing_acc is not None else None
     with react_tool_span(tool_call=tool_call, turn_index=turn_index) as tool_span:
-        output = await _invoke_mcp_tool(
-            tool_call=tool_call,
-            mcp_tools=mcp_tools,
-            merge_tool_args=merge_tool_args,
-            merge_context=merge_context,
-            strict_errors=strict_errors,
-        )
+        output, rejected = await _call_tool(tool_call, gateway)
         mark_tool_output(tool_span, output)
     if timing_acc is not None and tool_start is not None:
         timing_acc.add_ms("tool_ms", elapsed_ms(tool_start))
-    _handle_tool_output_content(
-        output,
-        tool_name=tool_call.name,
-        strict_errors=strict_errors,
-    )
-    # Soft mismatches / apply_patch rejects: keep raw for classification above; annotate
-    # the transcript copy so the model gets a one-line recovery hint.
-    recorded = annotate_recoverable_tool_output(output)
-    tool_results.append(
-        {
-            "tool": _mcp_fact_tool_name(tool_call, mcp_tools),
-            "result": recorded,
-        },
-    )
-    _append_tool_role_message(
-        messages,
-        tool_call=tool_call,
-        content=recorded,
-    )
-
-
-async def _execute_tool_batch(
-    *,
-    tool_calls: list[ToolCall],
-    messages: list[ChatMessage],
-    mcp_tools: Sequence[Any],
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
-    tool_results: list[dict[str, Any]],
-    allow_submit: bool,
-    strict_errors: bool,
-    timing_acc: WorkerTimingAccumulator | None,
-    turn_index: int,
-) -> None:
-    """Run one assistant tool batch; reject mixed ``_submit`` calls, execute the rest."""
-    if allow_submit and any(tc.name == SUBMIT_TOOL_NAME for tc in tool_calls):
-        logger.warning(
-            "ReAct mixed _submit batch deferred (%d tool call(s)); executing non-submit tools",
-            len(tool_calls),
-        )
-    for tool_call in tool_calls:
-        if allow_submit and tool_call.name == SUBMIT_TOOL_NAME:
-            _record_submit_must_be_alone(
-                messages=messages,
-                tool_call=tool_call,
-                tool_results=tool_results,
-            )
-            continue
-        await _run_one_mcp_tool_call(
-            tool_call=tool_call,
-            messages=messages,
-            mcp_tools=mcp_tools,
-            merge_tool_args=merge_tool_args,
-            merge_context=merge_context,
-            tool_results=tool_results,
-            strict_errors=strict_errors,
-            timing_acc=timing_acc,
-            turn_index=turn_index,
-        )
+    entry: dict[str, Any] = {"tool": gateway.tool_id(tool_call.name)}
+    if rejected:
+        recorded = output
+        entry["rejected"] = True
+    else:
+        _fail_on_hard_tool_error(output, tool_name=tool_call.name)
+        # Soft mismatches / apply_patch rejects: keep raw for classification above; annotate
+        # the transcript copy so the model gets a one-line recovery hint.
+        recorded = annotate_recoverable_tool_output(output)
+    tool_results.append({**entry, "result": recorded})
+    _append_tool_role_message(messages, tool_call=tool_call, content=recorded)
 
 
 async def _process_tool_calls(
     *,
     response: ChatResponse,
     messages: list[ChatMessage],
-    mcp_tools: Sequence[Any],
-    allowed_tool_names: Sequence[str],
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
+    gateway: ToolGateway,
     tool_results: list[dict[str, Any]],
     timing_acc: WorkerTimingAccumulator | None = None,
     turn_index: int = 0,
@@ -495,26 +312,29 @@ async def _process_tool_calls(
             tool_calls=tool_calls,
         )
     )
+    # The gateway checks each call too; checking the batch first means a turn that names a
+    # disallowed tool fails before any of its other calls have side effects.
+    allowed = {SUBMIT_TOOL_NAME, *(tool.name for tool in gateway.tools)}
     for tool_call in tool_calls:
-        _check_allowlist_tool_name(
-            tool_call.name,
-            allowed_tool_names,
-            allow_submit=True,
-        )
+        if tool_call.name not in allowed:
+            raise tool_not_allowed_error(tool_call.name, allowed)
     if len(tool_calls) == 1 and tool_calls[0].name == SUBMIT_TOOL_NAME:
         return _submit_payload_from_call(tool_calls[0])
-    await _execute_tool_batch(
-        tool_calls=tool_calls,
-        messages=messages,
-        mcp_tools=mcp_tools,
-        merge_tool_args=merge_tool_args,
-        merge_context=merge_context,
-        tool_results=tool_results,
-        allow_submit=True,
-        strict_errors=True,
-        timing_acc=timing_acc,
-        turn_index=turn_index,
-    )
+    for tool_call in tool_calls:
+        if tool_call.name == SUBMIT_TOOL_NAME:
+            logger.warning("ReAct _submit deferred: it shared a turn with other tool calls")
+            _record_submit_must_be_alone(
+                messages=messages, tool_call=tool_call, tool_results=tool_results
+            )
+            continue
+        await _run_one_tool_call(
+            tool_call=tool_call,
+            messages=messages,
+            gateway=gateway,
+            tool_results=tool_results,
+            timing_acc=timing_acc,
+            turn_index=turn_index,
+        )
     return None
 
 
@@ -569,13 +389,7 @@ async def _react_loop_turn(
     *,
     llm: ChatModelPort,
     messages: list[ChatMessage],
-    mcp_tools: Sequence[Any],
-    allowed_tool_names: Sequence[str],
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None,
-    merge_context: dict[str, Any],
+    gateway: ToolGateway,
     tool_results: list[dict[str, Any]],
     log_preview_len: int | None,
     timing_acc: WorkerTimingAccumulator | None,
@@ -618,10 +432,7 @@ async def _react_loop_turn(
         submit_payload = await _process_tool_calls(
             response=response,
             messages=messages,
-            mcp_tools=mcp_tools,
-            allowed_tool_names=allowed_tool_names,
-            merge_tool_args=merge_tool_args,
-            merge_context=merge_context,
+            gateway=gateway,
             tool_results=tool_results,
             timing_acc=timing_acc,
             turn_index=turns_used,
@@ -662,14 +473,8 @@ async def run_react_loop(
     *,
     llm: ChatModelPort,
     initial_messages: list[ChatMessage],
-    mcp_tools: Sequence[Any],
-    allowed_tool_names: Sequence[str],
+    gateway: ToolGateway,
     max_turns: int,
-    merge_tool_args: Callable[
-        [dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]
-    ]
-    | None = None,
-    merge_context: dict[str, Any] | None = None,
     log_preview_len: int | None = None,
     timing_acc: WorkerTimingAccumulator | None = None,
     usage_acc: WorkerUsageAccumulator | None = None,
@@ -681,13 +486,9 @@ async def run_react_loop(
     Args:
         llm: Chat model (typically with tools bound via bind_tools).
         initial_messages: Starting transcript (system + human).
-        mcp_tools: MCP StructuredTool instances (not including virtual _submit).
-        allowed_tool_names: Names from step tool_specs (excludes _submit).
+        gateway: The step's tools; every call except ``_submit`` goes through it.
         max_turns: Maximum LLM invocations (text-exit soft retry may add at most
             ``WARDEN_REACT_SUBMIT_TEXT_RETRIES`` bonus call(s) when prose exit hits the last turn).
-        merge_tool_args: Optional merger ``(llm_args, merge_context, input_schema) -> args``
-            applied before schema coercion (e.g. saga-wins ``tools.bind`` overlay).
-        merge_context: Second argument to merge_tool_args (e.g. bound ``with`` values).
         log_preview_len: Optional transcript log truncation override (from injection context);
             ``0`` disables truncation. Falls back to ``WARDEN_REACT_LOG_PREVIEW_LEN``.
         timing_acc: Optional worker timing accumulator (``llm_ms`` / ``tool_ms``).
@@ -702,7 +503,6 @@ async def run_react_loop(
     """
     messages = list(initial_messages)
     tool_results: list[dict[str, Any]] = []
-    ctx = merge_context if merge_context is not None else {}
     compression_on = memory_compression_enabled_from_env()
     estimator = CalibratedEstimator() if compression_on else None
     context_limit = context_limit_from_env() if compression_on else None
@@ -726,10 +526,7 @@ async def run_react_loop(
         turn_result = await _react_loop_turn(
             llm=llm,
             messages=messages,
-            mcp_tools=mcp_tools,
-            allowed_tool_names=allowed_tool_names,
-            merge_tool_args=merge_tool_args,
-            merge_context=ctx,
+            gateway=gateway,
             tool_results=tool_results,
             log_preview_len=log_preview_len,
             timing_acc=timing_acc,

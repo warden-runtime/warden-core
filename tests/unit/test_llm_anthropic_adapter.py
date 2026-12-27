@@ -3,9 +3,8 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from common.llm import ChatMessage, ChatResponse
+from common.llm import ChatMessage, ChatResponse, ToolDefinition
 from langchain_core.messages import AIMessage, SystemMessage
-from langchain_core.tools import StructuredTool
 from workers.adapters.simple_schema import FALLBACK_SIMPLE_OUTPUT_SCHEMA
 from workers.llm.anthropic import _CACHE_CONTROL, AnthropicChatAdapter
 from workers.llm.structured import SchemaBoundChatModel, invoke_structured_output
@@ -157,63 +156,13 @@ def test_bind_tools_returns_new_adapter(adapter, mock_llm):
     mock_llm.bind_tools.assert_called_once()
 
 
-def test_bind_tools_tags_last_base_tool_extras(adapter, mock_llm):
-    """Last BaseTool gets extras.cache_control; earlier tools stay unchanged."""
-    first = StructuredTool.from_function(
-        func=lambda: "a",
-        name="first",
-        description="first tool",
-    )
-    last = StructuredTool.from_function(
-        func=lambda: "b",
-        name="last",
-        description="last tool",
-    )
+def test_bind_tools_tags_only_the_last_tool_for_cache(adapter, mock_llm):
     mock_llm.bind_tools = MagicMock(return_value=MagicMock())
-
-    adapter.bind_tools([first, last])
-
-    passed = mock_llm.bind_tools.call_args[0][0]
-    assert passed[0] is first
-    assert passed[0].extras in (None, {})
-    assert passed[1] is not last
-    assert passed[1].extras == {"cache_control": _CACHE_CONTROL}
-
-
-def test_bind_tools_tags_last_tool_dict(adapter, mock_llm):
-    """Last raw tool dict gets top-level cache_control."""
-    first = {
-        "name": "lookup",
-        "description": "Lookup",
-        "input_schema": {"type": "object", "properties": {}},
-    }
-    last = {
-        "name": "submit",
-        "description": "Submit",
-        "input_schema": {"type": "object", "properties": {}},
-    }
-    mock_llm.bind_tools = MagicMock(return_value=MagicMock())
-
-    adapter.bind_tools([first, last])
-
-    passed = mock_llm.bind_tools.call_args[0][0]
-    assert passed[0] == first
-    assert "cache_control" not in passed[0]
-    assert passed[1]["cache_control"] == _CACHE_CONTROL
-    assert passed[1]["name"] == "submit"
-    assert "cache_control" not in last
-
-
-def test_bind_tools_leaves_unknown_last_tool_unchanged(adapter, mock_llm):
-    """Non-BaseTool, non-dict last tools are passed through without error."""
-    mock_tool = MagicMock()
-    mock_tool.name = "opaque"
-    mock_llm.bind_tools = MagicMock(return_value=MagicMock())
-
-    adapter.bind_tools([mock_tool])
-
-    passed = mock_llm.bind_tools.call_args[0][0]
-    assert passed[0] is mock_tool
+    adapter.bind_tools([ToolDefinition(name="first"), ToolDefinition(name="last")])
+    first, last = mock_llm.bind_tools.call_args[0][0]
+    assert (first["name"], last["name"]) == ("first", "last")
+    assert "cache_control" not in first
+    assert last["cache_control"] == _CACHE_CONTROL
 
 
 def test_bind_json_schema_returns_schema_bound_wrapper(adapter):

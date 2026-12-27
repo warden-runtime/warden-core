@@ -315,14 +315,16 @@ Skill body v2 EDITED
         )
         skill_path.unlink()
 
-        from workers.adapters.langchain import _resolve_skills_for_step
+        from workers.gateway.skills import resolve_skills_for_step
 
-        _, index = _resolve_skills_for_step(
+        _, documents = resolve_skills_for_step(
             skill_specs=[{"name": "triage"}],
             extras=[],
             skills_definition=skills_definition,
         )
-        assert index == [{"name": "triage", "description": "Classify."}]
+        assert documents == [
+            {"name": "triage", "description": "Classify.", "body": "Skill body v1\n"}
+        ]
         assert skills_definition[0]["body"] == "Skill body v1\n"
         assert "EDITED" not in skills_definition[0]["body"]
     finally:

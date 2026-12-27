@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import pytest
 from common.compensation_context import (
     COMPENSATION_METADATA_KEY,
     build_compensation_metadata,
     compensation_parameter_context,
-    fence_tool_arguments,
     forward_tool_idempotency_key,
     is_dirty_forward_step,
 )
@@ -91,17 +89,6 @@ def test_compensation_parameter_context_empty_output_layer_on_dirty_step():
     )
     assert ctx["steps"]["s1"]["output"] == {"data": {}}
     assert ctx[COMPENSATION_METADATA_KEY]["blind_cleanup"] is True
-
-
-@pytest.mark.parametrize(
-    ("original", "key", "expected"),
-    [
-        ({"a": 1}, "comp-1", {"a": 1, "warden_idempotency_key": "comp-1"}),
-        ({"a": 1}, None, {"a": 1}),
-    ],
-)
-def test_fence_tool_arguments(original, key, expected):
-    assert fence_tool_arguments(original, idempotency_key=key) == expected
 
 
 def test_forward_tool_idempotency_key_stable():

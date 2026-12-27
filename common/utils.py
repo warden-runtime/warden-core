@@ -220,23 +220,6 @@ def peel_simple_nullable_union(field_schema: dict[str, Any]) -> tuple[str, bool]
     return None
 
 
-def resolve_bindable_json_type(field_schema: dict[str, Any]) -> tuple[str, bool]:
-    """Resolve a JSON Schema field to ``(type_token, is_nullable)`` for bind layers.
-
-    Understands ``type`` strings/lists and simple ``anyOf``/``oneOf`` ``[T, null]``.
-    Falls back to ``("string", False)`` when the shape is not bindable.
-    """
-    if "type" in field_schema:
-        token, nullable = _split_nullable_json_type(field_schema.get("type"))
-        if isinstance(token, str):
-            return token, nullable
-        return "string", nullable
-    peeled = peel_simple_nullable_union(field_schema)
-    if peeled is not None:
-        return peeled
-    return "string", False
-
-
 def _schema_type_names(field_schema: dict[str, Any]) -> frozenset[str]:
     if "type" in field_schema:
         raw_type = field_schema["type"]
@@ -440,6 +423,11 @@ def coerce_llm_json_from_schema(
             max_depth=max_depth,
         )
     return _omit_disallowed_nulls(result, input_schema, depth=0, max_depth=max_depth)
+
+
+def omit_disallowed_nulls(data: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop null values where the schema does not allow null; change nothing else."""
+    return _omit_disallowed_nulls(data, schema, depth=0, max_depth=DEFAULT_TOOL_ARG_COERCION_DEPTH)
 
 
 coerce_tool_args_from_schema = coerce_llm_json_from_schema

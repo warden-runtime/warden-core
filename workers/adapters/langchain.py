@@ -1,115 +1,45 @@
 """
-Agent adapter: MCP tools, ChatModelPort, and native ReAct loop (_submit for reason steps).
-Compensation is always a single deterministic MCP call (run_commit).
+Agent adapter: ChatModelPort and the native ReAct loop (_submit for reason steps).
 """
 
 import json
 import logging
-import time
-from contextlib import AsyncExitStack
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 from common.agent_adapter import (
     AgentAdapterMode,
     AgentAdapterPort,
-    CompensationResult,
     ExecutionStepError,
     StepResult,
 )
-from common.compensation_context import (
-    fence_tool_arguments,
-    forward_tool_idempotency_key,
-)
 from common.config import get_settings
 from common.error_details import build_step_error_details
-from common.execution_timing import WorkerTimingAccumulator, elapsed_ms
+from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import WorkerUsageAccumulator
-from common.governance import admit_and_validate, validate_against_schema
-from common.llm import ChatMessage, ToolProtocol
+from common.governance import admit_and_validate
+from common.llm import ChatMessage, ToolDefinition
 from common.models import ProviderSecret
 from common.plugins.context import db_conn_from_injection, execution_scope_from_injection
 from common.plugins.registry import get_registry
 from common.resource_specs import ResourceSpec
 from common.schemas.saga import DEFAULT_MAX_TURNS
 from common.schemas.worker import WorkerBlueprint
-from common.skills import LOAD_SKILL_TOOL_NAME, skills_definition_by_name
 from common.step_facts import StepFactsExtractionError, extract_step_facts
-from common.step_output import business_data_from_step_output, wrap_step_output_data
-from common.tool_arg_bind import bound_arguments_from_step, overlay_bound_tool_arguments
-from common.utils import create_pydantic_model_from_schema
-from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, Field
+from common.step_output import wrap_step_output_data
+from common.tool_arg_bind import bound_arguments_from_step
 from workers.adapters.react_loop import (
-    SUBMIT_TOOL_NAME,
     ReactLoopResult,
     run_react_loop,
 )
 from workers.adapters.simple_schema import resolve_effective_schema
+from workers.gateway import ToolGateway
+from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm import build_llm
 from workers.llm.structured import invoke_structured_output
-from workers.step_context import union_tool_specs_with_skill_tools
-from workers.tools import (
-    build_tools_for_worker,
-    get_warden_tool_mcp_name,
-    tool_matches_allow_name,
-)
 from workers.utils import resolve_step_prompt
 
 logger = logging.getLogger(__name__)
-
-
-def _skill_tool_names_from_doc(doc: dict[str, Any]) -> list[str]:
-    tools_raw = doc.get("allowed_tools") or []
-    if not isinstance(tools_raw, list):
-        return []
-    return [str(t) for t in tools_raw if str(t).strip()]
-
-
-def _require_frozen_skill_doc(
-    *,
-    skill_id: str,
-    by_name: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    doc = by_name.get(skill_id)
-    if doc is None:
-        raise ExecutionStepError(
-            f"Skill {skill_id!r} is not in skills_definition for this step",
-            error_details=build_step_error_details(
-                code="SKILL_NOT_FOUND",
-                message=f"Skill {skill_id!r} missing from start-frozen skills_definition",
-                skill=skill_id,
-            ),
-        )
-    return doc
-
-
-def _resolve_skills_for_step(
-    *,
-    skill_specs: list[dict[str, Any]],
-    extras: list[dict[str, Any]],
-    skills_definition: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Build tool union + allowed_skills index from frozen skill documents."""
-    by_name = skills_definition_by_name(skills_definition)
-    skill_tool_names: list[str] = []
-    index: list[dict[str, str]] = []
-    for spec in skill_specs:
-        if not isinstance(spec, dict):
-            continue
-        skill_id = str(spec.get("name") or "").strip()
-        if not skill_id:
-            continue
-        doc = _require_frozen_skill_doc(skill_id=skill_id, by_name=by_name)
-        skill_tool_names.extend(_skill_tool_names_from_doc(doc))
-        index.append(
-            {
-                "name": str(doc.get("name") or skill_id),
-                "description": str(doc.get("description") or ""),
-            }
-        )
-    effective = union_tool_specs_with_skill_tools(extras=extras, skill_tool_names=skill_tool_names)
-    return effective, index
 
 
 def _timing_acc_from_context(context: dict[str, Any] | None) -> WorkerTimingAccumulator | None:
@@ -148,62 +78,33 @@ def _human_message_content(final_input: Any) -> str:
     return json.dumps(final_input, default=str)
 
 
-def _commit_error_details(
-    *,
-    scope: Any,
-    base: dict[str, Any],
-    tool: str,
-) -> dict[str, Any]:
-    """Attach saga correlation ids for commit failures (ProcessedCommand idempotency is separate)."""
-    details = {**base, "tool": tool}
-    if scope is not None:
-        details["idempotency_key"] = scope.idempotency_key
-        details["saga_trace_id"] = scope.trace_id
-        details["step_span_id"] = scope.step_span_id
-    return details
+_GENERIC_SUBMIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "result": {"type": "object", "description": "Final structured result for the step."}
+    },
+}
 
 
-class _SubmitArgs(BaseModel):
-    """Schema for _submit tool: single result dict (flexible structure)."""
+def _submit_tool(output_schema: dict[str, Any] | None = None) -> ToolDefinition:
+    """The virtual ``_submit`` tool; the ReAct loop handles the call itself.
 
-    result: dict[str, Any] = Field(
-        default_factory=dict, description="Final structured result for the step."
-    )
-
-
-def _build_submit_tool(output_schema: dict[str, Any] | None = None) -> StructuredTool:
-    """Virtual _submit tool for bind_tools schema; execution is handled in react_loop.
-
-    When ``output_schema`` is set, bind its properties as tool args (same Pydantic path as
-    ``simple`` structured output) so the model sees the real shape instead of ``result: dict``.
-    Post-submit ``admit_and_validate`` remains the hard gate.
+    When ``output_schema`` is set the model sees that schema directly, instead of a generic
+    ``result`` object. Post-submit ``admit_and_validate`` remains the hard gate.
     """
-
-    def _submit_impl(**_kwargs: Any) -> str:
-        return "Submitted"
-
-    if output_schema and output_schema.get("properties"):
-        args_schema: type[BaseModel] = create_pydantic_model_from_schema(
-            output_schema, model_name="SubmitStepOutput"
-        )
-        description = (
-            "Call exactly once when the task is complete with the final structured result "
-            "matching the step output schema (required fields and types). "
+    typed = bool(output_schema and output_schema.get("properties"))
+    shape = (
+        "matching the step output schema (required fields and types)"
+        if typed
+        else "(e.g. summary and any required keys)"
+    )
+    return ToolDefinition(
+        name=SUBMIT_TOOL_NAME,
+        description=(
+            f"Call exactly once when the task is complete with the final structured result {shape}. "
             "Must be the only tool call in that turn — never batch with other tools."
-        )
-    else:
-        args_schema = _SubmitArgs
-        description = (
-            "Call exactly once when the task is complete with the final structured result "
-            "(e.g. summary and any required keys). "
-            "Must be the only tool call in that turn — never batch with other tools."
-        )
-
-    return StructuredTool.from_function(
-        func=_submit_impl,
-        name="_submit",
-        description=description,
-        args_schema=args_schema,
+        ),
+        input_schema=output_schema if typed and output_schema else _GENERIC_SUBMIT_SCHEMA,
     )
 
 
@@ -361,8 +262,8 @@ def _reason_step_output_envelope(
 
 class LangChainAdapter(AgentAdapterPort):
     """
-    Agent adapter using MCP tools and ChatModelPort. Tools and MCP sessions are
-    short-lived per call; do not hold connections across commands.
+    Agent adapter using ToolGateway and ChatModelPort. MCP sessions are short-lived
+    per step; do not hold connections across commands.
     """
 
     def __init__(
@@ -568,69 +469,29 @@ class LangChainAdapter(AgentAdapterPort):
                 resource_specs=resources,
             )
 
-        bind_keys = list(tool_bind_keys or [])
-        bound_args = bound_arguments_from_step(arguments, bind_keys)
-
-        effective_tool_specs = list(tool_specs or [])
-        allowed_skills_index: list[dict[str, str]] = []
-        if skills:
-            skills_definition = ctx.get("skills_definition") if isinstance(ctx, dict) else None
-            if not isinstance(skills_definition, list):
-                raise ExecutionStepError(
-                    "Step has skills.allow but injection context has no skills_definition; "
-                    "saga start must freeze skill payloads onto the step row.",
-                    error_details=build_step_error_details(
-                        code="SKILL_NOT_FOUND",
-                        message=(
-                            "Missing start-frozen skills_definition in worker injection context"
-                        ),
-                    ),
-                )
-            effective_tool_specs, allowed_skills_index = _resolve_skills_for_step(
-                skill_specs=skills,
-                extras=effective_tool_specs,
-                skills_definition=skills_definition,
-            )
-
-        spec_names = [name for t in effective_tool_specs if isinstance(name := t.get("name"), str)]
-        for reserved in (SUBMIT_TOOL_NAME, LOAD_SKILL_TOOL_NAME):
-            if reserved in spec_names:
-                raise ExecutionStepError(
-                    f"MCP tool name '{reserved}' is reserved; rename the tool in tool_specs.",
-                    error_details={"code": "reserved_tool_name", "tool": reserved},
-                )
-
         if timing_acc is not None:
             timing_acc.start("adapter_setup")
-        async with AsyncExitStack() as stack:
-            mcp_tools = await build_tools_for_worker(
-                worker_def=self._worker_definition,
-                tool_specs=effective_tool_specs,
-                exit_stack=stack,
-                context=ctx,
-                resource_specs=resources or None,
-                skill_specs=skills or None,
-                omit_arg_keys=bind_keys or None,
-            )
-            allowed_tool_names = [tool.name for tool in mcp_tools]
-            if SUBMIT_TOOL_NAME in allowed_tool_names:
-                raise ExecutionStepError(
-                    "MCP tool name '_submit' is reserved for step completion; rename the tool in tool_specs.",
-                    error_details={"code": "reserved_tool_name", "tool": "_submit"},
-                )
+        async with ToolGateway.open(
+            worker_definition=self._worker_definition,
+            tool_specs=tool_specs or [],
+            resource_specs=resources or None,
+            skill_specs=skills or None,
+            bound_arguments=bound_arguments_from_step(arguments, tool_bind_keys),
+            context=ctx,
+        ) as gateway:
+            allowed_tool_names = [tool.name for tool in gateway.tools]
             template_context: dict[str, Any] = {
                 **arguments,
-                "allowed_tools": allowed_tool_names + [SUBMIT_TOOL_NAME],
+                "allowed_tools": [*allowed_tool_names, SUBMIT_TOOL_NAME],
             }
-            if allowed_skills_index:
-                template_context["allowed_skills"] = allowed_skills_index
+            if gateway.skills:
+                template_context["allowed_skills"] = gateway.skills
             final_input = resolve_step_prompt(
                 prompt_template=prompt_template,
                 template_context=template_context,
             )
             logger.info("Resolved prompt template: %s", final_input)
 
-            bind_tools = mcp_tools + [_build_submit_tool(output_schema)]
             llm = build_llm(
                 provider=self._worker_definition.provider,
                 model_name=self._worker_definition.model_name,
@@ -638,19 +499,13 @@ class LangChainAdapter(AgentAdapterPort):
                 api_key=self._secret.api_key,
                 max_tokens=max_completion_tokens,
             )
-            llm_with_tools = llm.bind_tools(cast("list[ToolProtocol]", bind_tools))
+            llm_with_tools = llm.bind_tools([*gateway.tools, _submit_tool(output_schema)])
             loop_messages = [
                 ChatMessage(role="system", content=system_prompt),
                 ChatMessage(role="human", content=_human_message_content(final_input)),
             ]
             if timing_acc is not None:
                 timing_acc.stop("adapter_setup", bucket="setup_ms")
-
-            merge_tool_args = None
-            merge_context: dict[str, Any] | None = None
-            if bound_args:
-                merge_context = bound_args
-                merge_tool_args = overlay_bound_tool_arguments
 
             max_schema_attempts = _schema_retry_max_attempts()
             remaining_turns = turn_budget
@@ -660,11 +515,8 @@ class LangChainAdapter(AgentAdapterPort):
                     loop_result = await run_react_loop(
                         llm=llm_with_tools,
                         initial_messages=loop_messages,
-                        mcp_tools=mcp_tools,
-                        allowed_tool_names=allowed_tool_names,
+                        gateway=gateway,
                         max_turns=remaining_turns,
-                        merge_tool_args=merge_tool_args,
-                        merge_context=merge_context,
                         log_preview_len=_react_log_preview_len(ctx),
                         timing_acc=timing_acc,
                         usage_acc=usage_acc,
@@ -723,182 +575,3 @@ class LangChainAdapter(AgentAdapterPort):
                 facts_extractors=facts_extractors,
                 validate_payload=_validate_submit_payload,
             )
-
-    async def run_commit(
-        self,
-        *,
-        arguments: dict[str, Any],
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec] | None = None,
-        context: dict[str, Any] | None = None,
-        output_schema: dict[str, Any] | None = None,
-    ) -> StepResult:
-        ctx = context or self._context
-        timing_acc = _timing_acc_from_context(ctx)
-        if len(tool_specs) != 1:
-            raise ExecutionStepError(
-                f"run_commit requires exactly one tool; got {len(tool_specs)}",
-                error_details={"code": "commit_tool_count", "got": len(tool_specs)},
-            )
-        tool_name = (tool_specs[0].get("name") or "").strip()
-        if timing_acc is not None:
-            timing_acc.start("commit_setup")
-        async with AsyncExitStack() as stack:
-            tools = await build_tools_for_worker(
-                worker_def=self._worker_definition,
-                tool_specs=tool_specs,
-                exit_stack=stack,
-                context=ctx,
-                resource_specs=resource_specs or None,
-            )
-            commit_tools = [tool for tool in tools if tool_matches_allow_name(tool, tool_name)]
-            if len(commit_tools) != 1:
-                raise ExecutionStepError(
-                    "Commit step could not load exactly one MCP tool",
-                    error_details={
-                        "code": "commit_tool_load",
-                        "loaded": len(commit_tools),
-                        "allow": [tool_name],
-                    },
-                )
-            tool = commit_tools[0]
-            mcp_tool_name = get_warden_tool_mcp_name(tool) or tool.name
-            clean_args = {k: v for k, v in arguments.items() if v is not None}
-            if timing_acc is not None:
-                timing_acc.stop("commit_setup", bucket="setup_ms")
-            scope = execution_scope_from_injection(ctx)
-            if scope is not None and scope.trace_id and scope.step_span_id:
-                # Stable tool key (ledger span). Compensation already fences its own
-                # key before calling run_commit; fence_tool_arguments will not overwrite.
-                clean_args = fence_tool_arguments(
-                    clean_args,
-                    idempotency_key=forward_tool_idempotency_key(
-                        trace_id=scope.trace_id,
-                        span_id=scope.step_span_id,
-                    ),
-                )
-            if scope is not None:
-                logger.info(
-                    "run_commit invoking %s (namespace=%s trace=%s step=%s idempotency_key=%s)",
-                    mcp_tool_name,
-                    scope.namespace,
-                    scope.trace_id,
-                    scope.step_span_id,
-                    scope.idempotency_key,
-                )
-            try:
-                tool_start = time.perf_counter() if timing_acc is not None else None
-                result_text = await tool.ainvoke(clean_args)
-                if timing_acc is not None and tool_start is not None:
-                    timing_acc.add_ms("tool_ms", elapsed_ms(tool_start))
-            except Exception as e:
-                logger.exception("run_commit tool %s failed: %s", mcp_tool_name, e)
-                raise ExecutionStepError(
-                    str(e),
-                    tool=mcp_tool_name,
-                    error_details=_commit_error_details(
-                        scope=scope,
-                        base={"error": str(e)},
-                        tool=mcp_tool_name,
-                    ),
-                ) from e
-            tool_name = mcp_tool_name
-
-        if isinstance(result_text, str):
-            try:
-                result_parsed = json.loads(result_text)
-            except json.JSONDecodeError:
-                result_parsed = result_text
-        else:
-            result_parsed = result_text
-
-        if not isinstance(result_parsed, dict):
-            raise ExecutionStepError(
-                "Commit tool must return a JSON object for output.data",
-                error_details={"code": "commit_output_not_object", "tool": tool_name},
-            )
-
-        if output_schema:
-            try:
-                validate_against_schema(result_parsed, output_schema, "commit step output (data)")
-            except Exception as e:
-                logger.exception("Commit output schema validation failed: %s", e)
-                raise ExecutionStepError(
-                    str(e),
-                    error_details={"error": str(e), "validation": "output_schema"},
-                ) from e
-
-        return StepResult(output=wrap_step_output_data(result_parsed))
-
-    async def _run_single_tool_compensation(
-        self,
-        *,
-        fenced_input: dict[str, Any],
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec] | None,
-        context: dict[str, Any] | None,
-        output_schema: dict[str, Any] | None,
-        tool_name: str,
-    ) -> CompensationResult:
-        step_result = await self.run_commit(
-            arguments=fenced_input,
-            tool_specs=tool_specs,
-            resource_specs=resource_specs,
-            context=context,
-            output_schema=output_schema,
-        )
-        inner = business_data_from_step_output(step_result.output) or {}
-        logger.info(
-            "Compensation (single-tool, deterministic): invoked %s once for rollback.",
-            tool_name or "?",
-        )
-        serialized = json.dumps(inner, default=str)
-        return CompensationResult(
-            output={
-                "rollback_status": "completed",
-                "data": inner,
-                "tool_results": [
-                    {
-                        "tool": tool_name or "?",
-                        "result": serialized,
-                    }
-                ],
-            }
-        )
-
-    async def run_compensation(
-        self,
-        *,
-        original_input: dict[str, Any],
-        step_output: dict[str, Any] | None,
-        failure_reason: dict[str, Any] | None,
-        context_snapshot: dict[str, Any],
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec] | None = None,
-        context: dict[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> CompensationResult:
-        del step_output, failure_reason, context_snapshot
-        if len(tool_specs) != 1:
-            raise ExecutionStepError(
-                f"run_compensation requires exactly one tool; got {len(tool_specs)}",
-                error_details={
-                    "code": "compensation_tool_count",
-                    "got": len(tool_specs),
-                },
-            )
-        fenced_input = fence_tool_arguments(
-            original_input,
-            idempotency_key=idempotency_key,
-        )
-        spec0 = tool_specs[0]
-        out_schema = spec0.get("output_schema") if isinstance(spec0, dict) else None
-        tool_name = (spec0.get("name") or "").strip() if isinstance(spec0, dict) else ""
-        return await self._run_single_tool_compensation(
-            fenced_input=fenced_input,
-            tool_specs=tool_specs,
-            resource_specs=resource_specs,
-            context=context,
-            output_schema=out_schema,
-            tool_name=tool_name,
-        )

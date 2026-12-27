@@ -6,13 +6,14 @@ import logging
 import os
 import re
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolProtocol
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 from workers.llm.message_content import aimessage_to_chat_response, chat_message_to_langchain
 from workers.llm.structured import SchemaBoundChatModel
+from workers.llm.tool_schema import openai_tool
 
 logger = logging.getLogger(__name__)
 
@@ -168,9 +169,9 @@ class AzureChatAdapter(ChatModelPort):
         """Return the underlying LangChain chat model."""
         return self._llm
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> "AzureChatAdapter":
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> "AzureChatAdapter":
         """Return a new adapter that uses the given tools when ainvoke is called."""
-        bound = self._llm.bind_tools(cast("Any", list(tools)))
+        bound = self._llm.bind_tools([openai_tool(tool) for tool in tools])
         llm_temperature = self._llm.temperature
         return AzureChatAdapter(
             model_name=self._llm.model_name or "",

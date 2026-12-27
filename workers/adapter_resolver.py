@@ -29,7 +29,7 @@ def resolve_adapter(
         AgentAdapterPort instance (e.g. LangChainAdapter).
 
     Raises:
-        ValueError: If adapter name is unknown or not implemented (e.g. "adk").
+        ValueError: If adapter name is unknown.
     """
     adapter_name = str(getattr(worker_definition, "adapter", None) or "langchain").strip().lower()
     adapter_name = adapter_name or "langchain"
@@ -39,6 +39,4 @@ def resolve_adapter(
             secret=secret,
             context=context,
         )
-    if adapter_name == "adk":
-        raise ValueError("Adapter 'adk' is not implemented. Use adapter='langchain'.")
     raise ValueError(f"Unknown adapter {adapter_name!r}. Supported: langchain.")

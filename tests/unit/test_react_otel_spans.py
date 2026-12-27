@@ -6,6 +6,7 @@ import pytest
 from common.execution_usage import WorkerUsageAccumulator
 from common.llm import ChatMessage, ChatResponse, TokenUsage, ToolCall
 from common.telemetry import log_context
+from tests.fake_mcp import gateway_for
 from workers.adapters.react_loop import run_react_loop
 
 
@@ -50,8 +51,7 @@ async def test_react_loop_emits_llm_and_tool_child_spans(memory_span_exporter):
                 ChatMessage(role="system", content="sys"),
                 ChatMessage(role="human", content="go"),
             ],
-            mcp_tools=[tool],
-            allowed_tool_names=["echo"],
+            gateway=gateway_for(tool),
             max_turns=3,
         )
 
@@ -93,8 +93,7 @@ async def test_react_loop_records_token_usage_on_llm_spans(memory_span_exporter)
             ChatMessage(role="system", content="sys"),
             ChatMessage(role="human", content="go"),
         ],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=2,
         usage_acc=usage_acc,
     )

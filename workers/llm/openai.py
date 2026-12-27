@@ -4,13 +4,14 @@ OpenAI chat model adapter implementing the common ChatModelPort.
 
 import logging
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolProtocol
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
 from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
 from workers.llm.message_content import aimessage_to_chat_response, chat_message_to_langchain
 from workers.llm.structured import SchemaBoundChatModel
+from workers.llm.tool_schema import openai_tool
 
 logger = logging.getLogger(__name__)
 
@@ -69,17 +70,17 @@ class OpenAIChatAdapter(ChatModelPort):
         """Return the underlying LangChain chat model (legacy agent integration)."""
         return self._llm
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> "OpenAIChatAdapter":
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> "OpenAIChatAdapter":
         """
         Return a new adapter that uses the given tools when ainvoke is called.
 
         Args:
-            tools: Tools the model may call (e.g. LangChain StructuredTool list).
+            tools: Tools the model may call (names, descriptions, JSON Schemas).
 
         Returns:
             New OpenAIChatAdapter wrapping the bound model.
         """
-        bound = self._llm.bind_tools(cast("Any", list(tools)))
+        bound = self._llm.bind_tools([openai_tool(tool) for tool in tools])
         llm_temperature = self._llm.temperature
         return OpenAIChatAdapter(
             model_name=self._llm.model_name or "",

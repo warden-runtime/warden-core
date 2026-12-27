@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 from common.config import get_settings
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolProtocol
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolDefinition
 from common.retry import retry_async
 from workers.llm.retry_policy import is_transient_llm_error, suggested_retry_delay_s
 
@@ -37,7 +37,7 @@ class RetryingChatModelPort(ChatModelPort):
     def get_underlying_model(self) -> Any:
         return self._inner.get_underlying_model()
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> RetryingChatModelPort:
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> RetryingChatModelPort:
         return RetryingChatModelPort(self._inner.bind_tools(tools), self._policy)
 
     def bind_json_schema(self, schema: dict[str, Any]) -> ChatModelPort:

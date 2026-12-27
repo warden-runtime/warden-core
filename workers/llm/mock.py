@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Self
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolCall, ToolProtocol
+from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolCall, ToolDefinition
 
 _HELLO_NAME_RE = re.compile(r'hello\s+"?([^".\n]+)"?', re.IGNORECASE)
 _GREET_NAME_RE = re.compile(r"Greet\s+(\S+)")
@@ -104,7 +104,7 @@ class MockStructuredChatAdapter(ChatModelPort):
     def __init__(self, schema: dict[str, Any] | None = None) -> None:
         self._schema = schema
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> Self:
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
         return self
 
     def bind_json_schema(self, schema: dict[str, Any]) -> MockStructuredChatAdapter:
@@ -124,7 +124,7 @@ class MockStructuredChatAdapter(ChatModelPort):
 class MockChatAdapter(ChatModelPort):
     """Demo LLM: echo tool on turn 1, _submit on turn 2."""
 
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> Self:
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
         return self
 
     def bind_json_schema(self, schema: dict[str, Any]) -> MockStructuredChatAdapter:

@@ -37,7 +37,6 @@ engine = [
 ]
 worker = [
     "httpx>=0.28",
-    "langchain>=1.2",
     "langchain-openai>=1.2",
     "langchain-core>=1.4",
     "jsonpath-ng>=1.8",

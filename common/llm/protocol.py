@@ -5,7 +5,7 @@ Port and DTOs for chat-model abstraction. No LangChain or provider imports.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, Field
 
@@ -13,21 +13,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-class ToolProtocol(Protocol):
-    """Minimal tool interface for binding to a chat model. Adapters convert to provider types."""
+class ToolDefinition(BaseModel):
+    """A tool as offered to a model: what it is called, what it does, what it accepts."""
 
     name: str
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
 
-    async def ainvoke(self, args: dict) -> Any:
-        """Execute the tool with the given arguments.
-
-        Args:
-            args: Tool arguments (dict; schema is tool-specific).
-
-        Returns:
-            Tool result (type is tool-specific; may be str or structured).
-        """
-        ...
+    model_config = {"extra": "forbid", "frozen": True}
 
 
 class ChatMessage(BaseModel):
@@ -91,11 +84,11 @@ class ChatModelPort(ABC):
         return None
 
     @abstractmethod
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> Self:
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self:
         """Return a new port instance that will use these tools when ainvoke is called.
 
         Args:
-            tools: Sequence of ToolProtocol instances to bind.
+            tools: Tool definitions the model may call.
 
         Returns:
             A new ChatModelPort instance (or Self) with tools bound.

@@ -87,7 +87,8 @@ def _tool_results_index(tool_results: list[dict[str, Any]]) -> dict[str, dict[st
     """Map tool name to last result entry (last call wins)."""
     indexed: dict[str, dict[str, Any]] = {}
     for entry in tool_results:
-        if not isinstance(entry, dict):
+        # A rejected call never reached the tool, so it must not hide an earlier real result.
+        if not isinstance(entry, dict) or entry.get("rejected"):
             continue
         tool_name = entry.get("tool")
         if isinstance(tool_name, str) and tool_name.strip():

@@ -53,6 +53,7 @@ from workers.step_context import (
     merge_skill_specs,
     merge_tool_specs,
 )
+from workers.tool_steps import run_commit_step, run_compensation_step
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +74,6 @@ class _PreparedExecution:
     skills_definition: list[dict[str, Any]]
     output_schema: dict[str, Any] | None
     prompt_template: str | None
-    step_output: dict[str, Any] | None
-    context_snapshot: dict[str, Any] | None
     saga_vars: dict[str, Any]
     max_turns: int
     max_step_tokens: int | None
@@ -104,8 +103,6 @@ async def _prepare_compensation_command(
         skills_definition=[],
         output_schema=None,
         prompt_template=None,
-        step_output=None,
-        context_snapshot=None,
         saga_vars=dict(cmd.original_input or {}),
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
@@ -171,8 +168,6 @@ async def _prepare_forward_command(
         skills_definition=skills_definition,
         output_schema=output_schema,
         prompt_template=prompt_template,
-        step_output=None,
-        context_snapshot=None,
         saga_vars=dict(cmd.arguments or {}),
         max_turns=step.max_turns,
         max_step_tokens=getattr(step, "max_step_tokens", None),
@@ -432,7 +427,6 @@ async def _run_forward_command(
 
 async def _run_compensation_command(
     *,
-    adapter: Any,
     cmd: DoCompensationCommand,
     prepared: _PreparedExecution,
     worker_definition: WorkerBlueprint,
@@ -448,20 +442,20 @@ async def _run_compensation_command(
     usage_acc: WorkerUsageAccumulator,
 ) -> None:
     try:
-        result = await adapter.run_compensation(
-            original_input=cmd.original_input,
-            step_output=prepared.step_output,
-            failure_reason=cmd.failure_reason,
-            context_snapshot=prepared.context_snapshot or {},
+        result = await run_compensation_step(
+            worker_definition=worker_definition,
+            arguments=cmd.original_input,
             tool_specs=prepared.tool_specs,
-            resource_specs=prepared.resource_specs,
-            context=injection_context,
             idempotency_key=cmd.idempotency_key,
+            context=injection_context,
         )
     except Exception as e:
         logger.exception("Compensation failed: %s", e)
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
+        output, error_code = _map_execution_exception_to_output(
+            e, generic_error_code="compensation_failed"
+        )
         await _finalize_failure(
             scope=scope,
             worker_definition=worker_definition,
@@ -472,8 +466,8 @@ async def _run_compensation_command(
             saga_trace_id=saga_trace_id,
             step_span_id=step_span_id,
             event_type=EventType.COMPENSATION_FAILED,
-            output={"error": str(e)},
-            error_code="compensation_failed",
+            output=output,
+            error_code=error_code,
             timing=wire_timing,
             usage=wire_usage,
         )
@@ -830,10 +824,15 @@ async def _prepare_worker_command_execution(
     }
 
     try:
-        adapter = resolve_adapter(
-            worker_definition=worker_definition,
-            secret=secret,
-            context=injection_context,
+        # Commit and compensation steps call one tool; only reason steps run an agent.
+        adapter = (
+            resolve_adapter(
+                worker_definition=worker_definition,
+                secret=secret,
+                context=injection_context,
+            )
+            if isinstance(cmd, DoStepCommand)
+            else None
         )
     except Exception as e:
         timing_acc.stop("setup", bucket="setup_ms")
@@ -895,7 +894,6 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
     cmd = execution.cmd
     if isinstance(cmd, DoCompensationCommand):
         await _run_compensation_command(
-            adapter=execution.adapter,
             cmd=cmd,
             prepared=execution.prepared,
             worker_definition=execution.worker_definition,
@@ -953,10 +951,10 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
 
     if isinstance(cmd, DoCommitCommand):
         await _run_forward_command(
-            run=lambda: execution.adapter.run_commit(
+            run=lambda: run_commit_step(
+                worker_definition=execution.worker_definition,
                 arguments=cmd.arguments,
                 tool_specs=execution.prepared.tool_specs,
-                resource_specs=execution.prepared.resource_specs,
                 context=execution.injection_context,
                 output_schema=execution.prepared.output_schema,
             ),

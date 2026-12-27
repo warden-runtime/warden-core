@@ -6,7 +6,7 @@ from common.llm.protocol import (
     ChatResponse,
     TokenUsage,
     ToolCall,
-    ToolProtocol,
+    ToolDefinition,
 )
 
 __all__ = [
@@ -15,5 +15,5 @@ __all__ = [
     "ChatResponse",
     "TokenUsage",
     "ToolCall",
-    "ToolProtocol",
+    "ToolDefinition",
 ]
