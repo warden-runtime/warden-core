@@ -478,8 +478,8 @@ class ProcessedCommand(models.Model):
 
     Row is created at start of handling (claim). On success, result_emitted is set True
     in the same transaction as the outbox emit. Duplicate delivery hits IntegrityError
-    on create and is skipped. Rows with result_emitted=False and old created_at can be
-    reaped to allow retry after worker crash before emit.
+    on create and is skipped. The worker renews heartbeat_at while it works; rows with
+    result_emitted=False and an old heartbeat_at are reaped so another worker can retry.
     """
 
     idempotency_key = fields.CharField(primary_key=True, max_length=256)
@@ -487,6 +487,7 @@ class ProcessedCommand(models.Model):
     claim_token = fields.UUIDField(default=uuid.uuid4)
     result_emitted = fields.BooleanField(default=False)
     created_at = fields.DatetimeField(auto_now_add=True)
+    heartbeat_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
         table = "processed_commands"

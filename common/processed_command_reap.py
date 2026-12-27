@@ -18,7 +18,7 @@ DEFAULT_REAP_BATCH_SIZE = 100
 
 
 def stale_claim_cutoff(*, now: datetime | None = None) -> datetime:
-    """Return created_at threshold: claims older than this with result_emitted=False are stale."""
+    """Unfinished claims whose last heartbeat is older than this are stale."""
     settings = get_settings()
     moment = now if now is not None else datetime.now(UTC)
     return moment - timedelta(seconds=settings.processed_command_stale_claim_seconds)
@@ -29,14 +29,14 @@ def claim_is_stale(
     *,
     cutoff: datetime | None = None,
 ) -> bool:
-    """True when the row is an unfinished claim older than the configured TTL."""
+    """True when an unfinished claim has not been renewed within the configured TTL."""
     if row.result_emitted:
         return False
     threshold = cutoff if cutoff is not None else stale_claim_cutoff()
-    created = row.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=UTC)
-    return created < threshold
+    renewed = row.heartbeat_at
+    if renewed.tzinfo is None:
+        renewed = renewed.replace(tzinfo=UTC)
+    return renewed < threshold
 
 
 async def reap_stale_claim_by_key(idempotency_key: str) -> bool:
@@ -45,11 +45,11 @@ async def reap_stale_claim_by_key(idempotency_key: str) -> bool:
     deleted = await ProcessedCommand.filter(
         idempotency_key=idempotency_key,
         result_emitted=False,
-        created_at__lt=cutoff,
+        heartbeat_at__lt=cutoff,
     ).delete()
     if deleted:
         logger.warning(
-            "Reaped stale ProcessedCommand claim idempotency_key=%s older than %s",
+            "Reaped stale ProcessedCommand claim idempotency_key=%s not renewed since %s",
             idempotency_key,
             cutoff.isoformat(),
         )
@@ -83,14 +83,14 @@ async def reap_stale_processed_commands(
     deleted = (
         await ProcessedCommand.filter(
             result_emitted=False,
-            created_at__lt=cutoff,
+            heartbeat_at__lt=cutoff,
         )
         .limit(batch_size)
         .delete()
     )
     if deleted:
         logger.warning(
-            "Reaped %d stale ProcessedCommand claim(s) older than %s",
+            "Reaped %d stale ProcessedCommand claim(s) not renewed since %s",
             deleted,
             cutoff.isoformat(),
         )

@@ -1,6 +1,7 @@
 # External agent contract
 
-Status: **draft for discussion**. Nothing here is implemented.
+Status: **agreed, not yet built**. Only step timeouts and claim renewal exist today
+(see [What has to change](#what-has-to-change-in-warden)).
 
 This describes how Warden runs a `reason` step on an agent that is its own service, written
 in any language with any framework. Commit and compensation steps are not affected: they
@@ -115,14 +116,20 @@ what the agent says they were.
 | `completed`, valid output | Step completes, then policy and human review as usual |
 | `completed`, invalid output | Step fails with `OUTPUT_SCHEMA_VALIDATION_FAILED` |
 | `failed` | Step fails with `AGENT_FAILED`, carrying the agent's code and message |
-| Cannot connect, or 429 / 503 | Warden retries with backoff until the deadline: no work was accepted |
-| Any other status, malformed body, or a dropped connection | Step fails with `AGENT_ERROR`. No retry, because the agent may have acted |
-| Deadline passes | Token ends, connection closes, step fails with `AGENT_TIMEOUT` |
+| Cannot connect, a dropped connection, a malformed body, or status 408, 429, or 5xx | Retried if no tool call went through, otherwise the step fails with `AGENT_ERROR` |
+| Any other status | Step fails with `AGENT_ERROR` |
+| Deadline passes | Token ends, connection closes, step fails with `STEP_TIMEOUT` |
 
 A failed step then follows its `on_failure` setting, as now.
 
-429 and 503 are a promise from the agent that it has not started. If Warden has already
-seen a tool call for the attempt, it treats them as `AGENT_ERROR`.
+**Retries.** Warden knows whether it forwarded a tool call for an attempt. If it did not, a
+new attempt is safe, so it makes up to three in total, with backoff, within the deadline.
+If it did, the step fails. This covers only what passes through Warden: an agent that acts
+with its own credentials can repeat that work on a retry.
+
+**Long connections.** The agent answers on the open request. Anything between Warden and
+the agent, such as a load balancer, must allow a connection to stay silent for the step's
+whole `timeout_seconds`.
 
 ## Tool calls
 
@@ -137,9 +144,12 @@ Every call goes through `ToolGateway`, with the checks it has today. What the ag
 | MCP source unavailable | `isError`, `MCP_UNAVAILABLE` | Yes |
 | Attempt is over (finished, timed out, replaced) | HTTP 401 | No |
 
-This differs from the built-in loop, where a disallowed tool or a hard tool error fails the
-step. The refused call has no effect, so it is safe to let the agent react to it. A step that
-must not succeed without a tool can say so with `facts` or a policy.
+A refused call has no effect, so the agent may react to it. Every refusal is recorded through
+the tool hooks. A step that must not succeed without a tool can say so with `facts` or a
+policy, which use the results Warden saw.
+
+The built-in loop fails the step on a disallowed tool or a hard tool error today. It will
+follow the table above instead.
 
 ## Attempts, crashes, and lost claims
 
@@ -147,8 +157,9 @@ must not succeed without a tool can say so with `facts` or a policy.
   worker running the attempt, and ends when the attempt does.
 - **Worker dies:** its gateway and tokens die with it. Another worker takes over the command
   and starts a new attempt from the beginning.
-- **Agent dies:** the connection drops and the step fails with `AGENT_ERROR`.
-- **Claim lost:** the gateway checks before each call that the worker still owns the step.
+- **Agent dies:** the connection drops, and the retry rule above applies.
+- **Claim lost:** the worker notices at its next renewal and cancels the attempt. Until then,
+  the gateway checks before each call that the worker still owns the step.
   An old attempt can keep thinking, but it can no longer act.
 
 A new attempt may repeat tool calls the previous one made. That is true of the built-in loop
@@ -180,17 +191,13 @@ its network to the two URLs.
 
 1. **The worker serves HTTP.** It has no inbound port now. It needs one, plus an address
    agents can reach it on (`WARDEN_GATEWAY_URL`, different for each replica).
-2. **`timeout_seconds` gets enforced.** Nothing in the open kernel enforces it today; the
-   docs suggest otherwise. The worker will, for external agents and the built-in loop.
-3. **Claims get heartbeats.** A claim is treated as abandoned after a fixed 30 minutes,
-   even if its worker is healthy, so a longer step would run twice. The worker should renew
-   its claim and outbox row while it works. The limit could then drop to a couple of
-   minutes, and crash recovery with it.
+2. **Done: `timeout_seconds` is enforced** by the worker, for every kind of step.
+3. **Done: workers renew their claims** while a step runs, so a long step is not started
+   twice, and a crashed worker is replaced after about two minutes instead of thirty.
 4. **The gateway records tool results.** The built-in loop collects them for `facts` now.
 5. **`after_reason_step` gets a shorter transcript.** Its signature stays, but until the
    proxy exists Warden knows only the prompt, the tool calls, and the output.
-
-Items 2 and 3 fix problems the built-in loop has already.
+6. **Refused tool calls are recorded** and no longer fail the step in the built-in loop.
 
 ## First version
 
@@ -201,21 +208,11 @@ arguments, a disallowed tool, invalid output, a timeout, a lost claim, and a wor
 Not included: the model proxy, a standalone gateway service, resuming an attempt halfway,
 streaming progress, and per-call policy.
 
-## Decisions to make
+## Decisions
 
-**1. How does the agent return its result?** Recommended: on the open request. An agent is
-then a single HTTP handler. The catch is that many load balancers drop a connection that is
-silent for about a minute, so agents behind one need that limit raised. The alternative is
-to answer 202 and post the result back later, which survives this but asks more of every
-agent. It can be added later without breaking agents that answer directly.
-
-**2. Should a refused tool call fail the step?** Recommended: no, as in the table above. The
-stricter option matches the built-in loop but lets one bad guess by a model end the step.
-
-**3. Should Warden retry after an unclear failure?** Recommended: no, until there is an
-idempotency store. The step fails and `on_failure` decides.
-
-**4. Invent this, or adopt A2A?** Recommended: our own small contract. The Agent2Agent
-protocol covers calling an agent and tracking its task, but not the parts that matter here:
-governed tools, a governed model, and authority that ends with the attempt. An adapter for
-A2A agents could be added on top.
+1. **The agent answers on the open request.** The worker must stay up for the whole step
+   anyway, because it serves the tools, and a dropped connection reveals a crash at once.
+2. **A refused tool call does not fail the step.** It is recorded.
+3. **Warden retries only when no tool call went through.**
+4. **Our own contract, not A2A.** A2A covers calling an agent, but not governed tools, a
+   governed model, or authority that ends with the attempt. It could be an adapter later.

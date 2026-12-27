@@ -12,7 +12,9 @@ if TYPE_CHECKING:
 
     from tortoise.backends.base.client import BaseDBAsyncClient
 
-from common.models import ProcessedCommand
+from common.models import OutboxEvent, OutboxStatus, ProcessedCommand
+from common.outbox_timestamps import utc_now
+from common.topics import TOPIC_WORKER_COMMANDS
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,28 @@ async def claim_still_owned(
         .using_db(conn)
         .first()
     )
+
+
+async def renew_claim(*, idempotency_key: str, claim_token: UUID, namespace: str) -> bool:
+    """Keep the claim and its outbox row from being reaped. False when the claim is gone.
+
+    Two statements, no transaction: the reaper locks these rows in the opposite order.
+    """
+    now = utc_now()
+    owned = await ProcessedCommand.filter(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        result_emitted=False,
+    ).update(heartbeat_at=now)
+    if not owned:
+        return False
+    await OutboxEvent.filter(
+        namespace=namespace,
+        destination_topic=TOPIC_WORKER_COMMANDS,
+        idempotency_key=idempotency_key,
+        status=OutboxStatus.IN_PROGRESS,
+    ).update(updated_at=now)
+    return True
 
 
 async def mark_claim_result_emitted(

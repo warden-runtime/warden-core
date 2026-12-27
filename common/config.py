@@ -130,12 +130,12 @@ class Settings(BaseSettings):
         description="Root logger level for engine/worker JSON logs (e.g. INFO, DEBUG).",
     )
     processed_command_stale_claim_seconds: int = Field(
-        default=1800,
+        default=120,
         ge=60,
         validation_alias="WORKER_STALE_CLAIM_SECONDS",
         description=(
-            "Claims with result_emitted=False older than this are reaped so worker "
-            "commands can be redelivered after a crash before emit."
+            "Unfinished claims not renewed for this long are reaped so another worker can "
+            "take over. Running workers renew theirs several times within it."
         ),
     )
     processed_command_reap_interval_seconds: int = Field(
@@ -145,11 +145,12 @@ class Settings(BaseSettings):
         description="Background interval for batch reaping stale ProcessedCommand rows.",
     )
     outbox_stale_in_progress_seconds: int = Field(
-        default=1800,
+        default=120,
         ge=60,
         validation_alias="OUTBOX_STALE_IN_PROGRESS_SECONDS",
         description=(
-            "Outbox rows IN_PROGRESS older than this are reset to PENDING for redelivery."
+            "Outbox rows IN_PROGRESS and not updated for this long are reset to PENDING. "
+            "Running workers keep the rows of their commands fresh."
         ),
     )
     outbox_reap_interval_seconds: int = Field(

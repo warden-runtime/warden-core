@@ -5,9 +5,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 
-from common.agent_adapter import StepResult
+from common.agent_adapter import CompensationResult, StepResult
 from common.catalog_errors import CatalogError
 from common.contracts import (
     CommandType,
@@ -33,6 +33,7 @@ from common.plugins.context import ExecutionScope
 from common.plugins.registry import get_registry
 from common.processed_command_claim import (
     ClaimResult,
+    log_claim_superseded,
     mark_claim_result_emitted,
     verify_claim_before_emit,
 )
@@ -47,6 +48,7 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 from workers.adapter_resolver import resolve_adapter
+from workers.claimed_run import ClaimLostError, HeldClaim, run_while_claimed
 from workers.step_context import (
     load_forward_step,
     merge_resource_specs,
@@ -56,6 +58,8 @@ from workers.step_context import (
 from workers.tool_steps import run_commit_step, run_compensation_step
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 def _command_type_wire(command_type: Any) -> str:
@@ -75,6 +79,7 @@ class _PreparedExecution:
     output_schema: dict[str, Any] | None
     prompt_template: str | None
     saga_vars: dict[str, Any]
+    timeout_seconds: int
     max_turns: int
     max_step_tokens: int | None
     max_completion_tokens: int | None
@@ -104,6 +109,7 @@ async def _prepare_compensation_command(
         output_schema=None,
         prompt_template=None,
         saga_vars=dict(cmd.original_input or {}),
+        timeout_seconds=comp_step.timeout_seconds,
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
         max_step_tokens=None,
@@ -169,6 +175,7 @@ async def _prepare_forward_command(
         output_schema=output_schema,
         prompt_template=prompt_template,
         saga_vars=dict(cmd.arguments or {}),
+        timeout_seconds=step.timeout_seconds,
         max_turns=step.max_turns,
         max_step_tokens=getattr(step, "max_step_tokens", None),
         max_completion_tokens=getattr(step, "max_completion_tokens", None),
@@ -359,6 +366,17 @@ def _map_execution_exception_to_output(
     return {"error": format_exception_chain(exc)}, generic_error_code
 
 
+def _log_stopped_after_lost_claim(
+    idempotency_key: str, claim_token: uuid.UUID, handler_started_at: datetime
+) -> None:
+    log_claim_superseded(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        handler_started_at=handler_started_at,
+        claim_created_at=None,
+    )
+
+
 async def _run_forward_command(
     *,
     run: Callable[[], Awaitable[StepResult]],
@@ -378,6 +396,8 @@ async def _run_forward_command(
 ) -> None:
     try:
         result = await run()
+    except ClaimLostError:
+        _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
     except Exception as e:
         logger.exception("%s failed: %s", failure_log_prefix, e)
         wire_timing = timing_acc.to_wire() or None
@@ -427,11 +447,9 @@ async def _run_forward_command(
 
 async def _run_compensation_command(
     *,
-    cmd: DoCompensationCommand,
-    prepared: _PreparedExecution,
-    worker_definition: WorkerBlueprint,
-    injection_context: dict[str, Any],
+    run: Callable[[], Awaitable[CompensationResult]],
     scope: ExecutionScope,
+    worker_definition: WorkerBlueprint,
     idempotency_key: str,
     claim_token: uuid.UUID,
     handler_started_at: datetime,
@@ -442,13 +460,9 @@ async def _run_compensation_command(
     usage_acc: WorkerUsageAccumulator,
 ) -> None:
     try:
-        result = await run_compensation_step(
-            worker_definition=worker_definition,
-            arguments=cmd.original_input,
-            tool_specs=prepared.tool_specs,
-            idempotency_key=cmd.idempotency_key,
-            context=injection_context,
-        )
+        result = await run()
+    except ClaimLostError:
+        _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
     except Exception as e:
         logger.exception("Compensation failed: %s", e)
         wire_timing = timing_acc.to_wire() or None
@@ -708,6 +722,18 @@ class _WorkerCommandExecution:
     timing_acc: WorkerTimingAccumulator
     usage_acc: WorkerUsageAccumulator
 
+    async def run_guarded(self, run: Callable[[], Awaitable[T]]) -> T:
+        """Run the step's work under its timeout, for as long as this worker owns it."""
+        return await run_while_claimed(
+            run,
+            claim=HeldClaim(
+                idempotency_key=self.idempotency_key,
+                claim_token=self.claim_token,
+                namespace=self.namespace,
+            ),
+            timeout_s=self.prepared.timeout_seconds,
+        )
+
 
 async def _prepare_worker_command_execution(
     raw_command: dict[str, Any],
@@ -894,11 +920,17 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
     cmd = execution.cmd
     if isinstance(cmd, DoCompensationCommand):
         await _run_compensation_command(
-            cmd=cmd,
-            prepared=execution.prepared,
-            worker_definition=execution.worker_definition,
-            injection_context=execution.injection_context,
+            run=lambda: execution.run_guarded(
+                lambda: run_compensation_step(
+                    worker_definition=execution.worker_definition,
+                    arguments=cmd.original_input,
+                    tool_specs=execution.prepared.tool_specs,
+                    idempotency_key=cmd.idempotency_key,
+                    context=execution.injection_context,
+                )
+            ),
             scope=execution.scope,
+            worker_definition=execution.worker_definition,
             idempotency_key=execution.idempotency_key,
             claim_token=execution.claim_token,
             handler_started_at=execution.handler_started_at,
@@ -915,23 +947,25 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
         if not prompt_template:
             raise ValueError("DO_STEP prepare did not load prompt_template")
         await _run_forward_command(
-            run=lambda: execution.adapter.run_step(
-                system_prompt=execution.worker_definition.system_prompt,
-                prompt_template=prompt_template,
-                arguments=cmd.arguments,
-                tool_specs=execution.prepared.tool_specs,
-                resource_specs=execution.prepared.resource_specs,
-                skill_specs=execution.prepared.skill_specs,
-                context=execution.injection_context,
-                output_schema=execution.prepared.output_schema,
-                max_turns=execution.prepared.max_turns,
-                max_step_tokens=effective_max_step_tokens(execution.prepared.max_step_tokens),
-                max_completion_tokens=effective_max_completion_tokens(
-                    execution.prepared.max_completion_tokens
-                ),
-                facts_extractors=execution.prepared.facts_extractors or None,
-                agent_adapter=execution.prepared.agent_adapter,  # type: ignore[arg-type]
-                tool_bind_keys=execution.prepared.tool_bind_keys or None,
+            run=lambda: execution.run_guarded(
+                lambda: execution.adapter.run_step(
+                    system_prompt=execution.worker_definition.system_prompt,
+                    prompt_template=prompt_template,
+                    arguments=cmd.arguments,
+                    tool_specs=execution.prepared.tool_specs,
+                    resource_specs=execution.prepared.resource_specs,
+                    skill_specs=execution.prepared.skill_specs,
+                    context=execution.injection_context,
+                    output_schema=execution.prepared.output_schema,
+                    max_turns=execution.prepared.max_turns,
+                    max_step_tokens=effective_max_step_tokens(execution.prepared.max_step_tokens),
+                    max_completion_tokens=effective_max_completion_tokens(
+                        execution.prepared.max_completion_tokens
+                    ),
+                    facts_extractors=execution.prepared.facts_extractors or None,
+                    agent_adapter=execution.prepared.agent_adapter,  # type: ignore[arg-type]
+                    tool_bind_keys=execution.prepared.tool_bind_keys or None,
+                )
             ),
             scope=execution.scope,
             worker_definition=execution.worker_definition,
@@ -951,12 +985,14 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
 
     if isinstance(cmd, DoCommitCommand):
         await _run_forward_command(
-            run=lambda: run_commit_step(
-                worker_definition=execution.worker_definition,
-                arguments=cmd.arguments,
-                tool_specs=execution.prepared.tool_specs,
-                context=execution.injection_context,
-                output_schema=execution.prepared.output_schema,
+            run=lambda: execution.run_guarded(
+                lambda: run_commit_step(
+                    worker_definition=execution.worker_definition,
+                    arguments=cmd.arguments,
+                    tool_specs=execution.prepared.tool_specs,
+                    context=execution.injection_context,
+                    output_schema=execution.prepared.output_schema,
+                )
             ),
             scope=execution.scope,
             worker_definition=execution.worker_definition,

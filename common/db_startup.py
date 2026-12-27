@@ -61,6 +61,7 @@ REQUIRED_CORE_COLUMNS: dict[str, tuple[str, ...]] = {
     "saga_definitions": ("body", "is_active"),
     "step_definitions": ("body", "is_active"),
     "worker_definitions": ("body", "is_active"),
+    "processed_commands": ("heartbeat_at",),
 }
 
 

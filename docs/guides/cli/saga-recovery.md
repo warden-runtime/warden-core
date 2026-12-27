@@ -15,9 +15,9 @@ When a workflow stops making progress, the system provides several built-in safe
 Workflows usually stall for a few predictable reasons: a worker process crashes mid-task before reporting back, the outbox message queue gets backed up, or an undo/compensation step runs into an unhandled environmental error. The sections below cover operator retry commands first, then automatic recovery and SQL diagnostics.
 
 :::info[Enterprise]
-The open kernel already reaps **stale worker claims** and **orphaned outbox rows** (see [Automatic recovery](#automatic-recovery) below). It does **not** automatically enforce manifest `timeout_seconds` on a live step, expire `AWAITING_HUMAN` reviews on a schedule, or fail undo rows stuck in `COMPENSATING` past their timeout.
+The open kernel already reaps **stale worker claims** and **orphaned outbox rows** (see [Automatic recovery](#automatic-recovery) below). A running worker also enforces each step's `timeout_seconds`. The kernel does **not** time out a step that no worker is running, expire `AWAITING_HUMAN` reviews on a schedule, or fail undo rows stuck in `COMPENSATING` past their timeout.
 
-For those governance reapers — step timeouts, HITL SLA enforcement, and compensation timeout handling — see [Open Core vs Enterprise](../../getting-started/open-core-vs-enterprise.md).
+For those governance reapers — timeouts for steps without a live worker, HITL SLA enforcement, and stuck undo rows — see [Open Core vs Enterprise](../../getting-started/open-core-vs-enterprise.md).
 :::
 
 ## Retry a forward step
@@ -98,10 +98,10 @@ Two background maintenance loops run in the worker and engine processes:
 
 | Loop | What it watches | Default threshold | Action |
 |------|-----------------|-------------------|--------|
-| Claim reap | Stale worker claims | `WORKER_STALE_CLAIM_SECONDS` (**1800** s) | Clears unfinished claims so commands can be redelivered |
-| Outbox reap | Stale `IN_PROGRESS` outbox rows | `OUTBOX_STALE_IN_PROGRESS_SECONDS` (**1800** s) | Resets rows to `PENDING` for redelivery |
+| Claim reap | Stale worker claims | `WORKER_STALE_CLAIM_SECONDS` (**120** s without renewal) | Clears unfinished claims so commands can be redelivered |
+| Outbox reap | Stale `IN_PROGRESS` outbox rows | `OUTBOX_STALE_IN_PROGRESS_SECONDS` (**120** s without renewal) | Resets rows to `PENDING` for redelivery |
 
-Tune these timeouts so they exceed worst-case LLM/MCP latency for your manifests. If you see frequent superseded-claim log lines within seconds of execution, the timeouts may be too aggressive.
+Running workers renew both, so long steps are safe at the default. A step whose worker crashed starts again from the beginning on another worker, with a fresh `timeout_seconds`. If you see frequent `claim_superseded` log lines, workers are stalling for longer than the window; see [Recovery timeouts](../../getting-started/configuration.md#recovery-timeouts).
 
 ## Diagnostics
 

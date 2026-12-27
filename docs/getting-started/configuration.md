@@ -294,19 +294,19 @@ Example: four worker containers with default `WORKER_MAX_IN_FLIGHT=1` can execut
 
 ## Recovery timeouts {/* #recovery-timeouts */}
 
-Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. Set these timeouts **above** worst-case step latency (LLM + MCP) for your manifests.
+Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so these windows do **not** need to exceed step duration. They set how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).
 
 | Variable | Default | Consumer | Purpose |
 |----------|---------|----------|---------|
-| `WORKER_STALE_CLAIM_SECONDS` | `1800` | worker | Reap unfinished `processed_commands` claims |
+| `WORKER_STALE_CLAIM_SECONDS` | `120` | worker | Reap unfinished `processed_commands` claims not renewed for this long. Renewal runs every quarter of the smaller of this and `OUTBOX_STALE_IN_PROGRESS_SECONDS` |
 | `WORKER_CLAIM_REAP_INTERVAL_SECONDS` | `60` | worker | Claim reap tick interval |
-| `OUTBOX_STALE_IN_PROGRESS_SECONDS` | `1800` | engine, worker | Reap outbox rows stuck `IN_PROGRESS` |
+| `OUTBOX_STALE_IN_PROGRESS_SECONDS` | `120` | engine, worker | Reap outbox rows `IN_PROGRESS` and not updated for this long |
 | `OUTBOX_REAP_INTERVAL_SECONDS` | `60` | engine, worker | Outbox reap tick interval |
 | `OUTBOX_REAP_BATCH_SIZE` | `20` | engine, worker | Max rows reaped per tick per topic |
 | `OUTBOX_POLL_INTERVAL_S` | `1.0` | engine, worker | Idle wait / safety-poll interval for the Postgres outbox consumer |
 | `OUTBOX_WAKE_ENABLED` | `false` | engine, worker | When `true`, wake on topic-scoped `LISTEN/NOTIFY` after empty polls (payload still in `outbox_events`) |
 
-Workers use `claim_token` fencing: superseded handlers log `claim_superseded` with `execution_duration_s` instead of emitting duplicate results. Frequent supersession within a few seconds means these timeouts are too low.
+A worker that loses its claim (or cannot renew it before the window ends) cancels the step, logs `claim_superseded`, and reports nothing. Frequent supersession means workers are stalling or losing the database for longer than the window; raise it. Keep worker clocks in sync: staleness compares timestamps written by different hosts.
 
 Operator recovery (after automation): `warden saga retry-step` / `warden saga retry-compensation`. **`--force` on commit steps requires `--allow-destructive`** (duplicate side-effect risk). See [Saga recovery](../guides/cli/saga-recovery.md).
 

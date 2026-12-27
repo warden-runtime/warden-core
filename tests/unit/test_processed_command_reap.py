@@ -20,17 +20,17 @@ async def _old_claim(*, idempotency_key: str = "stale-idem", namespace: str = "d
         result_emitted=False,
     )
     await ProcessedCommand.filter(idempotency_key=idempotency_key).update(
-        created_at=datetime.now(UTC) - timedelta(hours=2),
+        heartbeat_at=datetime.now(UTC) - timedelta(hours=2),
     )
 
 
-def test_claim_is_stale_treats_naive_created_at_as_utc():
+def test_claim_is_stale_treats_naive_heartbeat_as_utc():
     cutoff = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC)
     row = ProcessedCommand(
         idempotency_key="naive-ts",
         namespace="default",
         result_emitted=False,
-        created_at=datetime(2024, 6, 1, 10, 0, 0),
+        heartbeat_at=datetime(2024, 6, 1, 10, 0, 0),
     )
     assert claim_is_stale(row, cutoff=cutoff) is True
 

@@ -496,7 +496,7 @@ Optional process-wide fallbacks: set worker env `WARDEN_MAX_STEP_TOKENS` / `WARD
 
 When the step budget is exceeded, the step fails with `error_details.code: STEP_TOKEN_LIMIT_EXCEEDED` (includes `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens`). Usage from completed LLM turns is still written to `execution_usage` on `STEP_FAILED`.
 
-`timeout_seconds` is a safety clock for step execution (default **600** seconds). If a worker claims a step and then crashes or hangs, Warden waits for this window to expire, marks the step `FAILED`, and can trigger compensation — it won't auto-retry a stuck step. See [Saga recovery](../cli/saga-recovery.md) for how the open kernel vs enterprise handle timeouts and stale claims.
+`timeout_seconds` limits how long a worker may spend running a step (default **600** seconds), for reason, commit, and undo steps alike. When it passes, the worker cancels the work and the step ends as `TIMED_OUT` with `error_details.code: STEP_TIMEOUT`, then follows its `on_failure` strategy. A tool call may already have taken effect, so compensation includes the timed-out step's own undo. Time spent waiting in the queue does not count. If the worker crashes instead, another one picks the step up and starts it again with a fresh `timeout_seconds`. See [Saga recovery](../cli/saga-recovery.md).
 
 On `triage` (catalog budgets; saga refs may only **tighten** these):
 

@@ -15,9 +15,9 @@ When a workflow stops making progress, the system provides several built-in safe
 This page covers forward step retry and compensation retry over HTTP. HITL retry (`POST .../retry`) is a different path — see [HITL](hitl.md) and the [operator retry matrix](overview.md#operator-retry-matrix).
 
 :::info[Enterprise]
-The open kernel already reaps **stale worker claims** and **orphaned outbox rows** (see [Saga recovery — Automatic recovery](../cli/saga-recovery.md#automatic-recovery)). It does **not** automatically enforce manifest `timeout_seconds` on a live step, expire `AWAITING_HUMAN` reviews on a schedule, or fail undo rows stuck in `COMPENSATING` past their timeout.
+The open kernel already reaps **stale worker claims** and **orphaned outbox rows** (see [Saga recovery — Automatic recovery](../cli/saga-recovery.md#automatic-recovery)). A running worker also enforces each step's `timeout_seconds`. The kernel does **not** time out a step that no worker is running, expire `AWAITING_HUMAN` reviews on a schedule, or fail undo rows stuck in `COMPENSATING` past their timeout.
 
-For step timeouts, HITL SLA enforcement, and compensation timeout handling, see [Open Core vs Enterprise](../../getting-started/open-core-vs-enterprise.md).
+For timeouts on steps without a live worker, HITL SLA enforcement, and stuck undo rows, see [Open Core vs Enterprise](../../getting-started/open-core-vs-enterprise.md).
 :::
 
 ## Retry a forward step
