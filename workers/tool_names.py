@@ -39,16 +39,6 @@ def allocate_unique_sanitized_name(mcp_name: str, used: set[str]) -> str:
         index += 1
 
 
-def resolve_unique_tool_aliases(mcp_names: list[str]) -> dict[str, str]:
-    """Map sanitized alias → original MCP name for a step's tool set."""
-    used: set[str] = set()
-    aliases: dict[str, str] = {}
-    for mcp_name in mcp_names:
-        alias = allocate_unique_sanitized_name(mcp_name, used)
-        aliases[alias] = mcp_name
-    return aliases
-
-
 def allowlist_matches(
     allow_name: str,
     mcp_name: str,

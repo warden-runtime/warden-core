@@ -688,6 +688,42 @@ async def test_disallowed_tool_is_refused_and_the_model_told_so():
 
 
 @pytest.mark.parametrize(
+    ("tool", "arguments", "reason"),
+    [
+        ("read_resource", {"uri": "file:///etc/passwd"}, "not in the step allowlist"),
+        ("read_resource", {"uri": "file:///cases/c-2.md"}, "mismatch"),
+        ("read_resource", {"uri": "file:///cases/..%2fc-1.md"}, "traversal"),
+        ("load_skill", {"name": "other"}, "skills.allow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refused_resource_or_skill_is_told_to_the_model(monkeypatch, tool, arguments, reason):
+    server = FakeMcpServer(resources={"file:///cases/c-1.md": "case one"})
+    call = ChatResponse(tool_calls=[ToolCall(name=tool, args=arguments, id="1")])
+    async with ToolGateway.open(
+        worker_definition=install_servers(monkeypatch, docs=server),
+        tool_specs=[],
+        resource_specs=[{"uri": "file:///cases/{case_id}.md"}],
+        skill_specs=[{"name": "triage"}],
+        context={
+            "saga_vars": {"case_id": "c-1"},
+            "skills_definition": [{"name": "triage", "body": "Steps."}],
+        },
+    ) as gateway:
+        result = await run_react_loop(
+            llm=_ScriptedLLM([call, _call("_submit", result={"ok": "yes"})]),
+            initial_messages=[ChatMessage(role="human", content="go")],
+            gateway=gateway,
+            max_turns=5,
+        )
+    (refused,) = result.tool_results or []
+    assert refused["rejected"] is True
+    assert reason in refused["result"]
+    assert result.submit_payload == {"ok": "yes"}
+    assert server.reads == []
+
+
+@pytest.mark.parametrize(
     ("finish", "code"), [("truncated", "MODEL_OUTPUT_TRUNCATED"), ("refused", "MODEL_REFUSED")]
 )
 async def test_unfinished_turn_does_not_act_on_its_tool_calls(finish, code):

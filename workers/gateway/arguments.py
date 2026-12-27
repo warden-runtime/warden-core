@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, best_match
 from jsonschema.validators import validator_for
 from referencing import Registry
+from workers.tool_refusal import ToolCallRefused
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -37,12 +38,8 @@ _OPEN_SHAPE_KEYWORDS = (
 _VALUE_FREE_ROOT_VALIDATORS = frozenset({"additionalProperties", "dependentRequired"})
 
 
-class ToolArgumentsRejected(ExecutionStepError):
-    """The caller's arguments do not satisfy the tool's schema; the tool was not called.
-
-    An agent can read the message, correct the arguments, and call again. A commit step
-    has nobody to correct them, so there it fails the step.
-    """
+class ToolArgumentsRejected(ToolCallRefused):
+    """The caller's arguments do not satisfy the tool's schema."""
 
     def __init__(self, *, tool: str, reason: str) -> None:
         message = f"Invalid arguments for tool {tool!r}: {reason}"

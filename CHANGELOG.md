@@ -17,12 +17,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The default agent adapter is named ``builtin`` instead of ``langchain``. Migration ``021_builtin_adapter.sql`` renames it in stored worker definitions; change it in manifests that set ``adapter: langchain``.
 - ``temperature`` is rejected at deploy for ``provider: anthropic``, because the Claude API refuses it (migration ``021`` removes it from stored definitions). For other providers it is unset by default, which still means ``0`` except for OpenAI reasoning models that do not allow a choice.
 - A model response cut off by a token limit fails the step with ``MODEL_OUTPUT_TRUNCATED``, and a refusal with ``MODEL_REFUSED``. Before, their tool calls could still run, with incomplete arguments.
+- A step that runs past its ``timeout_seconds`` is cancelled and ends ``TIMED_OUT`` (``STEP_TIMEOUT``). Before, nothing enforced the limit.
+- Workers renew their claim and outbox row while a step runs (migration ``022_claim_heartbeat.sql``), so a long step is no longer started a second time. A worker that loses its claim stops and reports nothing, and no tool is called after that. With renewals, work of a crashed worker is taken over after 120 seconds instead of 1800.
+- In a ``react`` step, a call to a tool, resource, or skill the step does not allow no longer fails the step: the model is told and can go on. Plugins see a refused tool call through ``on_input_validation_failed``.
 - Failed compensations report the specific error code (for example ``TOOL_ARGUMENTS_INVALID``) instead of always ``compensation_failed``.
 - Forward step `compensation` is a catalog pin (`use`, `version`, `with`) to a commit step in the same namespace. String paths (`compensation: foo.yaml`), disk compensation documents, and `COMPENSATIONS_ROOT` are rejected. Deploy order is workers, undo commit steps, forward steps, then sagas. Migration `019_compensation_step_pins.sql` adds `compensation_definition_name` / `compensation_definition_version` on `saga_step_instances`. Drain or stop in-flight sagas, apply the migration, convert compensation YAML into commit-step manifests, redeploy, then start new runs. Undo rows are materialized as commit steps; the worker runs resolved arguments on the existing `run_commit` path.
 - Prompt, skill, policy, and output-schema documents are interned into `catalog_artifacts` at **step deploy** (migration `020_catalog_artifacts.sql`). Step definitions store artifact IDs plus the authored refs. Saga deploy pin-checks those IDs and does not re-read disk. Saga start and child spawn copy the pins onto `frozen_steps` and step rows; they no longer freeze document bodies. Instance blob columns `prompt_definition`, `skills_definition`, `policy_definition`, and `output_schema` are dropped in favor of `prompt_artifact_id`, `skills_artifact_ids`, `policy_artifact_id`, `output_schema_artifact_id`, and readable `output_schema_ref`. Identical interned bodies share one artifact row; `catalog_artifacts.ref` is first-seen only. Drain in-flight sagas, apply the migration, redeploy steps so intern can pin IDs, then start new runs. The engine still needs `*_ROOT` mounts at step deploy.
 
 ### Added
 
+- Bring your own agent: a worker manifest with ``agent.url`` sends its reason steps to an agent that runs as its own service, in any language. The agent gets the task over HTTP and its tools over MCP from the worker, with a token that ends with the attempt. Needs ``WARDEN_GATEWAY_URL`` on the worker. See ``docs/guides/external-agents.md`` and ``examples/external_agent``. Warden cannot see such an agent's model usage, so deploy rejects turn and token limits on its steps.
+- Engine and worker shut down cleanly on SIGTERM. The worker lets running steps finish for ``WORKER_SHUTDOWN_GRACE_SECONDS`` (default 20), then hands the rest back to the queue at once; the engine does the same within 5 seconds. Before, interrupted work waited for a reaper.
 - Commit and compensation calls always carry their idempotency key in the MCP request ``_meta`` (``org.warden-runtime/idempotency-key``). Before, the key was silently dropped unless the tool declared a ``warden_idempotency_key`` argument, which still receives it.
 - Mock stack fixtures now cover interned policy and compensation end to end: the mock LLM returns structured JSON on `agent-adapter: simple`, the mock MCP server exposes a JSON `ack` tool, and `config/` ships `mock-compensate-saga`, `mock-policy-allow-saga`, and `smoke-hold-saga` paths that can finish `COMPENSATED`, `COMPLETED`, or `AWAITING_RECOVERY` after the interned CEL gate.
 
@@ -48,6 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Tool results from before a ``_submit`` that failed the output schema were lost to ``facts`` extraction when the model corrected its answer.
+- The engine exits instead of hanging when its API cannot start, for example because the port is taken.
 - ``pyyaml`` is a base dependency: the worker imports it but only got it through LangChain.
 - ``max_completion_tokens`` was ignored for ``provider: azure``.
 - Token usage of a structured-output call that had to be retried in the prompt was not counted towards ``max_step_tokens`` or ``execution_usage``.

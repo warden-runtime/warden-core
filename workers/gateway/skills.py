@@ -10,6 +10,7 @@ from common.llm import ToolDefinition
 from common.skills import LOAD_SKILL_TOOL_NAME, skills_definition_by_name
 from workers.gateway.routes import VirtualRoute
 from workers.step_context import union_tool_specs_with_skill_tools
+from workers.tool_refusal import ToolCallRefused
 
 
 def _raise_skill_error(code: str, message: str, **extra: Any) -> NoReturn:
@@ -61,11 +62,15 @@ def load_skill_route(documents: list[dict[str, Any]]) -> VirtualRoute:
     async def _load(arguments: dict[str, Any]) -> str:
         skill_id = str(arguments["name"]).strip()
         if skill_id not in bodies:
-            _raise_skill_error(
-                "SKILL_NOT_ALLOWED",
-                f"Skill {skill_id!r} is not on this step's skills.allow list",
-                skill=skill_id,
-                allowed_skills=sorted(bodies),
+            message = f"Skill {skill_id!r} is not on this step's skills.allow list"
+            raise ToolCallRefused(
+                message,
+                error_details=build_step_error_details(
+                    code="SKILL_NOT_ALLOWED",
+                    message=message,
+                    skill=skill_id,
+                    allowed_skills=sorted(bodies),
+                ),
             )
         body = bodies[skill_id]
         if not isinstance(body, str):

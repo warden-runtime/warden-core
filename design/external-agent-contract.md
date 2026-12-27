@@ -151,7 +151,7 @@ policy, which use the results Warden saw.
 An MCP source that cannot be reached when the step starts fails the step before the agent
 is called.
 
-The built-in loop follows the same rule for refused calls. It still fails the step on a hard
+The built-in loop follows the same rule for refused calls, including resources and skills. It still fails the step on a hard
 tool error; that goes away when it moves onto this contract.
 
 ## Attempts, crashes, and lost claims

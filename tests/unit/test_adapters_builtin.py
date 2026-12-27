@@ -449,7 +449,7 @@ def test_validate_submit_payload_admits_nullable_union_types():
     assert admitted == {"feasible": True, "clone_url": None, "abandon_reason": None}
 
 
-def testvalidate_structured_payload_admits_stringified_boolean():
+def test_validate_structured_payload_admits_stringified_boolean():
     schema = {
         "type": "object",
         "required": ["feasible"],
@@ -670,3 +670,33 @@ async def test_run_step_drives_tools_through_the_gateway(mocker, monkeypatch):
     assert set(exec_tool.input_schema["properties"]) == {"command"}
     assert submit.name == "_submit"
     assert server.calls[0].arguments == {"container_id": "saga-id", "command": "ls"}
+
+
+@pytest.mark.asyncio
+async def test_facts_survive_a_submit_schema_retry(mocker, monkeypatch):
+    """The tool ran before the rejected answer; its result still counts."""
+    server = FakeMcpServer([FakeTool("crm.lookup", {"type": "object"}, reply='{"name": "Ada"}')])
+    sources = install_servers(monkeypatch, crm=server).tool_sources
+    _patch_build_llm(
+        mocker,
+        [
+            ChatResponse(tool_calls=[ToolCall(name="crm_lookup", args={}, id="1")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"count": "many"}, id="2")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"count": 1}, id="3")]),
+        ],
+    )
+    adapter = BuiltinAdapter(_make_worker_def(tool_sources=sources), _make_secret())
+    result = await adapter.run_step(
+        system_prompt="s",
+        prompt_template="go",
+        arguments={},
+        tool_specs=[{"name": "crm.lookup"}],
+        output_schema={
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"],
+        },
+        facts_extractors=[{"tool": "crm.lookup", "into": "customer", "fields": {"name": "$.name"}}],
+    )
+    assert result.output["data"] == {"count": 1}
+    assert result.output["facts"] == {"customer": {"name": "Ada"}}

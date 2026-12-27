@@ -56,9 +56,9 @@ Here is how responsibilities split across your infrastructure:
 The engine and worker do not depend on extension packages at import time. Optional plugins register against a central registry at startup — they add observers, routes, or CLI groups; they do not replace the engine/worker command loop.
 
 :::info[Deployment network topology]
-Both the engine and worker are **outbound clients to Postgres**. The engine exposes HTTP for operators and integrators (`POST /v1/sagas/start`, human-in-the-loop review, recovery, deploy). Workers **do not** receive push commands from the engine over HTTP — they poll `outbox_events` for `worker-commands` rows. Step results flow the same way in reverse: the worker writes `STEP_COMPLETED` / `STEP_FAILED` rows to the `engine-events` topic, and the engine's outbox consumer ingests them.
+The engine and worker meet only in Postgres, and both connect to it as **clients**. The engine exposes HTTP for operators and integrators (`POST /v1/sagas/start`, human-in-the-loop review, recovery, deploy). Workers **do not** receive push commands from the engine over HTTP — they poll `outbox_events` for `worker-commands` rows. Step results flow the same way in reverse: the worker writes `STEP_COMPLETED` / `STEP_FAILED` rows to the `engine-events` topic, and the engine's outbox consumer ingests them.
 
-For firewall planning: allow engine → Postgres, worker → Postgres, and control-plane clients → engine HTTP (CLI, `warden-mcp`, curl, or your own integrator). You do **not** need a network path between the engine and worker zones—they only meet in Postgres.
+For firewall planning: allow engine → Postgres, worker → Postgres, and control-plane clients → engine HTTP (CLI, `warden-mcp`, curl, or your own integrator). You do **not** need a network path between the engine and worker zones. With [external agents](../guides/external-agents.md), also allow worker → agent and agent → worker (`WARDEN_GATEWAY_PORT`): the agent reaches its tools through the worker. Without them, a worker accepts no connections.
 :::
 
 ### Namespaces and tenancy

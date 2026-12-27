@@ -230,33 +230,10 @@ def _build_execution_scope(
     step_span_id: str,
     idempotency_key: str,
     command_type: Any,
-    worker_definition: WorkerBlueprint,
-    trace_context: dict[str, Any],
-) -> ExecutionScope:
-    return ExecutionScope(
-        namespace=namespace,
-        trace_id=saga_trace_id,
-        step_span_id=step_span_id,
-        idempotency_key=idempotency_key,
-        command_type=_command_type_wire(command_type),
-        worker_name=worker_definition.name,
-        worker_version=worker_definition.version,
-        trace_context=trace_context,
-    )
-
-
-def _build_execution_scope_from_command(
-    *,
-    namespace: str,
-    saga_trace_id: str,
-    step_span_id: str,
-    idempotency_key: str,
-    command_type: Any,
     worker_name: str,
     worker_version: str,
     trace_context: dict[str, Any],
 ) -> ExecutionScope:
-    """Execution scope when worker definition could not be loaded."""
     return ExecutionScope(
         namespace=namespace,
         trace_id=saga_trace_id,
@@ -609,7 +586,7 @@ async def _finalize_worker_config_load_failure(
         if isinstance(cmd, DoCompensationCommand)
         else EventType.STEP_FAILED
     )
-    scope = _build_execution_scope_from_command(
+    scope = _build_execution_scope(
         namespace=str(cmd.namespace),
         saga_trace_id=cmd.saga_trace_id,
         step_span_id=cmd.step_span_id,
@@ -763,7 +740,7 @@ async def _prepare_worker_command_execution(
     inject(headers_to_pass)
     trace_context = {"headers": dict(headers_to_pass)}
 
-    scope = _build_execution_scope_from_command(
+    scope = _build_execution_scope(
         namespace=namespace,
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
@@ -838,7 +815,8 @@ async def _prepare_worker_command_execution(
         step_span_id=step_span_id,
         idempotency_key=idempotency_key,
         command_type=command_type,
-        worker_definition=worker_definition,
+        worker_name=worker_definition.name,
+        worker_version=worker_definition.version,
         trace_context=trace_context,
     )
 

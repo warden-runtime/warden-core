@@ -145,6 +145,8 @@ Most of the suite never touches a real database. A few kernel paths depend on Po
 | `tests/postgres/test_outbox_reap_paired.py` | Paired reap evicts stale claims; concurrent reaps respect `SKIP LOCKED` |
 | `tests/postgres/test_recovery_schema_migration.py` | Greenfield `000_initial_schema.sql` includes recovery columns (`updated_at`, `claim_token`, …) |
 | `tests/postgres/test_outbox_consumer_capacity.py` | Consumers claim only free handler slots (no hoarding across replicas / shutdown); per-saga FIFO on `engine-events` |
+| `tests/postgres/test_claim_heartbeat.py` | A running step's claim is renewed, so it is not started twice; a worker that lost its claim reports nothing |
+| `tests/postgres/test_worker_shutdown.py`, `test_engine_shutdown.py` | Real processes on SIGTERM: running work finishes or is handed back at once |
 | `tests/postgres/test_saga_start_budget.py` | Saga start / child spawn statement budgets independent of saga size and child count; bulk-inserted step rows match single-row creates |
 | `tests/postgres/test_terminal_notifications.py` | Terminal notifications are emitted; ingesting them takes no lock / dedup row; a `SAGA_COMPLETED` for an unfinished saga is rejected |
 | `tests/postgres/test_compensation_walk.py` | LIFO walk selects candidates in SQL (one locked row per hop, undo-status probes inside the candidate query); an undo dispatch is one candidate query + two INSERTs; a re-walk past compensated rows is one query |

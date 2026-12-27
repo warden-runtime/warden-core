@@ -21,6 +21,7 @@ from workers.gateway.routes import (
     with_idempotency_argument,
 )
 from workers.gateway.skills import load_skill_route, resolve_skills_for_step
+from workers.tool_refusal import ToolCallRefused
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Sequence
@@ -34,12 +35,8 @@ SUBMIT_TOOL_NAME = "_submit"
 _RESERVED_NAMES = (SUBMIT_TOOL_NAME, LOAD_SKILL_TOOL_NAME)
 
 
-class ToolNotAllowed(ExecutionStepError):
-    """The step's allowlist does not include the tool; nothing was called.
-
-    An agent can read the message and do something else. A commit step cannot, so there
-    it fails the step.
-    """
+class ToolNotAllowed(ToolCallRefused):
+    """The step's allowlist does not include the tool."""
 
     def __init__(self, name: str, allowed: Iterable[str]) -> None:
         names = sorted(allowed)
@@ -178,9 +175,9 @@ class ToolGateway:
         """Run a model-authored call.
 
         Raises:
-            ToolArgumentsRejected: The model can correct its arguments and call again.
-            ToolNotAllowed: The tool is not on the step's allowlist.
-            ExecutionStepError: Saga-bound arguments do not fit the tool; not called.
+            ToolCallRefused: Nothing was called; the model can read why and do something else.
+            ExecutionStepError: The step itself is at fault, for example saga-bound
+                arguments that do not fit the tool.
             Exception: The call was attempted and failed; the tool may have acted.
         """
         route = await self._admit(name, arguments)

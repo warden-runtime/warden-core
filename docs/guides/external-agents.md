@@ -100,6 +100,7 @@ Every call goes through the worker's [tool gateway](manifests/mcp-and-tools.md#a
 | `Error: TOOL_NOT_ALLOWED` | The step doesn't allow this tool. It was not called |
 | `Error: TOOL_ARGUMENTS_INVALID` | The arguments don't fit the tool's schema. It was not called |
 | `Error: TOOL_INVOKE_FAILED` | The connection to the tool failed. It may have acted |
+| `Error: RESOURCE_…` or `Error: SKILL_…` | `read_resource` or `load_skill` could not serve the request, for example because the step doesn't allow it |
 | Any other `Error:` | The tool's own error |
 
 HTTP 401 means the attempt is over. Stop working on it.

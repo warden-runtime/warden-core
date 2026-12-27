@@ -1,5 +1,3 @@
-import json
-import re
 from functools import lru_cache
 from typing import Any
 
@@ -94,36 +92,3 @@ def resolve_step_prompt(
     never re-reads ``PROMPTS_ROOT``. Both paths use ``SandboxedEnvironment``.
     """
     return resolve_input(template_structure=prompt_template, context=template_context)
-
-
-def parse_llm_json(text: str) -> dict:
-    """Extract JSON from LLM response text; tolerate Markdown code fences.
-
-    Tries raw parse first, then strips ```json ... ``` or ``` ... ``` and parses.
-    If no valid JSON is found, returns {"response": text}.
-
-    Args:
-        text: Raw LLM output (may be JSON or markdown-wrapped JSON).
-
-    Returns:
-        Parsed dict, or {"response": text} when parsing fails.
-    """
-    # 1. Fast path: Try parsing raw text first
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-
-    # 2. Markdown Cleanup: Extract content between ```json ... ``` or ``` ... ```
-    # This regex looks for code blocks and captures what's inside
-    match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
-    if match:
-        clean_text = match.group(1)
-        try:
-            return json.loads(clean_text)
-        except json.JSONDecodeError:
-            pass
-
-    # 3. Fallback: If it's truly not JSON, return the raw text wrapped
-    # This ensures downstream steps don't crash, but they will have to read 'response'
-    return {"response": text}

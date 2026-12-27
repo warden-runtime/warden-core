@@ -38,7 +38,7 @@ from workers.adapters.react_otel import (
     react_llm_span,
     react_tool_span,
 )
-from workers.gateway import ToolArgumentsRejected, ToolNotAllowed
+from workers.gateway import ToolCallRefused
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm.finish import ensure_complete
 
@@ -158,18 +158,15 @@ def _log_react_summary(
 
 
 async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[str, bool]:
-    """Return the text for the model, and whether the call was rejected before running."""
+    """Return the text for the model, and whether the call was refused before running."""
     if tool_call.args_error:
         logger.warning("Unreadable arguments for tool %s: %s", tool_call.name, tool_call.args_error)
         return f"Error: {tool_call.args_error}. The tool was not called; retry.", True
     try:
         result = await gateway.call(tool_call.name, tool_call_args_to_dict(tool_call.args))
-    except ToolArgumentsRejected as exc:
-        logger.warning("Rejected tool arguments fed back to the model: %s", exc)
-        return f"Error: {exc}. The tool was not called; fix the arguments and retry.", True
-    except ToolNotAllowed as exc:
+    except ToolCallRefused as exc:
         logger.warning("Refused tool call fed back to the model: %s", exc)
-        return f"Error: {exc} The tool was not called.", True
+        return f"Error: {str(exc).rstrip('.')}. The tool was not called.", True
     except ExecutionStepError:
         raise
     except Exception as exc:
@@ -453,6 +450,7 @@ async def run_react_loop(
     timing_acc: WorkerTimingAccumulator | None = None,
     usage_acc: WorkerUsageAccumulator | None = None,
     max_step_tokens: int | None = None,
+    earlier_tool_results: list[dict[str, Any]] | None = None,
 ) -> ReactLoopResult:
     """
     Run a bounded ReAct loop: LLM turns, MCP tool execution, then ``_submit``.
@@ -468,15 +466,16 @@ async def run_react_loop(
         timing_acc: Optional worker timing accumulator (``llm_ms`` / ``tool_ms``).
         usage_acc: Optional worker usage accumulator (provider token totals).
         max_step_tokens: Optional accumulated total_tokens budget; None means unlimited.
+        earlier_tool_results: Results from before ``initial_messages`` when resuming a loop.
 
     Returns:
         ReactLoopResult with transcript and ``_submit`` payload.
 
     Raises:
-        ExecutionStepError: Governance, allowlist, tool failure, no ``_submit``, or token budget.
+        ExecutionStepError: Tool failure, no ``_submit``, or token budget.
     """
     messages = list(initial_messages)
-    tool_results: list[dict[str, Any]] = []
+    tool_results = list(earlier_tool_results or [])
     submit_text_recoveries_left = submit_text_retries_from_env()
     # Soft text-exit recovery may grant one bonus LLM call past max_turns when the
     # prose exit happens on the final scheduled turn (still capped by recoveries_left).

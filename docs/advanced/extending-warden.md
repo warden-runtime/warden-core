@@ -78,7 +78,7 @@ A custom adapter implements one async entry point, and reaches tools only throug
 
 ```python
 from common.agent_adapter import AgentAdapterPort, StepResult
-from workers.gateway import ToolArgumentsRejected, ToolGateway
+from workers.gateway import ToolCallRefused, ToolGateway
 
 
 class MyAgentAdapter(AgentAdapterPort):
@@ -91,12 +91,12 @@ class MyAgentAdapter(AgentAdapterPort):
             gateway.tools  # name, description, input_schema: show these to your model
             try:
                 result = await gateway.call(name, model_arguments)
-            except ToolArgumentsRejected as exc:
-                ...  # the tool was not called: give str(exc) to the model and let it retry
+            except ToolCallRefused as exc:
+                ...  # nothing was called: give str(exc) to the model and let it go on
         return StepResult(output={"data": {...}})
 ```
 
-The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. A tool outside the allowlist raises `ToolNotAllowed`, which you can also give back to the model. An MCP session your adapter opens itself is outside all of that.
+The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. `ToolCallRefused` covers a tool, resource, or skill the step does not allow, and arguments that do not fit. An MCP session your adapter opens itself is outside all of that.
 
 An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md).
 

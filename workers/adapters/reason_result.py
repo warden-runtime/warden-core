@@ -1,7 +1,7 @@
 """Turn a reason step's answer into its result, whichever agent produced it."""
 
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 from common.agent_adapter import ExecutionStepError, StepResult
 from common.error_details import build_step_error_details
@@ -14,6 +14,36 @@ from common.step_facts import StepFactsExtractionError, extract_step_facts
 from common.step_output import wrap_step_output_data
 
 logger = logging.getLogger(__name__)
+
+OUTPUT_SCHEMA_VALIDATION_FAILED = "OUTPUT_SCHEMA_VALIDATION_FAILED"
+
+
+class PayloadValidator(Protocol):
+    def __call__(
+        self, payload: dict[str, Any] | None, *, output_schema: dict[str, Any] | None
+    ) -> dict[str, Any]: ...
+
+
+def admit_step_output(
+    payload: dict[str, Any], output_schema: dict[str, Any] | None, *, label: str
+) -> dict[str, Any]:
+    """Check an answer against the step's schema, repairing what is unambiguous."""
+    if not output_schema:
+        return payload
+    try:
+        return admit_and_validate(payload, output_schema, label)
+    except Exception as exc:
+        logger.warning("Step output schema validation failed: %s", exc)
+        message = str(exc)
+        raise ExecutionStepError(
+            message,
+            error_details=build_step_error_details(
+                code=OUTPUT_SCHEMA_VALIDATION_FAILED,
+                message=message,
+                error=message,
+                validation="output_schema",
+            ),
+        ) from exc
 
 
 def validate_structured_payload(
@@ -31,25 +61,10 @@ def validate_structured_payload(
                 error="empty_structured_result",
             ),
         )
-    if output_schema:
-        try:
-            return admit_and_validate(payload, output_schema, "step output (structured)")
-        except Exception as e:
-            logger.exception("Step output schema validation failed: %s", e)
-            message = str(e)
-            raise ExecutionStepError(
-                message,
-                error_details=build_step_error_details(
-                    code="OUTPUT_SCHEMA_VALIDATION_FAILED",
-                    message=message,
-                    error=message,
-                    validation="output_schema",
-                ),
-            ) from e
-    return payload
+    return admit_step_output(payload, output_schema, label="step output (structured)")
 
 
-def reason_step_output_envelope(
+def _reason_step_output_envelope(
     validated: dict[str, Any],
     *,
     tool_results: list[dict[str, Any]] | None,
@@ -95,7 +110,7 @@ async def finalize_reason_step(
     output_schema: dict[str, Any] | None,
     tool_results: list[dict[str, Any]] | None,
     facts_extractors: list[dict[str, Any]] | None,
-    validate_payload: Any,
+    validate_payload: PayloadValidator,
 ) -> StepResult:
     """Validate a reason step's answer, attach facts, and hand the transcript to audit hooks."""
     scope = execution_scope_from_injection(ctx)
@@ -115,7 +130,7 @@ async def finalize_reason_step(
     output: dict[str, Any] | None = None
     try:
         validated = validate_payload(raw_payload, output_schema=output_schema)
-        output = reason_step_output_envelope(
+        output = _reason_step_output_envelope(
             validated,
             tool_results=tool_results,
             facts_extractors=facts_extractors,

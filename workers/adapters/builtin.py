@@ -13,11 +13,9 @@ from common.agent_adapter import (
     ExecutionStepError,
     StepResult,
 )
-from common.config import get_settings
 from common.error_details import build_step_error_details
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import WorkerUsageAccumulator
-from common.governance import admit_and_validate
 from common.llm import ChatMessage, ChatModelPort, ToolDefinition
 from common.models import ProviderSecret
 from common.resource_specs import ResourceSpec
@@ -28,12 +26,17 @@ from workers.adapters.react_loop import (
     ReactLoopResult,
     run_react_loop,
 )
-from workers.adapters.reason_result import finalize_reason_step, validate_structured_payload
+from workers.adapters.reason_result import (
+    OUTPUT_SCHEMA_VALIDATION_FAILED,
+    admit_step_output,
+    finalize_reason_step,
+    validate_structured_payload,
+)
 from workers.adapters.simple_schema import resolve_effective_schema
 from workers.gateway import ToolGateway
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm import build_llm
-from workers.llm.structured import invoke_structured_output
+from workers.llm.structured import invoke_structured_output, schema_retry_max_attempts
 from workers.utils import resolve_step_prompt
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,13 @@ def _human_message_content(final_input: Any) -> str:
     return json.dumps(final_input, default=str)
 
 
+def _initial_messages(system_prompt: str, final_input: Any) -> list[ChatMessage]:
+    return [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="human", content=_human_message_content(final_input)),
+    ]
+
+
 _GENERIC_SUBMIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -87,7 +97,7 @@ def _submit_tool(output_schema: dict[str, Any] | None = None) -> ToolDefinition:
     """The virtual ``_submit`` tool; the ReAct loop handles the call itself.
 
     When ``output_schema`` is set the model sees that schema directly, instead of a generic
-    ``result`` object. Post-submit ``admit_and_validate`` remains the hard gate.
+    ``result`` object. Post-submit ``admit_step_output`` remains the hard gate.
     """
     typed = bool(output_schema and output_schema.get("properties"))
     shape = (
@@ -120,37 +130,33 @@ def _validate_submit_payload(
             "Agent called _submit with empty result. Step output must include the required structure (e.g. summary, events).",
             error_details={"error": "empty_submit_result"},
         )
-    if output_schema:
-        try:
-            return admit_and_validate(payload, output_schema, "step output (_submit)")
-        except Exception as e:
-            logger.warning("Step output schema validation failed: %s", e)
-            message = str(e)
-            raise ExecutionStepError(
-                message,
-                error_details=build_step_error_details(
-                    code="OUTPUT_SCHEMA_VALIDATION_FAILED",
-                    message=message,
-                    error=message,
-                    validation="output_schema",
-                ),
-            ) from e
-    return payload
+    return admit_step_output(payload, output_schema, label="step output (_submit)")
 
 
 def _is_output_schema_validation_error(exc: ExecutionStepError) -> bool:
-    details = exc.error_details or {}
-    return (
-        details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
-        or details.get("validation") == "output_schema"
+    return exc.error_details.get("code") == OUTPUT_SCHEMA_VALIDATION_FAILED
+
+
+def _reject_simple_settings(
+    *,
+    tool_bind_keys: list[str] | None,
+    skill_specs: list[dict[str, Any]],
+    tool_specs: list[dict[str, Any]],
+    resource_specs: list[ResourceSpec],
+) -> None:
+    """``simple`` is one model call, so it has nothing to do with tools."""
+    if tool_bind_keys:
+        code, message = "agent_adapter_invalid", "simple agent-adapter does not support tools.bind"
+    elif skill_specs:
+        code, message = "SKILL_INVALID", "simple agent-adapter does not support skills.allow"
+    elif tool_specs or resource_specs:
+        code = "simple_adapter_tool_conflict"
+        message = "simple agent-adapter cannot run with MCP tools or resources"
+    else:
+        return
+    raise ExecutionStepError(
+        message, error_details=build_step_error_details(code=code, message=message)
     )
-
-
-def _schema_retry_max_attempts() -> int:
-    settings = get_settings()
-    if not settings.llm_schema_retry_enabled:
-        return 1
-    return settings.llm_schema_retry_max_attempts
 
 
 def _last_submit_tool_call_id(transcript: list[ChatMessage]) -> str | None:
@@ -217,72 +223,6 @@ class BuiltinAdapter(AgentAdapterPort):
             max_tokens=max_tokens,
         )
 
-    async def _run_simple_step(
-        self,
-        *,
-        system_prompt: str,
-        prompt_template: str,
-        final_input: Any,
-        output_schema: dict[str, Any] | None,
-        ctx: dict[str, Any],
-        timing_acc: WorkerTimingAccumulator | None,
-        usage_acc: WorkerUsageAccumulator | None,
-        max_step_tokens: int | None,
-        max_completion_tokens: int | None,
-        tool_specs: list[dict[str, Any]],
-        resource_specs: list[ResourceSpec],
-    ) -> StepResult:
-        if tool_specs or resource_specs:
-            raise ExecutionStepError(
-                "simple agent-adapter cannot run with MCP tools or resources",
-                error_details={"code": "simple_adapter_tool_conflict"},
-            )
-        schema = resolve_effective_schema(output_schema)
-        if timing_acc is not None:
-            timing_acc.start("adapter_setup")
-        llm = self._build_llm(max_completion_tokens)
-        initial_messages = [
-            ChatMessage(role="system", content=system_prompt),
-            ChatMessage(role="human", content=_human_message_content(final_input)),
-        ]
-        if timing_acc is not None:
-            timing_acc.stop("adapter_setup", bucket="setup_ms")
-        try:
-            validated = await invoke_structured_output(
-                llm,
-                initial_messages,
-                schema,
-                timing_acc=timing_acc,
-                usage_acc=usage_acc,
-                max_step_tokens=max_step_tokens,
-            )
-        except ExecutionStepError:
-            raise
-        except Exception as e:
-            logger.exception("Structured simple step failed: %s", e)
-            raise ExecutionStepError(
-                str(e),
-                error_details={"error": str(e), "phase": "structured_invoke"},
-            ) from e
-
-        transcript = initial_messages + [
-            ChatMessage(role="assistant", content=json.dumps(validated, ensure_ascii=False)),
-        ]
-        return await finalize_reason_step(
-            worker_definition=self._worker_definition,
-            ctx=ctx,
-            system_prompt=system_prompt,
-            prompt_template=prompt_template,
-            final_input=final_input,
-            allowed_tool_names=[],
-            transcript=transcript,
-            raw_payload=validated,
-            output_schema=output_schema,
-            tool_results=None,
-            facts_extractors=None,
-            validate_payload=validate_structured_payload,
-        )
-
     async def run_step(
         self,
         *,
@@ -302,56 +242,64 @@ class BuiltinAdapter(AgentAdapterPort):
         tool_bind_keys: list[str] | None = None,
     ) -> StepResult:
         ctx = context or self._context
-        timing_acc = _timing_acc_from_context(ctx)
-        usage_acc = _usage_acc_from_context(ctx)
-        turn_budget = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-        resources = resource_specs or []
-        skills = skill_specs or []
-
         if agent_adapter == "simple":
-            if tool_bind_keys:
-                raise ExecutionStepError(
-                    "simple agent-adapter does not support tools.bind",
-                    error_details=build_step_error_details(
-                        code="agent_adapter_invalid",
-                        message="simple agent-adapter does not support tools.bind",
-                    ),
-                )
-            if skills:
-                raise ExecutionStepError(
-                    "simple agent-adapter does not support skills.allow",
-                    error_details=build_step_error_details(
-                        code="SKILL_INVALID",
-                        message="simple agent-adapter does not support skills.allow",
-                    ),
-                )
-            template_context = {**arguments}
-            final_input = resolve_step_prompt(
-                prompt_template=prompt_template,
-                template_context=template_context,
+            _reject_simple_settings(
+                tool_bind_keys=tool_bind_keys,
+                skill_specs=skill_specs or [],
+                tool_specs=tool_specs or [],
+                resource_specs=resource_specs or [],
             )
-            logger.info("Resolved prompt template: %s", final_input)
             return await self._run_simple_step(
                 system_prompt=system_prompt,
                 prompt_template=prompt_template,
-                final_input=final_input,
+                arguments=arguments,
                 output_schema=output_schema,
                 ctx=ctx,
-                timing_acc=timing_acc,
-                usage_acc=usage_acc,
                 max_step_tokens=max_step_tokens,
                 max_completion_tokens=max_completion_tokens,
-                tool_specs=tool_specs or [],
-                resource_specs=resources,
             )
 
+        return await self._run_react_step(
+            system_prompt=system_prompt,
+            prompt_template=prompt_template,
+            arguments=arguments,
+            tool_specs=tool_specs or [],
+            resource_specs=resource_specs,
+            skill_specs=skill_specs,
+            ctx=ctx,
+            output_schema=output_schema,
+            max_turns=max_turns if max_turns is not None else DEFAULT_MAX_TURNS,
+            max_step_tokens=max_step_tokens,
+            max_completion_tokens=max_completion_tokens,
+            facts_extractors=facts_extractors,
+            tool_bind_keys=tool_bind_keys,
+        )
+
+    async def _run_react_step(
+        self,
+        *,
+        system_prompt: str,
+        prompt_template: str,
+        arguments: dict[str, Any],
+        tool_specs: list[dict[str, Any]],
+        resource_specs: list[ResourceSpec] | None,
+        skill_specs: list[dict[str, Any]] | None,
+        ctx: dict[str, Any],
+        output_schema: dict[str, Any] | None,
+        max_turns: int,
+        max_step_tokens: int | None,
+        max_completion_tokens: int | None,
+        facts_extractors: list[dict[str, Any]] | None,
+        tool_bind_keys: list[str] | None,
+    ) -> StepResult:
+        timing_acc = _timing_acc_from_context(ctx)
         if timing_acc is not None:
             timing_acc.start("adapter_setup")
         async with ToolGateway.open(
             worker_definition=self._worker_definition,
-            tool_specs=tool_specs or [],
-            resource_specs=resources or None,
-            skill_specs=skills or None,
+            tool_specs=tool_specs,
+            resource_specs=resource_specs or None,
+            skill_specs=skill_specs or None,
             bound_arguments=bound_arguments_from_step(arguments, tool_bind_keys),
             context=ctx,
         ) as gateway:
@@ -370,68 +318,18 @@ class BuiltinAdapter(AgentAdapterPort):
 
             llm = self._build_llm(max_completion_tokens)
             llm_with_tools = llm.bind_tools([*gateway.tools, _submit_tool(output_schema)])
-            loop_messages = [
-                ChatMessage(role="system", content=system_prompt),
-                ChatMessage(role="human", content=_human_message_content(final_input)),
-            ]
             if timing_acc is not None:
                 timing_acc.stop("adapter_setup", bucket="setup_ms")
 
-            max_schema_attempts = _schema_retry_max_attempts()
-            remaining_turns = turn_budget
-            loop_result: ReactLoopResult | None = None
-            for schema_attempt in range(1, max_schema_attempts + 1):
-                try:
-                    loop_result = await run_react_loop(
-                        llm=llm_with_tools,
-                        initial_messages=loop_messages,
-                        gateway=gateway,
-                        max_turns=remaining_turns,
-                        log_preview_len=_react_log_preview_len(ctx),
-                        timing_acc=timing_acc,
-                        usage_acc=usage_acc,
-                        max_step_tokens=max_step_tokens,
-                    )
-                except ExecutionStepError:
-                    raise
-                except Exception as e:
-                    logger.exception("ReAct loop failed: %s", e)
-                    raise ExecutionStepError(
-                        str(e),
-                        error_details={"error": str(e), "phase": "agent_invoke"},
-                    ) from e
-
-                try:
-                    _validate_submit_payload(
-                        loop_result.submit_payload,
-                        output_schema=output_schema,
-                    )
-                    break
-                except ExecutionStepError as exc:
-                    if (
-                        not _is_output_schema_validation_error(exc)
-                        or schema_attempt >= max_schema_attempts
-                    ):
-                        break
-                    logger.info(
-                        "ReAct _submit schema validation failed (attempt %s/%s); soft-retrying",
-                        schema_attempt,
-                        max_schema_attempts,
-                    )
-                    loop_messages = _append_submit_schema_feedback(
-                        loop_result.transcript,
-                        error=exc,
-                        output_schema=output_schema,
-                    )
-                    used_turns = _count_assistant_turns(loop_result.transcript)
-                    remaining_turns = max(1, turn_budget - used_turns)
-
-            if loop_result is None:
-                raise ExecutionStepError(
-                    "ReAct schema soft-retry produced no result",
-                    error_details={"code": "react_schema_retry_empty"},
-                )
-
+            loop_result = await self._run_loop_until_valid(
+                llm=llm_with_tools,
+                messages=_initial_messages(system_prompt, final_input),
+                gateway=gateway,
+                output_schema=output_schema,
+                turn_budget=max_turns,
+                max_step_tokens=max_step_tokens,
+                ctx=ctx,
+            )
             return await finalize_reason_step(
                 worker_definition=self._worker_definition,
                 ctx=ctx,
@@ -446,3 +344,116 @@ class BuiltinAdapter(AgentAdapterPort):
                 facts_extractors=facts_extractors,
                 validate_payload=_validate_submit_payload,
             )
+
+    async def _run_loop_until_valid(
+        self,
+        *,
+        llm: ChatModelPort,
+        messages: list[ChatMessage],
+        gateway: ToolGateway,
+        output_schema: dict[str, Any] | None,
+        turn_budget: int,
+        max_step_tokens: int | None,
+        ctx: dict[str, Any],
+    ) -> ReactLoopResult:
+        """Run the loop; on an answer that misses the schema, tell the model and resume.
+
+        The last answer is returned even if it is invalid: finalizing reports that.
+        """
+        remaining_turns = turn_budget
+        attempts_left = schema_retry_max_attempts()
+        tool_results: list[dict[str, Any]] | None = None
+        while True:
+            attempts_left -= 1
+            try:
+                result = await run_react_loop(
+                    llm=llm,
+                    initial_messages=messages,
+                    gateway=gateway,
+                    max_turns=remaining_turns,
+                    log_preview_len=_react_log_preview_len(ctx),
+                    timing_acc=_timing_acc_from_context(ctx),
+                    usage_acc=_usage_acc_from_context(ctx),
+                    max_step_tokens=max_step_tokens,
+                    earlier_tool_results=tool_results,
+                )
+            except ExecutionStepError:
+                raise
+            except Exception as e:
+                logger.exception("ReAct loop failed: %s", e)
+                raise ExecutionStepError(
+                    str(e),
+                    error_details={"error": str(e), "phase": "agent_invoke"},
+                ) from e
+            try:
+                _validate_submit_payload(result.submit_payload, output_schema=output_schema)
+                return result
+            except ExecutionStepError as exc:
+                if attempts_left <= 0 or not _is_output_schema_validation_error(exc):
+                    return result
+                logger.info(
+                    "ReAct _submit schema validation failed; resuming (%d attempt(s) left)",
+                    attempts_left,
+                )
+                messages = _append_submit_schema_feedback(
+                    result.transcript, error=exc, output_schema=output_schema
+                )
+            tool_results = result.tool_results
+            remaining_turns = max(1, turn_budget - _count_assistant_turns(result.transcript))
+
+    async def _run_simple_step(
+        self,
+        *,
+        system_prompt: str,
+        prompt_template: str,
+        arguments: dict[str, Any],
+        output_schema: dict[str, Any] | None,
+        ctx: dict[str, Any],
+        max_step_tokens: int | None,
+        max_completion_tokens: int | None,
+    ) -> StepResult:
+        timing_acc = _timing_acc_from_context(ctx)
+        final_input = resolve_step_prompt(
+            prompt_template=prompt_template, template_context={**arguments}
+        )
+        logger.info("Resolved prompt template: %s", final_input)
+        schema = resolve_effective_schema(output_schema)
+        if timing_acc is not None:
+            timing_acc.start("adapter_setup")
+        llm = self._build_llm(max_completion_tokens)
+        messages = _initial_messages(system_prompt, final_input)
+        if timing_acc is not None:
+            timing_acc.stop("adapter_setup", bucket="setup_ms")
+        try:
+            validated = await invoke_structured_output(
+                llm,
+                messages,
+                schema,
+                timing_acc=timing_acc,
+                usage_acc=_usage_acc_from_context(ctx),
+                max_step_tokens=max_step_tokens,
+            )
+        except ExecutionStepError:
+            raise
+        except Exception as e:
+            logger.exception("Structured simple step failed: %s", e)
+            raise ExecutionStepError(
+                str(e),
+                error_details={"error": str(e), "phase": "structured_invoke"},
+            ) from e
+
+        answer = ChatMessage(role="assistant", content=json.dumps(validated, ensure_ascii=False))
+        return await finalize_reason_step(
+            worker_definition=self._worker_definition,
+            ctx=ctx,
+            system_prompt=system_prompt,
+            prompt_template=prompt_template,
+            final_input=final_input,
+            allowed_tool_names=[],
+            transcript=[*messages, answer],
+            raw_payload=validated,
+            output_schema=output_schema,
+            tool_results=None,
+            facts_extractors=None,
+            validate_payload=validate_structured_payload,
+        )

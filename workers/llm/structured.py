@@ -21,7 +21,6 @@ from common.execution_timing import elapsed_ms
 from common.execution_usage import enforce_step_token_budget
 from common.governance import admit_and_validate
 from common.llm import ChatMessage, ChatModelPort, ChatResponse
-from workers.adapters.simple_schema import resolve_effective_schema
 from workers.adapters.state_utils import parse_json_object_from_assistant_text
 from workers.llm.finish import ensure_complete
 from workers.llm.output_schema import drop_absent_nulls
@@ -91,7 +90,8 @@ def _raise_schema_validation_failed(exc: Exception) -> NoReturn:
     ) from exc
 
 
-def _schema_retry_max_attempts() -> int:
+def schema_retry_max_attempts() -> int:
+    """How often a model may answer before a schema mismatch fails the step."""
     settings = get_settings()
     if not settings.llm_schema_retry_enabled:
         return 1
@@ -231,7 +231,7 @@ async def invoke_structured_output(
     retries, which the port handles.
     """
     working = list(messages)
-    max_attempts = _schema_retry_max_attempts()
+    max_attempts = schema_retry_max_attempts()
     accounting = _CallAccounting(timing_acc, usage_acc, max_step_tokens)
 
     for attempt in range(1, max_attempts + 1):
@@ -272,9 +272,3 @@ def _append_json_mode_instruction(
     if not system_seen:
         out.insert(0, ChatMessage(role="system", content=appendix.strip()))
     return out
-
-
-__all__ = [
-    "invoke_structured_output",
-    "resolve_effective_schema",
-]

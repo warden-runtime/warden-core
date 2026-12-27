@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from common.agent_adapter import ExecutionStepError
+from workers.tool_refusal import ToolCallRefused
 
 if TYPE_CHECKING:
     from common.resource_specs import ResourceSpec
@@ -50,7 +51,7 @@ class ResourceAllowlist:
     def assert_allowed(self, uri: str) -> str:
         matched = self.match_template(uri)
         if matched is None:
-            raise ExecutionStepError(
+            raise ToolCallRefused(
                 f"Resource URI {uri!r} is not in the step allowlist.",
                 error_details={
                     "code": "RESOURCE_NOT_ALLOWED",
@@ -96,7 +97,7 @@ def _normalized_uri_path(uri: str) -> str:
     parts = urlsplit(uri)
     path = unquote(parts.path)
     if _CONTROL_CHAR_RE.search(path):
-        raise ExecutionStepError(
+        raise ToolCallRefused(
             "Resource URI path contains control characters.",
             error_details={"code": "RESOURCE_URI_CONTROL_CHARS", "resource_uri": uri},
         )
@@ -106,7 +107,7 @@ def _normalized_uri_path(uri: str) -> str:
         if segment in ("", "."):
             continue
         if segment == "..":
-            raise ExecutionStepError(
+            raise ToolCallRefused(
                 "Resource URI path traversal detected.",
                 error_details={"code": "RESOURCE_URI_TRAVERSAL", "resource_uri": uri},
             )
@@ -136,7 +137,7 @@ def _validate_bound_variables(
             )
         expected = str(saga_vars[name])
         if bound_value != expected:
-            raise ExecutionStepError(
+            raise ToolCallRefused(
                 f"Resource URI variable {name!r} mismatch.",
                 error_details={
                     "code": "RESOURCE_URI_VAR_MISMATCH",
@@ -158,7 +159,7 @@ def validate_and_bind_resource_uri(
     if not placeholders:
         return {}
     if _contains_traversal_tokens(runtime_uri):
-        raise ExecutionStepError(
+        raise ToolCallRefused(
             "Resource URI traversal/smuggling token detected.",
             error_details={
                 "code": "RESOURCE_URI_TRAVERSAL",
@@ -179,7 +180,7 @@ def validate_and_bind_resource_uri(
             names.append(part)
     match = re.fullmatch("".join(regex_parts), normalized_runtime)
     if match is None:
-        raise ExecutionStepError(
+        raise ToolCallRefused(
             "Resource URI does not satisfy allowlist template variables.",
             error_details={
                 "code": "RESOURCE_URI_TEMPLATE_BINDING_FAILED",
