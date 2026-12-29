@@ -45,12 +45,17 @@ def forward_step_has_rollback_output(step: SagaStepInstance) -> bool:
     return bool(inner) if inner is not None else bool(merged)
 
 
+# The step failed, but what it did may have taken effect.
+RESULT_NOT_SAVED = "RESULT_NOT_SAVED"
+DIRTY_FAILURE_CODES = frozenset({"SYSTEM_CRASH", RESULT_NOT_SAVED})
+
+
 def is_dirty_forward_step(step: SagaStepInstance) -> bool:
-    """Forward step failed without a reliable completed output (timeout / crash)."""
+    """Forward step failed without a reliable completed output (timeout / crash / lost result)."""
     if step.status == StepStatus.TIMED_OUT:
         return True
     details = step.error_details if isinstance(step.error_details, dict) else {}
-    return details.get("code") == "SYSTEM_CRASH"
+    return details.get("code") in DIRTY_FAILURE_CODES
 
 
 def build_compensation_metadata(

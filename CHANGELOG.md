@@ -53,6 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A step result with a NUL character, a lone surrogate, NaN, or an infinity left its saga ``RUNNING`` forever: Postgres rejected the result and the engine was never told. Such characters are now stored as U+FFFD and such numbers as null. A result that still cannot be saved fails the step with ``RESULT_NOT_SAVED``, and compensation includes the step's own undo.
+- ``POST /v1/sagas/start`` answered HTTP 500 when the request contained such a character or number. It now answers 400 and names the field.
 - A step whose failure was already reported could run a second time, side effects included, if the worker died before settling the command. A reported failure now finishes the command, as a success does.
 - ``retry-compensation`` did nothing for an undo that had run and failed: the new command had the key of the old one and was dropped as a duplicate. The undo now runs again, with the same tool idempotency key.
 - ``retry-step`` and ``retry-compensation`` no longer run work again while its result is waiting for the engine, unless forced; both answer ``claim_active``. ``retry-compensation`` answered HTTP 500 while a worker held the claim.

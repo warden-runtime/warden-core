@@ -25,6 +25,7 @@ from common.compensation import (
     undo_timeout_seconds,
 )
 from common.compensation_context import (
+    DIRTY_FAILURE_CODES,
     compensation_parameter_context,
     step_output_for_saga_context,
     worker_snapshot_for_compensation,
@@ -1999,7 +2000,7 @@ async def _apply_step_failure_lifecycle(
         )
         return
 
-    is_dirty_failure = step.status == StepStatus.TIMED_OUT or code == "SYSTEM_CRASH"
+    is_dirty_failure = step.status == StepStatus.TIMED_OUT or code in DIRTY_FAILURE_CODES
     start_compensation_seq = step.forward_seq if is_dirty_failure else step.forward_seq - 1
 
     if start_compensation_seq < 0:

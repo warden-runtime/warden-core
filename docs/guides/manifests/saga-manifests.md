@@ -169,6 +169,7 @@ tools:
 | either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
 | either | `CONTEXT_OVERFLOW` | The conversation no longer fits the model's context window. Return less from tools, lower `max_turns`, or split the step |
 | either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
+| any step | `RESULT_NOT_SAVED` | The step ran but its result could not be saved. It may have taken effect, so compensation includes its own undo |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
 | either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
 

@@ -809,7 +809,7 @@ async def _execute_retry_forward(
     _assert_awaiting_recovery_forward(saga, step, recovery_kind="retry-forward")
     if is_dirty_forward_step(step) and not allow_destructive:
         raise RecoveryConflictError(
-            "retry-forward on a dirty failure (timeout/SYSTEM_CRASH) requires "
+            "retry-forward on a dirty failure (timeout/SYSTEM_CRASH/RESULT_NOT_SAVED) requires "
             "allow_destructive=true (risk of duplicate side effects)."
         )
     _enforce_commit_force_gating(

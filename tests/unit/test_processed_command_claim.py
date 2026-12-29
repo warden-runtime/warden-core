@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from common.contracts import CommandType
+from common.contracts import CommandType, EventType
 from common.messaging.protocols import DeliveryLostError
 from common.models import ProcessedCommand
 from common.plugins.context import ExecutionScope
@@ -76,6 +76,7 @@ async def test_finalize_success_skips_emit_when_superseded():
             handler_started_at=datetime.now(UTC) - timedelta(minutes=5),
             result_event_type="STEP_COMPLETED",
             output={},
+            failure_event_type=EventType.STEP_FAILED,
             emit=emit,
         )
     emit.assert_not_awaited()

@@ -109,7 +109,7 @@ Right before Warden figures out the arguments for your cleanup step, it injects 
 | Field | Meaning |
 |-------|---------|
 | `blind_cleanup` | Forward step has no usable output (timeout or crash before output was written). |
-| `dirty_failure` | Forward step is `TIMED_OUT` or `SYSTEM_CRASH`. |
+| `dirty_failure` | Forward step is `TIMED_OUT`, `SYSTEM_CRASH`, or `RESULT_NOT_SAVED`. |
 | `has_forward_output` | Structured output exists for JSONPath. |
 | `idempotency_key` | Command key (`comp-{trace}-{undo_span}`). |
 | `undo_span_id` / `forward_span_id` | Child and forward span IDs. |

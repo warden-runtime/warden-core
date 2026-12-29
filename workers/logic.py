@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 
 from common.agent_adapter import CompensationResult, StepResult
 from common.catalog_errors import CatalogError
+from common.compensation_context import RESULT_NOT_SAVED
 from common.contracts import (
     CommandType,
     CompensationFailedEvent,
@@ -22,12 +23,14 @@ from common.contracts import (
     StepFailedResultEvent,
     coerce_worker_command_dict,
 )
+from common.error_details import build_step_error_details
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import (
     WorkerUsageAccumulator,
     effective_max_completion_tokens,
     effective_max_step_tokens,
 )
+from common.messaging.postgres import is_transient_db_error
 from common.messaging.protocols import DeliveryReleasedError
 from common.models import ProcessedCommand, ProviderSecret
 from common.outbox import emit_saga_event
@@ -40,6 +43,7 @@ from common.processed_command_claim import (
 )
 from common.processed_command_reap import reap_stale_claim_by_key
 from common.schemas.worker import WorkerBlueprint, parse_worker_blueprint
+from common.storable_json import storable_json
 from common.telemetry import trace_boundary
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS
 from common.worker_ref import assert_worker_snapshot_version, require_worker_definition
@@ -406,25 +410,30 @@ async def _run_forward_command(
     else:
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
-        await _finalize_success(
+        output = storable_json(result.output)
+        saved = await _finalize_success(
             scope=scope,
             worker_definition=worker_definition,
             idempotency_key=idempotency_key,
             claim_token=claim_token,
             handler_started_at=handler_started_at,
             result_event_type=EventType.STEP_COMPLETED.value,
-            output=result.output,
+            output=output,
+            failure_event_type=EventType.STEP_FAILED,
             emit=lambda active_conn: _emit_step_completed(
                 active_conn,
                 namespace=namespace,
                 saga_trace_id=saga_trace_id,
                 step_span_id=step_span_id,
-                output=result.output,
+                output=output,
                 timing=wire_timing,
                 usage=wire_usage,
             ),
+            timing=wire_timing,
+            usage=wire_usage,
         )
-        logger.info(success_log_message, step_span_id)
+        if saved:
+            logger.info(success_log_message, step_span_id)
 
 
 async def _run_compensation_command(
@@ -472,6 +481,7 @@ async def _run_compensation_command(
     else:
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
+        output = storable_json(result.output)
 
         async def _emit_compensated(active_conn: BaseDBAsyncClient) -> None:
             await report_result(
@@ -479,7 +489,7 @@ async def _run_compensation_command(
                 trace_id=saga_trace_id,
                 span_id=step_span_id,
                 event_type=EventType.STEP_COMPENSATED,
-                output=result.output,
+                output=output,
                 timing=wire_timing,
                 usage=wire_usage,
                 conn=active_conn,
@@ -492,8 +502,11 @@ async def _run_compensation_command(
             claim_token=claim_token,
             handler_started_at=handler_started_at,
             result_event_type=EventType.STEP_COMPENSATED.value,
-            output=result.output,
+            output=output,
+            failure_event_type=EventType.COMPENSATION_FAILED,
             emit=_emit_compensated,
+            timing=wire_timing,
+            usage=wire_usage,
         )
 
 
@@ -506,9 +519,17 @@ async def _finalize_success(
     handler_started_at: datetime,
     result_event_type: str,
     output: dict[str, Any] | None,
+    failure_event_type: EventType,
     emit: Callable[[BaseDBAsyncClient], Awaitable[None]],
-    conn: BaseDBAsyncClient | None = None,
-) -> None:
+    timing: dict[str, Any] | None = None,
+    usage: dict[str, Any] | None = None,
+) -> bool:
+    """Save the result; if that is impossible, report a failure so the saga does not wait forever.
+
+    Returns whether the result was saved. Transient database errors propagate: the consumer
+    retries those.
+    """
+
     async def _write(active_conn: BaseDBAsyncClient) -> None:
         if not await mark_claim_result_emitted(
             idempotency_key=idempotency_key,
@@ -531,11 +552,33 @@ async def _finalize_success(
             result_event_type=result_event_type,
         )
 
-    if conn is not None:
-        await _write(conn)
-    else:
+    try:
         async with in_transaction() as active_conn:
             await _write(active_conn)
+    except ClaimLostError:
+        raise
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
+        logger.exception("Could not save the result of step %s", scope.step_span_id)
+        message = f"The step ran, but its result could not be saved ({type(exc).__name__})."
+        await _finalize_failure(
+            scope=scope,
+            worker_definition=worker_definition,
+            idempotency_key=idempotency_key,
+            claim_token=claim_token,
+            handler_started_at=handler_started_at,
+            namespace=scope.namespace,
+            saga_trace_id=scope.trace_id,
+            step_span_id=scope.step_span_id,
+            event_type=failure_event_type,
+            output=build_step_error_details(code=RESULT_NOT_SAVED, message=message),
+            error_code=RESULT_NOT_SAVED,
+            timing=timing,
+            usage=usage,
+        )
+        return False
+    return True
 
 
 async def _finalize_adapter_resolution_failure(
@@ -639,6 +682,8 @@ async def _finalize_failure(
     usage: dict[str, Any] | None = None,
     conn: BaseDBAsyncClient | None = None,
 ) -> None:
+    output = storable_json(output)
+
     async def _write(active_conn: BaseDBAsyncClient) -> None:
         # Finished, like a success: a redelivery must not run the step again.
         if not await mark_claim_result_emitted(

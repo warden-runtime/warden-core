@@ -22,6 +22,7 @@ from common.contracts import (
     WorkerEvent,
 )
 from common.messaging import MessageQueueProducer
+from common.storable_json import storable_json
 
 OutboxPayload = (
     WorkerCommand
@@ -94,7 +95,7 @@ async def emit_saga_event(
     carrier = {}
     inject(carrier)
 
-    payload = payload_schema.model_dump(mode="json", exclude_none=True)
+    payload = storable_json(payload_schema.model_dump(mode="json", exclude_none=True))
 
     from common.config import get_settings
 
