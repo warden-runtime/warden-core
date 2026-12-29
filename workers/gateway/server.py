@@ -34,12 +34,16 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
     from common.execution_timing import WorkerTimingAccumulator
+    from mcp.server.context import ServerRequestContext
     from starlette.types import Receive, Scope, Send
     from workers.gateway.gateway import ToolGateway
 
 logger = logging.getLogger(__name__)
 
 _SHUTDOWN_GRACE_S = 5
+# Clients take silence for a dead server: Claude's Agent SDK drops a call after 60 seconds,
+# asks the model to go on, and the model calls again while the first call still runs.
+_PROGRESS_INTERVAL_S = 20.0
 
 
 def _error_text(code: str, message: str) -> str:
@@ -70,7 +74,8 @@ class AgentAttempt:
         self._context = contextvars.copy_context()
         self._sessions = StreamableHTTPSessionManager(
             Server("warden", on_list_tools=self._list_tools, on_call_tool=self._call_tool),
-            json_response=True,
+            # Answers are streamed, so that progress can be sent before the result.
+            json_response=False,
             stateless=True,
         )
 
@@ -105,7 +110,7 @@ class AgentAttempt:
         )
 
     async def _call_tool(
-        self, _ctx: Any, params: mcp_types.CallToolRequestParams
+        self, ctx: ServerRequestContext, params: mcp_types.CallToolRequestParams
     ) -> mcp_types.CallToolResult:
         # A task of its own: it ends with the attempt, not with the agent's connection.
         call = asyncio.create_task(
@@ -113,7 +118,10 @@ class AgentAttempt:
         )
         self._calls.add(call)
         call.add_done_callback(self._calls.discard)
-        await asyncio.wait({call})
+        beats = 0
+        while not (await asyncio.wait({call}, timeout=_PROGRESS_INTERVAL_S))[0]:
+            beats += 1
+            await ctx.session.report_progress(beats)
         if call.cancelled():
             return _tool_reply(_error_text("ATTEMPT_OVER", "this attempt has ended"), True)
         return call.result()

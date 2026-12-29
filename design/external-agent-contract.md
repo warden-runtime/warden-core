@@ -151,6 +151,11 @@ policy, which use the results Warden saw.
 An MCP source that cannot be reached when the step starts fails the step before the agent
 is called.
 
+While a call runs, the gateway sends an MCP progress notification every 20 seconds, because
+clients take silence for a dead server and call again. MCP's Tasks extension (answer with a
+ticket, collect the result later) would also survive a dropped connection, but in December
+2026 few clients support it and Claude's Agent SDK has it off by default.
+
 The built-in loop follows the same rule for refused calls, including resources and skills. It still fails the step on a hard
 tool error; that goes away when it moves onto this contract.
 

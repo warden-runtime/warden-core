@@ -28,7 +28,7 @@ from starlette.responses import JSONResponse, Response
 from tests.fake_mcp import FakeMcpServer, FakeTool, install_servers
 from tests.worker_hydration_helpers import seed_forward_step
 from workers.adapters import external
-from workers.gateway import sources
+from workers.gateway import ToolGateway, server, sources
 from workers.gateway.server import agent_gateway
 from workers.logic import handle_worker_command
 
@@ -81,11 +81,13 @@ class Visit:
     headers: dict[str, str]
 
     @asynccontextmanager
-    async def tools(self, token: str | None = None) -> AsyncIterator[Client]:
+    async def tools(
+        self, token: str | None = None, silence_limit: float = 30
+    ) -> AsyncIterator[Client]:
         access = self.body["tools"]
         headers = {"Authorization": f"Bearer {token or access['token']}"}
         async with (
-            httpx2.AsyncClient(headers=headers, timeout=30) as http,
+            httpx2.AsyncClient(headers=headers, timeout=silence_limit) as http,
             Client(streamable_http_client(access["url"], http_client=http)) as client,
         ):
             yield client
@@ -434,6 +436,33 @@ async def test_timeout_ends_the_attempt_and_its_running_tool_call(monkeypatch) -
     assert started.is_set()
     assert stopped.is_set()
     assert await agent.visits[0].raw_status() == 401
+
+
+async def test_slow_tool_call_keeps_an_impatient_client_waiting(monkeypatch, orders) -> None:
+    real_call = ToolGateway.call
+
+    async def slow_call(self: ToolGateway, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(1)
+        return await real_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(ToolGateway, "call", slow_call)
+    monkeypatch.setattr(server, "_PROGRESS_INTERVAL_S", 0.1)
+    beats: list[float] = []
+
+    async def on_progress(progress: float, _total: float | None, _message: str | None) -> None:
+        beats.append(progress)
+
+    async def script(visit: Visit) -> dict[str, Any]:
+        async with visit.tools(silence_limit=0.5) as client:
+            result = await client.call_tool(
+                "get_order", {"order_id": "1234"}, progress_callback=on_progress
+            )
+        return completed(approve="40" in result.content[0].text)
+
+    result = await run(ScriptedAgent([script]))
+    assert result["data"] == {"approve": True}
+    assert len(orders.calls) == 1
+    assert beats == sorted(beats) and len(beats) >= 3
 
 
 async def test_worker_that_lost_the_step_forwards_no_more_calls(orders) -> None:

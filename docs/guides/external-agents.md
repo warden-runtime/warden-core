@@ -103,6 +103,8 @@ Every call goes through the worker's [tool gateway](manifests/mcp-and-tools.md#a
 | `Error: RESOURCE_…` or `Error: SKILL_…` | `read_resource` or `load_skill` could not serve the request, for example because the step doesn't allow it |
 | Any other `Error:` | The tool's own error |
 
+While a tool runs, Warden sends an MCP progress notification every 20 seconds to clients that ask for progress. Claude's Agent SDK does, and keeps waiting. If your client gives up on slow calls anyway, raise its limit: a call it drops **keeps running**, so calling again runs the tool twice.
+
 HTTP 401 means the attempt is over. Stop working on it.
 
 [Facts](manifests/saga-manifests.md) are built from the results Warden saw, not from what your agent reports.
