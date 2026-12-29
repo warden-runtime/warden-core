@@ -40,6 +40,7 @@ class FakeTool:
     schema: dict[str, Any] = field(default_factory=lambda: dict(NO_ARGUMENTS))
     reply: str | Callable[[dict[str, Any]], str] = '{"ok": true}'
     is_error: bool = False
+    result: mcp_types.CallToolResult | None = None  # instead of ``reply``
     description: str = "A fake tool."
 
 
@@ -64,6 +65,8 @@ class FakeMcpServer:
         arguments = params.arguments or {}
         self.calls.append(FakeCall(params.name, arguments, dict(params.meta or {})))
         tool = next(t for t in self.tools if t.name == params.name)
+        if tool.result is not None:
+            return tool.result
         text = tool.reply if isinstance(tool.reply, str) else tool.reply(arguments)
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=text)], is_error=tool.is_error

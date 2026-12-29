@@ -71,11 +71,7 @@ class HeldClaim:
 
 
 def _stale_after_s() -> float:
-    settings = get_settings()
-    return min(
-        settings.processed_command_stale_claim_seconds,
-        settings.outbox_stale_in_progress_seconds,
-    )
+    return get_settings().stale_after_seconds
 
 
 async def _renew_until_lost(claim: HeldClaim, *, stale_after_s: float) -> None:

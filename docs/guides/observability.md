@@ -32,7 +32,7 @@ If a step stays `IN_PROGRESS` with no worker progress, do **not** patch `saga_st
 
 | Symptom | First checks | Recovery path |
 |---------|--------------|---------------|
-| `IN_PROGRESS`, worker crashed mid-command | Worker logs for `trace_id`; `processed_commands` idempotency row | Wait for claim reap (`WORKER_STALE_CLAIM_SECONDS`, default 120s) to clear stale claims and redeliver the outbox command |
+| `IN_PROGRESS`, worker crashed mid-command | Worker logs for `trace_id`; `processed_commands` idempotency row | Wait for claim reap (`WARDEN_STALE_AFTER_SECONDS`, default 120s) to clear stale claims and redeliver the outbox command |
 | `COMPENSATING` with failed undo step | Worker logs for `EXECUTE_COMPENSATION` | Fix environment; see [Saga recovery](cli/saga-recovery.md) |
 
 ```sql

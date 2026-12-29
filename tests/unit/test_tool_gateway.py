@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -10,8 +12,9 @@ from common.agent_adapter import ExecutionStepError
 from common.plugins.context import ExecutionScope
 from common.plugins.registry import get_registry
 from common.skills import LOAD_SKILL_TOOL_NAME
+from mcp import types as mcp_types
 from tests.fake_mcp import FakeMcpServer, FakeTool, install_servers
-from workers.gateway import ToolArgumentsRejected, ToolGateway
+from workers.gateway import ToolArgumentsRejected, ToolGateway, sources
 from workers.gateway.routes import IDEMPOTENCY_META_KEY
 from workers.resource_runtime import READ_RESOURCE_TOOL_NAME
 
@@ -268,7 +271,134 @@ async def test_hooks_see_requests_rejections_and_results(monkeypatch):
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "structured", "expected"),
+    [
+        ([], {"total": 40}, '{"total": 40}'),
+        ([mcp_types.TextContent(type="text", text="40")], {"total": 40}, "40"),
+        (
+            [
+                mcp_types.EmbeddedResource(
+                    type="resource",
+                    resource=mcp_types.TextResourceContents(uri="file:///a", text="hello"),
+                )
+            ],
+            None,
+            "hello",
+        ),
+        (
+            [mcp_types.ResourceLink(type="resource_link", uri="file:///a", name="a")],
+            None,
+            "[Resource link: file:///a]",
+        ),
+        (
+            [mcp_types.AudioContent(type="audio", data="AA==", mime_type="audio/wav")],
+            None,
+            "[Audio: audio/wav]",
+        ),
+        (
+            [mcp_types.ImageContent(type="image", data="AA==", mime_type="image/png")],
+            None,
+            "[Image: image/png]",
+        ),
+    ],
+)
+async def test_every_kind_of_result_reaches_the_agent(monkeypatch, content, structured, expected):
+    result = mcp_types.CallToolResult(content=content, structured_content=structured)
+    async with open_refund(monkeypatch, refund_server(result=result)) as gateway:
+        reply = await gateway.call("refund", {"account": "a", "amount": 1})
+    assert reply.text == expected
+
+
 # --- sources ---
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_step_does_not_go_on_with_its_other_sources(monkeypatch):
+    connect = sources.connect_to_source
+    connecting = asyncio.Event()
+
+    async def hang(_reader, _writer) -> None:
+        connecting.set()
+        await asyncio.Event().wait()
+
+    bank = refund_server()
+    worker = install_servers(monkeypatch, hung=bank, bank=bank)
+    connect_fake = sources.connect_to_source
+    server = await asyncio.start_server(hang, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp"
+
+    async def connect_either(source, stack):
+        if source["name"] == "hung":
+            return await connect({"url": url}, stack)
+        return await connect_fake(source, stack)
+
+    monkeypatch.setattr(sources, "connect_to_source", connect_either)
+
+    async def step() -> None:
+        async with ToolGateway.open(
+            worker_definition=worker, tool_specs=[{"name": "refund"}]
+        ) as gateway:
+            await gateway.call("refund", {"account": "a", "amount": 1})
+
+    task = asyncio.create_task(step())
+    await asyncio.wait_for(connecting.wait(), 5)
+    task.cancel()
+    await asyncio.wait({task}, timeout=5)
+    server.close()
+    assert task.cancelled()
+    assert bank.calls == []
+
+
+async def _hang_up(reader, writer) -> None:
+    await reader.read(1)
+    writer.close()
+
+
+@pytest.fixture(params=["port closed", "hangs up", "exits"])
+async def broken_source(request):
+    server = await asyncio.start_server(_hang_up, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp"
+    if request.param != "hangs up":
+        server.close()
+    yield (
+        {"name": "broken", "transport": "stdio", "command": "false"}
+        if request.param == "exits"
+        else {"name": "broken", "url": url}
+    )
+    server.close()
+
+
+@pytest.mark.asyncio
+async def test_broken_source_is_skipped_when_its_tools_are_not_needed(monkeypatch, broken_source):
+    connect = sources.connect_to_source
+    bank = refund_server()
+    install_servers(monkeypatch, bank=bank)
+    connect_fake = sources.connect_to_source
+
+    async def connect_either(source, stack):
+        return await (connect_fake if source["name"] == "bank" else connect)(source, stack)
+
+    monkeypatch.setattr(sources, "connect_to_source", connect_either)
+    worker = SimpleNamespace(tool_sources=[broken_source, {"name": "bank"}])
+    async with ToolGateway.open(
+        worker_definition=worker, tool_specs=[{"name": "refund"}]
+    ) as gateway:
+        await asyncio.sleep(0.05)  # a cancellation still under way would end the step here
+        await gateway.call("refund", {"account": "a", "amount": 1})
+    assert len(bank.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_broken_source_is_named_when_its_tools_are_needed(broken_source):
+    worker = SimpleNamespace(tool_sources=[broken_source])
+    with pytest.raises(ExecutionStepError) as exc:
+        async with ToolGateway.open(worker_definition=worker, tool_specs=[{"name": "refund"}]):
+            pass
+    assert code_of(exc) == "MCP_UNAVAILABLE"
+    assert "'broken'" in str(exc.value)
+    assert "Cancelled" not in str(exc.value)
 
 
 @pytest.mark.asyncio

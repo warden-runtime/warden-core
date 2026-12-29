@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -27,8 +28,6 @@ from workers.tool_names import (
 )
 
 if TYPE_CHECKING:
-    from contextlib import AsyncExitStack
-
     from common.resource_specs import ResourceSpec
     from common.schemas.worker import WorkerBlueprint
     from mcp import ClientSession
@@ -62,29 +61,53 @@ class Discovery:
         """Connect one source. A source that fails is recorded so others can still serve tools."""
         name = source.get("name")
         try:
-            session = await sources.connect_to_source(source, stack)
-            if session is None:
-                await self._record_failure(source, "connect_skipped_or_unsupported", "skipped")
-                return
-            await self._report_source(source, outcome="connected")
-            self.sessions.append((name, session))
-            if self.allowlist is not None:
-                self.resource_coverage[name] = await self._covers_resources(session, name)
-            await self._add_tools(session, name)
-        except (KeyboardInterrupt, SystemExit, ExecutionStepError):
+            # A stack of its own: a broken connection cancels this task until it is closed.
+            async with AsyncExitStack() as connection:
+                session = await sources.connect_to_source(source, connection)
+                if session is None:
+                    await self._record_failure(source, "connect_skipped_or_unsupported", "skipped")
+                    return
+                covers_resources = self.allowlist is not None and await self._covers_resources(
+                    session, name
+                )
+                tools = await self._list_tools(session, source)
+                stack.push_async_exit(connection.pop_all())
+        except ExecutionStepError:
             raise
-        except BaseException as exc:
-            detail = format_exception_chain(exc)
-            logger.warning("Skipping MCP source %s: %s", name or source, detail, exc_info=True)
-            await self._record_failure(source, detail, "failed")
+        except Exception as exc:
+            await self._skip(source, exc)
+            return
+        self.sessions.append((name, session))
+        if self.allowlist is not None:
+            self.resource_coverage[name] = covers_resources
+        if tools is not None:
+            await self._report_source(source, outcome="connected")
+            await self._add_tools(tools, session, name)
 
-    async def _add_tools(self, session: ClientSession, source_name: str | None) -> None:
-        for mcp_tool in await sources.list_tools_paginated(
-            session,
-            timeout_s=sources.MCP_CALL_TIMEOUT_S,
-            max_pages=sources.MCP_LIST_MAX_PAGES,
-            max_items=sources.MCP_LIST_MAX_ITEMS,
-        ):
+    async def _list_tools(
+        self, session: ClientSession, source: dict[str, Any]
+    ) -> list[McpTool] | None:
+        """The source's tools. None when it cannot list any; it may still serve resources."""
+        try:
+            return await sources.list_tools_paginated(
+                session,
+                timeout_s=sources.MCP_CALL_TIMEOUT_S,
+                max_pages=sources.MCP_LIST_MAX_PAGES,
+                max_items=sources.MCP_LIST_MAX_ITEMS,
+            )
+        except Exception as exc:
+            await self._skip(source, exc)
+            return None
+
+    async def _skip(self, source: dict[str, Any], exc: Exception) -> None:
+        detail = format_exception_chain(exc)
+        logger.info("Skipping MCP source %s: %s", source.get("name") or source.get("url"), detail)
+        await self._record_failure(source, detail, "failed")
+
+    async def _add_tools(
+        self, tools: list[McpTool], session: ClientSession, source_name: str | None
+    ) -> None:
+        for mcp_tool in tools:
             entry = matching_allowlist_entry(mcp_tool.name, list(self._specs))
             if entry is None or mcp_tool.name in self._loaded_ids:
                 continue

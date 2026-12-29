@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -14,6 +15,7 @@ from common.llm import ToolDefinition
 from common.plugins.registry import get_registry
 from common.utils import format_exception_chain
 from workers.gateway.arguments import ToolArgumentsRejected, agent_facing_schema
+from workers.resource_runtime import normalize_resource_content
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -193,7 +195,7 @@ class McpRoute:
         meta: Any = {IDEMPOTENCY_META_KEY: idempotency_key} if idempotency_key else None
         logger.info("Calling MCP tool %s with %s", self.tool_id, arguments)
         response: Any = await self.session.call_tool(self.tool_id, arguments=arguments, meta=meta)
-        text = _content_text(response.content)
+        text = _result_text(response)
         if not response.is_error:
             return ToolResult(tool=self.tool_id, text=text)
         detail = text if text.strip() else "tool returned isError with no text content"
@@ -225,11 +227,18 @@ def with_idempotency_argument(
     return {**arguments, WARDEN_TOOL_IDEMPOTENCY_KEY: key}
 
 
-def _content_text(content: list[Any]) -> str:
-    parts: list[str] = []
-    for block in content:
-        if block.type == "text":
-            parts.append(block.text)
-        elif block.type == "image":
-            parts.append(f"[Image: {block.mime_type}]")
-    return "\n".join(parts)
+def _result_text(response: Any) -> str:
+    """Everything the tool returned, as text; what cannot be shown is named, never dropped."""
+    if not response.content and response.structured_content is not None:
+        return json.dumps(response.structured_content, ensure_ascii=False)
+    return "\n".join(_block_text(block) for block in response.content)
+
+
+def _block_text(block: Any) -> str:
+    if block.type == "text":
+        return block.text
+    if block.type == "resource":
+        return normalize_resource_content([block.resource])[0]
+    if block.type == "resource_link":
+        return f"[Resource link: {block.uri}]"
+    return f"[{block.type.capitalize()}: {block.mime_type}]"

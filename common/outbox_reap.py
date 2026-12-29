@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 def stale_outbox_cutoff(*, now: datetime | None = None) -> datetime:
     settings = get_settings()
     moment = now if now is not None else datetime.now(UTC)
-    return moment - timedelta(seconds=settings.outbox_stale_in_progress_seconds)
+    return moment - timedelta(seconds=settings.stale_after_seconds)
 
 
 def _row_updated_at(row: dict[str, Any]) -> datetime:

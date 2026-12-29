@@ -188,6 +188,8 @@ class ExternalAgentAdapter(AgentAdapterPort):
         """
         del max_turns, max_step_tokens, max_completion_tokens, agent_adapter
         ctx = context or self._context
+        # Connecting to tools uses up the step's time too.
+        deadline = asyncio.get_running_loop().time() + float(ctx["timeout_seconds"])
         headers = _request_headers(self._agent)
         async with ToolGateway.open(
             worker_definition=self._worker_definition,
@@ -210,7 +212,9 @@ class ExternalAgentAdapter(AgentAdapterPort):
                 "input": arguments,
                 "output_schema": output_schema,
             }
-            attempt, output = await self._run_attempts(gateway, headers=headers, task=task, ctx=ctx)
+            attempt, output = await self._run_attempts(
+                gateway, headers=headers, task=task, ctx=ctx, deadline=deadline
+            )
 
         return await finalize_reason_step(
             worker_definition=self._worker_definition,
@@ -234,10 +238,10 @@ class ExternalAgentAdapter(AgentAdapterPort):
         headers: dict[str, str],
         task: dict[str, Any],
         ctx: dict[str, Any],
+        deadline: float,
     ) -> tuple[AgentAttempt, dict[str, Any]]:
         """Return the attempt that completed; retry only while no tool call went through."""
         clock = asyncio.get_running_loop().time
-        deadline = clock() + float(ctx["timeout_seconds"])
         timing = ctx.get("timing")
         # No read timeout: the worker cancels the step when its time runs out.
         timeout = httpx2.Timeout(None, connect=_CONNECT_TIMEOUT_S)

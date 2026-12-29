@@ -100,8 +100,8 @@ Two background maintenance loops run in the worker and engine processes:
 
 | Loop | What it watches | Default threshold | Action |
 |------|-----------------|-------------------|--------|
-| Claim reap | Stale worker claims | `WORKER_STALE_CLAIM_SECONDS` (**120** s without renewal) | Clears unfinished claims so commands can be redelivered |
-| Outbox reap | Stale `IN_PROGRESS` outbox rows | `OUTBOX_STALE_IN_PROGRESS_SECONDS` (**120** s without renewal) | Resets rows to `PENDING` for redelivery |
+| Claim reap | Stale worker claims | `WARDEN_STALE_AFTER_SECONDS` (**120** s without renewal) | Clears unfinished claims so commands can be redelivered |
+| Outbox reap | Stale `IN_PROGRESS` outbox rows | `WARDEN_STALE_AFTER_SECONDS` (**120** s without renewal) | Resets rows to `PENDING` for redelivery |
 
 Running workers renew both, so long steps are safe at the default. A step whose worker crashed starts again from the beginning on another worker, with a fresh `timeout_seconds`. If you see frequent `claim_superseded` log lines, workers are stalling for longer than the window; see [Recovery timeouts](../../getting-started/configuration.md#recovery-timeouts).
 

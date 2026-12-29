@@ -305,13 +305,12 @@ The **engine** stops in the same way, within 10 seconds and with nothing to conf
 
 ## Recovery timeouts {/* #recovery-timeouts */}
 
-Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so these windows do **not** need to exceed step duration. They set how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).
+Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so this window does **not** need to exceed step duration. It sets how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).
 
 | Variable | Default | Consumer | Purpose |
 |----------|---------|----------|---------|
-| `WORKER_STALE_CLAIM_SECONDS` | `120` | worker | Reap unfinished `processed_commands` claims not renewed for this long. Renewal runs every quarter of the smaller of this and `OUTBOX_STALE_IN_PROGRESS_SECONDS` |
+| `WARDEN_STALE_AFTER_SECONDS` | `120` | engine, worker | Work in progress (a worker's claim, an outbox row) not renewed for this long is delivered again. Minimum `60`. Running workers renew theirs every quarter of it. Set the same value on engine and workers |
 | `WORKER_CLAIM_REAP_INTERVAL_SECONDS` | `60` | worker | Claim reap tick interval |
-| `OUTBOX_STALE_IN_PROGRESS_SECONDS` | `120` | engine, worker | Reap outbox rows `IN_PROGRESS` and not updated for this long |
 | `OUTBOX_REAP_INTERVAL_SECONDS` | `60` | engine, worker | Outbox reap tick interval |
 | `OUTBOX_REAP_BATCH_SIZE` | `20` | engine, worker | Max rows reaped per tick per topic |
 | `OUTBOX_POLL_INTERVAL_S` | `1.0` | engine, worker | Idle wait / safety-poll interval for the Postgres outbox consumer |

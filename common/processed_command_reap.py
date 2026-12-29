@@ -21,7 +21,7 @@ def stale_claim_cutoff(*, now: datetime | None = None) -> datetime:
     """Unfinished claims whose last heartbeat is older than this are stale."""
     settings = get_settings()
     moment = now if now is not None else datetime.now(UTC)
-    return moment - timedelta(seconds=settings.processed_command_stale_claim_seconds)
+    return moment - timedelta(seconds=settings.stale_after_seconds)
 
 
 def claim_is_stale(

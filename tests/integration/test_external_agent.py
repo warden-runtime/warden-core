@@ -28,6 +28,7 @@ from starlette.responses import JSONResponse, Response
 from tests.fake_mcp import FakeMcpServer, FakeTool, install_servers
 from tests.worker_hydration_helpers import seed_forward_step
 from workers.adapters import external
+from workers.gateway import sources
 from workers.gateway.server import agent_gateway
 from workers.logic import handle_worker_command
 
@@ -247,6 +248,19 @@ async def test_request_carries_the_task_and_only_this_steps_tools() -> None:
     }
     assert [tool.name for tool in seen] == ["get_order"]
     assert list(seen[0].input_schema["properties"]) == ["order_id"]
+
+
+async def test_time_spent_connecting_to_tools_is_not_promised_to_the_agent(monkeypatch) -> None:
+    connect = sources.connect_to_source
+
+    async def slow(*args: Any) -> Any:
+        await asyncio.sleep(0.5)
+        return await connect(*args)
+
+    monkeypatch.setattr(sources, "connect_to_source", slow)
+    agent = ScriptedAgent([approve])
+    await run(agent)
+    assert agent.visits[0].body["timeout_seconds"] <= 29.5
 
 
 async def test_bound_arguments_are_forced_on_the_agents_calls(orders) -> None:

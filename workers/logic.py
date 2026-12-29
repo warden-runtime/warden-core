@@ -30,8 +30,8 @@ from common.execution_usage import (
     effective_max_completion_tokens,
     effective_max_step_tokens,
 )
-from common.messaging.postgres import is_transient_db_error
-from common.messaging.protocols import DeliveryReleasedError
+from common.messaging.postgres import TRANSIENT_RETRY_DELAYS_S, is_transient_db_error
+from common.messaging.protocols import DeliveryLostError, DeliveryReleasedError
 from common.models import ProcessedCommand, ProviderSecret
 from common.outbox import emit_saga_event
 from common.plugins.context import ExecutionScope
@@ -65,6 +65,9 @@ from workers.tool_steps import run_commit_step, run_compensation_step
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Pause before a command that met a database error is queued again.
+_REQUEUE_DELAY_S = 1.0
 
 
 def _command_type_wire(command_type: Any) -> str:
@@ -510,6 +513,29 @@ async def _run_compensation_command(
         )
 
 
+async def _save(write: Callable[[BaseDBAsyncClient], Awaitable[None]]) -> None:
+    """Run ``write`` in a transaction, again after a transient database error.
+
+    The step has run, so its result is worth waiting for. ``write`` starts by finishing the
+    claim, so it cannot take effect twice.
+
+    Raises:
+        DeliveryLostError: The database stayed unavailable. The command is left for the reapers.
+    """
+    for delay in (*TRANSIENT_RETRY_DELAYS_S, None):
+        try:
+            async with in_transaction() as conn:
+                await write(conn)
+            return
+        except Exception as exc:
+            if not is_transient_db_error(exc):
+                raise
+            if delay is None:
+                raise DeliveryLostError("could not save the result") from exc
+            logger.warning("Could not save the result, retrying in %.2fs: %r", delay, exc)
+            await asyncio.sleep(delay)
+
+
 async def _finalize_success(
     *,
     scope: ExecutionScope,
@@ -526,8 +552,7 @@ async def _finalize_success(
 ) -> bool:
     """Save the result; if that is impossible, report a failure so the saga does not wait forever.
 
-    Returns whether the result was saved. Transient database errors propagate: the consumer
-    retries those.
+    Returns whether the result was saved.
     """
 
     async def _write(active_conn: BaseDBAsyncClient) -> None:
@@ -553,13 +578,10 @@ async def _finalize_success(
         )
 
     try:
-        async with in_transaction() as active_conn:
-            await _write(active_conn)
-    except ClaimLostError:
+        await _save(_write)
+    except DeliveryLostError:
         raise
     except Exception as exc:
-        if is_transient_db_error(exc):
-            raise
         logger.exception("Could not save the result of step %s", scope.step_span_id)
         message = f"The step ran, but its result could not be saved ({type(exc).__name__})."
         await _finalize_failure(
@@ -720,8 +742,7 @@ async def _finalize_failure(
     if conn is not None:
         await _write(conn)
     else:
-        async with in_transaction() as active_conn:
-            await _write(active_conn)
+        await _save(_write)
 
 
 @dataclass(frozen=True)
@@ -787,18 +808,62 @@ async def _prepare_worker_command_execution(
         trace_context=trace_context,
     )
 
-    claim = await _claim_idempotency_key(
-        idempotency_key=idempotency_key,
-        namespace=namespace,
-        scope=scope,
-    )
-    if not claim.claimed:
+    try:
+        result = await _claim_idempotency_key(
+            idempotency_key=idempotency_key,
+            namespace=namespace,
+            scope=scope,
+        )
+    except Exception as exc:
+        if not is_transient_db_error(exc):
+            raise
+        # The claim may exist all the same, so only the reapers can clear it.
+        raise DeliveryLostError(idempotency_key) from exc
+    if not result.claimed:
         return None
-    if claim.claim_token is None or claim.handler_started_at is None:
+    if result.claim_token is None or result.handler_started_at is None:
         logger.error("Claim succeeded but missing claim_token or handler_started_at")
         return None
+    claim = HeldClaim(
+        idempotency_key=idempotency_key, claim_token=result.claim_token, namespace=namespace
+    )
+    try:
+        return await _prepare_claimed_command(
+            cmd,
+            command_type,
+            claim=claim,
+            handler_started_at=result.handler_started_at,
+            headers=headers_to_pass,
+        )
+    except asyncio.CancelledError:
+        await _hand_back(claim, reason="shutdown")
+        raise
+    except Exception as exc:
+        if not is_transient_db_error(exc):
+            raise
+        logger.warning("Could not prepare step %s: %r", step_span_id, exc)
+        await asyncio.sleep(_REQUEUE_DELAY_S)
+        await _hand_back(claim, reason="a database error")
+        raise DeliveryLostError(idempotency_key) from exc
+
+
+async def _prepare_claimed_command(
+    cmd: DoStepCommand | DoCommitCommand | DoCompensationCommand,
+    command_type: CommandType,
+    *,
+    claim: HeldClaim,
+    handler_started_at: datetime,
+    headers: dict[str, str],
+) -> _WorkerCommandExecution | None:
+    """Load what the step needs. None when that fails for good, which is then reported."""
+    saga_trace_id = cmd.saga_trace_id
+    step_span_id = cmd.step_span_id
+    namespace = claim.namespace
+    idempotency_key = claim.idempotency_key
     claim_token = claim.claim_token
-    handler_started_at = claim.handler_started_at
+    worker_name = str(cmd.worker_name)
+    worker_version = str(cmd.worker_version)
+    trace_context = {"headers": dict(headers)}
     timing_acc = WorkerTimingAccumulator()
     usage_acc = WorkerUsageAccumulator()
 
@@ -856,12 +921,11 @@ async def _prepare_worker_command_execution(
         trace_context=trace_context,
     )
 
-    claim = HeldClaim(idempotency_key=idempotency_key, claim_token=claim_token, namespace=namespace)
     injection_context: dict[str, Any] = {
         "claim": claim,
         "step_id": prepared.step_id,
         "timeout_seconds": prepared.timeout_seconds,
-        "headers": headers_to_pass,
+        "headers": headers,
         "execution_scope": scope,
         "worker_definition": worker_definition,
         "resource_specs": prepared.resource_specs,
@@ -1052,25 +1116,25 @@ async def handle_worker_command(raw_command: dict[str, Any]) -> None:
     try:
         await _dispatch_worker_command_execution(execution)
     except asyncio.CancelledError:
-        await _hand_back(execution)
+        await _hand_back(execution.claim, reason="shutdown")
         raise
 
 
-async def _hand_back(execution: _WorkerCommandExecution) -> None:
-    """Let another worker start a command this one was stopped in the middle of.
+async def _hand_back(claim: HeldClaim, *, reason: str) -> None:
+    """Let another worker start a command that this one cannot finish.
 
     Raises:
         DeliveryReleasedError: The claim is released. Otherwise the result was already
             reported, or the claim is left for the reaper.
     """
     try:
-        released = await execution.claim.release()
+        released = await claim.release()
     except Exception:
-        logger.exception("Could not release claim %s; it will be reaped", execution.idempotency_key)
+        logger.exception("Could not release claim %s; it will be reaped", claim.idempotency_key)
         return
     if released:
-        logger.warning("Step %s interrupted by shutdown, handed back", execution.step_span_id)
-        raise DeliveryReleasedError(execution.idempotency_key)
+        logger.warning("Command %s interrupted by %s, handed back", claim.idempotency_key, reason)
+        raise DeliveryReleasedError(claim.idempotency_key)
 
 
 def _env_var_for_provider(provider: str) -> str | None:
