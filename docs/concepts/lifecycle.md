@@ -28,8 +28,8 @@ graph TD
     Human --> |rejected| Compensating[COMPENSATING]
 
     Running --> |all forward steps finish| Completed[COMPLETED]
-    Running --> |forward step fails \(auto_compensate\)| Compensating
-    Running --> |forward step fails \(await_operator\)| Recovery[AWAITING_RECOVERY]:::pause
+    Running --> |"forward step fails (auto_compensate)"| Compensating
+    Running --> |"forward step fails (await_operator)"| Recovery[AWAITING_RECOVERY]:::pause
     Recovery --> |retry-forward| Running
     Recovery --> |start-compensation| Compensating
     Recovery --> |start-compensation, nothing to unwind| Failed[FAILED]:::alertState
