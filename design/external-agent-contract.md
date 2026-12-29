@@ -148,8 +148,8 @@ A refused call has no effect, so the agent may react to it. Every refusal is rec
 the tool hooks. A step that must not succeed without a tool can say so with `facts` or a
 policy, which use the results Warden saw.
 
-An MCP source that cannot be reached when the step starts fails the step before the agent
-is called.
+An MCP source that cannot be reached when the step starts is skipped. If the step allows a
+tool that only that source has, the step fails before the agent is called.
 
 While a call runs, the gateway sends an MCP progress notification every 20 seconds, because
 clients take silence for a dead server and call again. MCP's Tasks extension (answer with a

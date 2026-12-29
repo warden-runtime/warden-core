@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import uvicorn
 from common.agent_adapter import ExecutionStepError
 from common.plugins.context import ExecutionScope
 from common.plugins.registry import get_registry
 from common.skills import LOAD_SKILL_TOOL_NAME
 from mcp import types as mcp_types
+from mcp.server import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from tests.fake_mcp import FakeMcpServer, FakeTool, install_servers
 from workers.gateway import ToolArgumentsRejected, ToolGateway, sources
 from workers.gateway.routes import IDEMPOTENCY_META_KEY
@@ -356,11 +362,20 @@ async def _hang_up(reader, writer) -> None:
     writer.close()
 
 
-@pytest.fixture(params=["port closed", "hangs up", "exits"])
-async def broken_source(request):
-    server = await asyncio.start_server(_hang_up, "127.0.0.1", 0)
+async def _never_answer(_reader, writer) -> None:
+    try:
+        await asyncio.sleep(5)
+    finally:
+        writer.close()
+
+
+@pytest.fixture(params=["port closed", "hangs up", "never answers", "exits"])
+async def broken_source(request, monkeypatch):
+    monkeypatch.setattr(sources, "_HTTP_CONNECT_TIMEOUT_S", 0.3)
+    handler = _never_answer if request.param == "never answers" else _hang_up
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
     url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp"
-    if request.param != "hangs up":
+    if request.param in ("port closed", "exits"):
         server.close()
     yield (
         {"name": "broken", "transport": "stdio", "command": "false"}
@@ -382,9 +397,10 @@ async def test_broken_source_is_skipped_when_its_tools_are_not_needed(monkeypatc
 
     monkeypatch.setattr(sources, "connect_to_source", connect_either)
     worker = SimpleNamespace(tool_sources=[broken_source, {"name": "bank"}])
-    async with ToolGateway.open(
-        worker_definition=worker, tool_specs=[{"name": "refund"}]
-    ) as gateway:
+    async with (
+        asyncio.timeout(3),
+        ToolGateway.open(worker_definition=worker, tool_specs=[{"name": "refund"}]) as gateway,
+    ):
         await asyncio.sleep(0.05)  # a cancellation still under way would end the step here
         await gateway.call("refund", {"account": "a", "amount": 1})
     assert len(bank.calls) == 1
@@ -485,3 +501,57 @@ async def test_skills_bring_their_tools_and_body(monkeypatch):
         with pytest.raises(ExecutionStepError) as exc:
             await gateway.call(LOAD_SKILL_TOOL_NAME, {"name": "other"})
     assert code_of(exc) == "SKILL_NOT_ALLOWED"
+
+
+@contextlib.asynccontextmanager
+async def _slow_http_server(answer_after_s: float):
+    """A tool server over HTTP that is slow to answer calls and ignores goodbyes."""
+
+    async def list_tools(_ctx, _params):
+        tool = mcp_types.Tool(name="refund", description="", input_schema=REFUND_SCHEMA)
+        return mcp_types.ListToolsResult(tools=[tool])
+
+    async def call_tool(_ctx, _params):
+        await asyncio.sleep(answer_after_s)
+        return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text="done")])
+
+    mcp = StreamableHTTPSessionManager(
+        Server("slow", on_list_tools=list_tools, on_call_tool=call_tool), json_response=True
+    )
+    goodbyes: list[str] = []
+
+    async def app(scope, receive, send) -> None:
+        if scope["method"] == "DELETE":
+            goodbyes.append(scope["path"])
+            await asyncio.sleep(5)
+        await mcp.handle_request(scope, receive, send)
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    config = uvicorn.Config(
+        app, log_config=None, ws="none", lifespan="off", timeout_graceful_shutdown=0
+    )
+    server = uvicorn.Server(config)
+    monitor = contextlib.nullcontext()
+    server.capture_signals = lambda: monitor
+    async with mcp.run():
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}/mcp", goodbyes
+        server.should_exit = True
+        await serving
+
+
+@pytest.mark.asyncio
+async def test_slow_tool_over_http_is_waited_for_and_a_goodbye_is_not(monkeypatch):
+    # The MCP library's own limit on silence, normally five minutes.
+    monkeypatch.setattr("mcp.shared._httpx_utils.MCP_DEFAULT_SSE_READ_TIMEOUT", 0.3)
+    monkeypatch.setattr(sources, "MCP_CALL_TIMEOUT_S", 0.5)
+    async with _slow_http_server(answer_after_s=1) as (url, goodbyes):
+        worker = SimpleNamespace(tool_sources=[{"name": "slow", "url": url}])
+        async with ToolGateway.open(
+            worker_definition=worker, tool_specs=[{"name": "refund"}]
+        ) as gateway:
+            reply = await gateway.call("refund", {"account": "a", "amount": 1})
+            closing = time.monotonic()
+        assert time.monotonic() - closing < 2
+    assert reply.text == "done"
+    assert goodbyes

@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import anyio
 import anyio.lowlevel
+import httpx2
 from anyio.abc import Process
 from anyio.streams.text import TextReceiveStream
 from mcp import ClientSession
@@ -32,6 +33,7 @@ from mcp.types import Tool as McpTool
 
 logger = logging.getLogger(__name__)
 MCP_CALL_TIMEOUT_S = float(os.getenv("WARDEN_MCP_CALL_TIMEOUT_S", "10"))
+_HTTP_CONNECT_TIMEOUT_S = 30.0
 MCP_LIST_MAX_PAGES = int(os.getenv("WARDEN_MCP_RESOURCE_LIST_MAX_PAGES", "5"))
 MCP_LIST_MAX_ITEMS = int(os.getenv("WARDEN_MCP_RESOURCE_LIST_MAX_ITEMS", "1000"))
 _HTTP_HEADER_ENV_RE = re.compile(r"\$\{(?:ENV:)?([A-Z0-9_]+)\}", re.IGNORECASE)
@@ -356,6 +358,31 @@ async def _connect_stdio_source(
     return session
 
 
+async def _limit_goodbye(request: httpx2.Request) -> None:
+    """Do not let a finished step wait for a server that ignores the end of the session."""
+    if request.method == "DELETE":
+        request.extensions["timeout"] = httpx2.Timeout(MCP_CALL_TIMEOUT_S).as_dict()
+
+
+def _http_client(source_config: dict[str, Any]) -> httpx2.AsyncClient:
+    """A client that waits for a tool as long as the step may run: the worker ends the step."""
+    client = create_mcp_http_client(
+        headers=_resolve_http_headers(source_config),
+        timeout=httpx2.Timeout(_HTTP_CONNECT_TIMEOUT_S, read=None),
+    )
+    client.event_hooks = {"request": [_limit_goodbye]}
+    return client
+
+
+async def _shake_hands(session: ClientSession) -> None:
+    try:
+        await wait_for(session.initialize(), timeout=_HTTP_CONNECT_TIMEOUT_S)
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"no answer to the MCP handshake within {_HTTP_CONNECT_TIMEOUT_S:g}s"
+        ) from exc
+
+
 async def connect_to_source(
     source_config: dict[str, Any], stack: AsyncExitStack
 ) -> ClientSession | None:
@@ -368,16 +395,14 @@ async def connect_to_source(
             logger.error("streamable_http source missing URL: %s", source_config)
             return None
 
-        headers = _resolve_http_headers(source_config)
-        http_client = create_mcp_http_client(headers=headers)
-        await stack.enter_async_context(http_client)
+        http_client = await stack.enter_async_context(_http_client(source_config))
 
         read_stream, write_stream = await stack.enter_async_context(
             streamable_http_client(url, http_client=http_client)
         )
 
         session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-        await session.initialize()
+        await _shake_hands(session)
         return session
 
     if transport_type == "stdio":

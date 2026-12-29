@@ -97,7 +97,7 @@ async def test_connect_to_source_streamable_http_passes_headers_to_http_client(m
     async with AsyncExitStack() as stack:
         await connect_to_source(source_config, stack)
 
-    mock_create_client.assert_called_once_with(headers={"Authorization": "Bearer test-token"})
+    assert mock_create_client.call_args.kwargs["headers"] == {"Authorization": "Bearer test-token"}
     mock_streamable_client.assert_called_once_with(
         "http://mcp.example/mcp",
         http_client=mock_http_client,
