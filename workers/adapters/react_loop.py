@@ -223,6 +223,17 @@ def _fail_on_hard_tool_error(content: str, *, tool_name: str) -> None:
     )
 
 
+def _assistant_message(
+    response: ChatResponse, tool_calls: list[ToolCall] | None = None
+) -> ChatMessage:
+    return ChatMessage(
+        role="assistant",
+        content=response.content or "",
+        tool_calls=tool_calls,
+        provider_content=response.provider_content,
+    )
+
+
 def _append_tool_role_message(
     messages: list[ChatMessage],
     *,
@@ -299,13 +310,7 @@ async def _process_tool_calls(
     ``_submit``, and continue the ReAct loop so the model can observe results.
     """
     tool_calls = [_ensure_tool_call_id(tc) for tc in response.tool_calls]
-    messages.append(
-        ChatMessage(
-            role="assistant",
-            content=response.content or "",
-            tool_calls=tool_calls,
-        )
-    )
+    messages.append(_assistant_message(response, tool_calls))
     only_submit = len(tool_calls) == 1 and tool_calls[0].name == SUBMIT_TOOL_NAME
     if only_submit and not tool_calls[0].args_error:
         return _submit_payload_from_call(tool_calls[0])
@@ -422,7 +427,7 @@ async def _react_loop_turn(
         return _TurnContinue()
 
     if allow_submit_text_recovery:
-        messages.append(ChatMessage(role="assistant", content=response.content or ""))
+        messages.append(_assistant_message(response))
         messages.append(ChatMessage(role="human", content=_SUBMIT_TEXT_EXIT_NUDGE))
         logger.info(
             "ReAct submit soft-retry: model_text_exit; injected _submit nudge (turn=%d/%d)",

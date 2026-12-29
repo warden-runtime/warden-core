@@ -31,6 +31,9 @@ class ChatMessage(BaseModel):
     tool_call_id: str | None = None
     name: str | None = None
     tool_calls: list[ToolCall] | None = None  # For assistant messages with tool invocations
+    # ``ChatResponse.provider_content`` of the response this message records. Left out of dumps:
+    # it repeats the fields above and means nothing outside the provider's API.
+    provider_content: list[dict[str, Any]] | None = Field(default=None, exclude=True, repr=False)
 
     model_config = {"extra": "forbid"}
 
@@ -68,12 +71,17 @@ class ChatResponse(BaseModel):
     ``finish`` is ``complete`` unless the model hit its token limit (``truncated``) or the
     provider declined to answer (``refused``). Do not act on the content or tool calls of
     a response that is not complete.
+
+    ``provider_content`` is set when the provider needs its answer back exactly as it gave it,
+    for example with Claude's thinking. Copy it to the ``ChatMessage`` that records the
+    response, and do not change earlier messages after that.
     """
 
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     usage: TokenUsage | None = None
     finish: Literal["complete", "truncated", "refused"] = "complete"
+    provider_content: list[dict[str, Any]] | None = Field(default=None, exclude=True, repr=False)
 
     model_config = {"extra": "forbid"}
 

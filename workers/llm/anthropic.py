@@ -20,6 +20,7 @@ _CACHE_CONTROL: dict[str, str] = {"type": "ephemeral", "ttl": "5m"}
 # The API requires a cap. Thinking counts towards it, so leave room.
 DEFAULT_MAX_TOKENS = 32_000
 _TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})
+_THINKING = frozenset({"thinking", "redacted_thinking"})
 
 
 def _anthropic_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
@@ -36,6 +37,8 @@ def _text_blocks(text: str) -> list[dict[str, Any]]:
 
 
 def _content_blocks(msg: ChatMessage) -> list[dict[str, Any]]:
+    if msg.provider_content is not None:
+        return list(msg.provider_content)
     if msg.role == "tool":
         return [
             {"type": "tool_result", "tool_use_id": msg.tool_call_id or "", "content": msg.content}
@@ -153,6 +156,17 @@ def _finish(message: Message) -> Literal["complete", "truncated", "refused"]:
     return "refused" if message.stop_reason == "refusal" else "complete"
 
 
+def _content_to_send_back(message: Message) -> list[dict[str, Any]] | None:
+    """The answer as Claude gave it, if it holds thinking.
+
+    The API wants thinking back with the tool results, and rejects it when anything around it
+    was changed, blank text included.
+    """
+    if not any(block.type in _THINKING for block in message.content):
+        return None
+    return [block.to_dict(mode="json") for block in message.content]
+
+
 def _chat_response(message: Message) -> ChatResponse:
     if message.stop_reason == "schema_enforcement_failed":
         # The provider gave up on the schema; what it wrote is not usable.
@@ -166,4 +180,5 @@ def _chat_response(message: Message) -> ChatResponse:
         ],
         usage=_usage(message),
         finish=_finish(message),
+        provider_content=_content_to_send_back(message),
     )

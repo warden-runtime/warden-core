@@ -114,6 +114,27 @@ async def test_submit_mode_text_exit_soft_retry_then_submit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_history_keeps_what_the_provider_needs_back():
+    raw = [[{"type": "thinking", "signature": str(turn)}] for turn in range(3)]
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="3")
+    llm = _ScriptedLLM(
+        [
+            ChatResponse(tool_calls=[ToolCall(name="nope", id="1")], provider_content=raw[0]),
+            ChatResponse(content="prose, no tool call", provider_content=raw[1]),
+            ChatResponse(tool_calls=[submit], provider_content=raw[2]),
+        ]
+    )
+    result = await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=5,
+    )
+    answers = [m.provider_content for m in result.transcript if m.role == "assistant"]
+    assert answers == raw
+
+
+@pytest.mark.asyncio
 async def test_submit_mode_text_exit_soft_retry_disabled(monkeypatch):
     monkeypatch.setenv("WARDEN_REACT_SUBMIT_TEXT_RETRIES", "0")
     llm = _ScriptedLLM([ChatResponse(content='{"summary": "nope"}')])

@@ -111,10 +111,22 @@ def claude_message(
     *texts: str,
     tool_calls: list[tuple[str, str, str]] | None = None,
     stop_reason: str = "end_turn",
+    thinking: str | None = None,
 ) -> httpx2.Response:
-    """A streamed Messages API reply; tool arguments are raw JSON text."""
+    """A streamed Messages API reply; tool arguments are raw JSON text.
+
+    ``thinking`` is the signature of a thinking block without text, as Claude sends it.
+    """
     events = [_message_start()]
-    blocks: list[tuple[dict[str, Any], dict[str, Any]]] = [
+    blocks: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if thinking is not None:
+        blocks.append(
+            (
+                {"type": "thinking", "thinking": "", "signature": ""},
+                {"type": "signature_delta", "signature": thinking},
+            )
+        )
+    blocks += [
         ({"type": "text", "text": ""}, {"type": "text_delta", "text": text}) for text in texts
     ]
     blocks += [

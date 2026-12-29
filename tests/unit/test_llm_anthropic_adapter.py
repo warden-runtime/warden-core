@@ -67,6 +67,31 @@ async def test_transcript_is_sent_in_anthropic_form():
     ]
 
 
+async def test_answer_with_thinking_is_sent_back_unchanged():
+    endpoint = FakeEndpoint(
+        claude_message(" ", tool_calls=[("f", '{"q": 1}', "t1")], thinking="sig"),
+        claude_message("ok"),
+    )
+    adapter = _adapter(endpoint)
+    answer = await adapter.ainvoke(HI)
+    said = ChatMessage(
+        role="assistant",
+        content=answer.content or "",
+        tool_calls=answer.tool_calls,
+        provider_content=answer.provider_content,
+    )
+    await adapter.ainvoke([*HI, said, ChatMessage(role="tool", content="r", tool_call_id="t1")])
+    assert endpoint.bodies[1]["messages"][1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": " "},
+            {"type": "tool_use", "id": "t1", "name": "f", "input": {"q": 1}},
+        ],
+    }
+    assert "sig" not in said.model_dump_json()  # audit hooks do not get it
+
+
 async def test_blank_assistant_turn_is_left_out():
     endpoint = FakeEndpoint(claude_message("ok"))
     blank = ChatMessage(role="assistant", content="  ")
