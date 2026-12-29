@@ -200,9 +200,8 @@ def _tool_invoke_exception_result(
 def _fail_on_hard_tool_error(content: str, *, tool_name: str) -> None:
     if not state_utils.tool_output_indicates_failure(content):
         return
-    # Recoverable mismatches (e.g. search_replace old_text not found): feed the tool
-    # result into the transcript so the model can re-read and retry. Hard failures
-    # (MCP transport) still abort the step.
+    # The model sees errors the tool reported and can retry or work around them. A broken
+    # connection to the tool still fails the step.
     if state_utils.tool_output_is_recoverable(content):
         logger.warning(
             "Recoverable tool error fed to ReAct transcript (%s): %s",

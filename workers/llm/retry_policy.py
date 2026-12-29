@@ -24,6 +24,9 @@ _CONNECTION_ERRORS = (
     httpx2.TransportError,
 )
 
+_OPENAI_QUOTA_CODE = "insufficient_quota"
+_ANTHROPIC_QUOTA_TEXT = "credit balance is too low"
+
 # OpenAI: "Please try again in 1.234s." / "Please try again in 758ms."
 _TRY_AGAIN_IN_RE = re.compile(
     r"(?:please\s+)?try\s+again\s+in\s+([\d.]+)\s*(ms|milliseconds?|s|seconds?)?\b",
@@ -31,7 +34,7 @@ _TRY_AGAIN_IN_RE = re.compile(
 )
 
 
-def _http_status_from_exception(exc: BaseException) -> int | None:
+def http_status_from_exception(exc: BaseException) -> int | None:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return status
@@ -50,15 +53,28 @@ def _error_type_from_body(exc: BaseException) -> str | None:
     return error_type if isinstance(error_type, str) else None
 
 
+def is_quota_exhausted(exc: BaseException) -> bool:
+    """True when the account is out of credit. OpenAI sends this as a 429, like a rate limit."""
+    return (
+        http_status_from_exception(exc) == 402
+        or _OPENAI_QUOTA_CODE in (getattr(exc, "code", None), getattr(exc, "type", None))
+        or _error_type_from_body(exc) == _OPENAI_QUOTA_CODE
+        or _ANTHROPIC_QUOTA_TEXT in str(exc).lower()
+    )
+
+
 def is_transient_llm_error(exc: BaseException) -> bool:
     """
     Return True when a model call failure is likely transient and safe to retry.
 
-    Does not retry validation, client errors (except 408/429), or governance failures.
+    Does not retry validation, client errors (except 408/429), an account without credit,
+    or governance failures.
     """
+    if is_quota_exhausted(exc):
+        return False
     if isinstance(exc, _CONNECTION_ERRORS):
         return True
-    status = _http_status_from_exception(exc)
+    status = http_status_from_exception(exc)
     if status is None:
         return False
     if status < 400:

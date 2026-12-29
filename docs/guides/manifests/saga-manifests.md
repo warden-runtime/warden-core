@@ -169,6 +169,12 @@ tools:
 | either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
 | either | `CONTEXT_OVERFLOW` | The conversation no longer fits the model's context window. Return less from tools, lower `max_turns`, or split the step |
 | either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
+| either | `MODEL_QUOTA_EXCEEDED` | The provider account is out of credit. Not retried |
+| either | `MODEL_AUTH_FAILED` | The provider refused the API key (HTTP 401 or 403) |
+| either | `MODEL_RATE_LIMITED` | Still rate limited after the [automatic retries](../../getting-started/configuration.md#llm-retries-automated-backoff) |
+| either | `MODEL_UNAVAILABLE` | The provider could not be reached or answered HTTP 5xx, also after retries |
+| either | `MODEL_REQUEST_REJECTED` | The provider rejected the request with another HTTP 4xx, for example an unknown model |
+| either | `REASON_STEP_ERROR` | Any other error while running the step |
 | any step | `RESULT_NOT_SAVED` | The step ran but its result could not be saved. It may have taken effect, so compensation includes its own undo |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
 | either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
@@ -179,6 +185,7 @@ Optional context fields on `error_details` (CLI `warden list steps --errors` / `
 |-------|----------------|
 | `reason`, `turns_used`, `last_assistant_content` | `no_submit_call` when the model exited with prose instead of `_submit` (`reason: model_text_exit`) |
 | `reason`, `turns_used`, `last_tool_errors` | `no_submit_call` when tool output matched MCP failure heuristics (e.g. `MCP error: …`) |
+| `http_status` | `MODEL_*` errors where the provider answered |
 | `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens` | `STEP_TOKEN_LIMIT_EXCEEDED` |
 | `tool_result_preview` | `FACT_EXTRACTION_FAILED` / `TOOL_RESULT_TRUNCATED` when tool text explains the failure |
 | `truncation_limit` | `TOOL_RESULT_TRUNCATED` when JSON was cut at the worker record limit |

@@ -3,6 +3,7 @@
 import json
 from unittest.mock import MagicMock
 
+import pytest
 from common.tool_failure import (
     annotate_recoverable_tool_output,
     default_tool_output_indicates_failure,
@@ -51,12 +52,17 @@ def test_default_tool_output_is_recoverable_edit_mismatches():
 
 def test_default_tool_output_is_recoverable_keeps_transport_hard():
     assert default_tool_output_is_recoverable("MCP error: connection refused") is False
-    assert default_tool_output_is_recoverable("Error: permission denied") is False
     assert default_tool_output_is_recoverable("ok wrote file") is False
     assert default_tool_output_is_recoverable("input validation error: foo") is False
     assert (
         default_tool_output_is_recoverable("Error: failed to create Docker client: boom") is False
     )
+
+
+@pytest.mark.parametrize("error", ["Error: upstream 503, try again", "Error: permission denied"])
+def test_errors_the_tool_reported_go_back_to_the_model_as_they_are(error):
+    assert default_tool_output_is_recoverable(error) is True
+    assert annotate_recoverable_tool_output(error) == error
 
 
 def test_annotate_recoverable_tool_output_adds_old_text_hint():

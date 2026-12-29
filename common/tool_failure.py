@@ -10,29 +10,17 @@ if TYPE_CHECKING:
 
 from common.utils import format_exception_chain
 
-# Deterministic edit/tool mismatches the model can fix on the next ReAct turn.
-# Keep this narrow — transport/MCP/"invalid arguments" stay hard step failures.
-_RECOVERABLE_FAILURE_MARKERS: tuple[str, ...] = (
-    "old_text not found",
-    "old_text matched",
-    "must match exactly once",
-    "old_text must not be empty",
-    "file exists (",  # write_file without overwrite; use search_replace
-    "no such file or directory",
-    "no such file",
-    "is a directory",
-    "not a directory",
-    "patch does not apply",
-    "hunk failed",
-    "corrupt patch",
-    "malformed patch",
-)
-
 # Substrings that indicate infrastructure collapse when seen on exception messages.
 _INFRA_MESSAGE_MARKERS: tuple[str, ...] = (
     "no such container",
     "failed to create docker client",
     "connection refused",
+)
+
+# An MCP server refused the call. The gateway already checked the arguments against its schema.
+_REJECTED_CALL_MARKERS: tuple[str, ...] = (
+    "input validation error",
+    "invalid arguments for tool",
 )
 
 _HINT_OLD_TEXT = (
@@ -60,10 +48,6 @@ _HINT_VALIDATION = (
 _HINT_APPLY_PATCH = (
     "[Hint: The unified diff did not apply. Fall back to search_replace_sandbox with a "
     "small exact hunk, or regenerate the patch from a fresh ranged read.]"
-)
-_HINT_GENERIC = (
-    "[Hint: Fix the tool arguments from this error and retry; prefer a ranged re-read "
-    "before editing.]"
 )
 
 
@@ -145,8 +129,7 @@ def default_tool_output_indicates_failure(output: str) -> bool:
     return (
         lowered.startswith("mcp error")
         or lowered.startswith("error:")
-        or "input validation error" in lowered
-        or "invalid arguments for tool" in lowered
+        or any(marker in lowered for marker in _REJECTED_CALL_MARKERS)
     )
 
 
@@ -170,34 +153,20 @@ def looks_like_apply_patch_reject(output: str) -> bool:
     return data.get("phase") in {"dry_run", "apply"}
 
 
-def _is_os_tool_mistake_failure(lowered: str) -> bool:
-    """Filesystem / arg mistakes surfaced as exception type names in Error: payloads."""
-    return any(
-        token in lowered
-        for token in (
-            "isadirectoryerror",
-            "notadirectoryerror",
-            "filenotfounderror",
-            "is a directory",
-            "not a directory",
-        )
-    )
-
-
 def default_tool_output_is_recoverable(output: str) -> bool:
-    """True when a failure string is a recoverable mismatch to feed back to the LLM.
+    """True when a tool failure should go back to the model instead of failing the step.
 
-    Recoverable failures are a subset of :func:`default_tool_output_indicates_failure`.
-    In submit-mode ReAct they should become tool-role messages instead of ``TOOL_OUTPUT_ERROR``.
+    That is any error the tool itself reported. What stays fatal are failures of the
+    connection to the tool, and calls the MCP server rejected as malformed.
     """
     if not default_tool_output_indicates_failure(output):
         return False
     lowered = output.strip().lower()
-    if _is_pydantic_tool_validation_failure(lowered):
-        return True
-    if _is_os_tool_mistake_failure(lowered):
-        return True
-    return any(marker in lowered for marker in _RECOVERABLE_FAILURE_MARKERS)
+    if lowered.startswith("mcp error"):
+        return False
+    return not any(
+        marker in lowered for marker in (*_INFRA_MESSAGE_MARKERS, *_REJECTED_CALL_MARKERS)
+    )
 
 
 def _patch_apply_hint_markers(lowered: str) -> bool:
@@ -224,12 +193,12 @@ _RECOVERABLE_HINT_RULES: tuple[tuple[Callable[[str], bool], str], ...] = (
 )
 
 
-def _recoverable_hint_for_lowered(lowered: str) -> str:
-    """Map a lowered recoverable failure string to an operational hint."""
+def _recoverable_hint_for_lowered(lowered: str) -> str | None:
+    """Map a lowered recoverable failure string to an operational hint, if one fits."""
     for matches, hint in _RECOVERABLE_HINT_RULES:
         if matches(lowered):
             return hint
-    return _HINT_GENERIC
+    return None
 
 
 def recovery_hint_for_tool_output(output: str) -> str | None:

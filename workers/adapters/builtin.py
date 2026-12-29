@@ -36,6 +36,7 @@ from workers.adapters.simple_schema import resolve_effective_schema
 from workers.gateway import ToolGateway
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm import build_llm
+from workers.llm.call_error import reason_step_error
 from workers.llm.structured import invoke_structured_output, schema_retry_max_attempts
 from workers.utils import resolve_step_prompt
 
@@ -381,10 +382,7 @@ class BuiltinAdapter(AgentAdapterPort):
                 raise
             except Exception as e:
                 logger.exception("ReAct loop failed: %s", e)
-                raise ExecutionStepError(
-                    str(e),
-                    error_details={"error": str(e), "phase": "agent_invoke"},
-                ) from e
+                raise reason_step_error(e, phase="agent_invoke") from e
             try:
                 _validate_submit_payload(result.submit_payload, output_schema=output_schema)
                 return result
@@ -437,10 +435,7 @@ class BuiltinAdapter(AgentAdapterPort):
             raise
         except Exception as e:
             logger.exception("Structured simple step failed: %s", e)
-            raise ExecutionStepError(
-                str(e),
-                error_details={"error": str(e), "phase": "structured_invoke"},
-            ) from e
+            raise reason_step_error(e, phase="structured_invoke") from e
 
         answer = ChatMessage(role="assistant", content=json.dumps(validated, ensure_ascii=False))
         return await finalize_reason_step(

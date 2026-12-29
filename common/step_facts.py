@@ -10,7 +10,10 @@ from jsonpath_ng.exceptions import JsonPathParserError
 from pydantic import TypeAdapter, ValidationError
 
 from common.schemas.saga import StepFactsExtractor
-from common.tool_failure import plain_text_tool_result_looks_like_error
+from common.tool_failure import (
+    default_tool_output_indicates_failure,
+    plain_text_tool_result_looks_like_error,
+)
 
 DEFAULT_TOOL_RESULT_RECORD_LIMIT = 8000
 """Legacy worker record cap; used only to detect truncated JSON in stored tool_results."""
@@ -84,15 +87,19 @@ def validate_facts_extractors(
 
 
 def _tool_results_index(tool_results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Map tool name to last result entry (last call wins)."""
+    """Map tool name to its last result; an error counts only if the tool never succeeded."""
     indexed: dict[str, dict[str, Any]] = {}
     for entry in tool_results:
         # A rejected call never reached the tool, so it must not hide an earlier real result.
         if not isinstance(entry, dict) or entry.get("rejected"):
             continue
         tool_name = entry.get("tool")
-        if isinstance(tool_name, str) and tool_name.strip():
-            indexed[tool_name.strip()] = entry
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            continue
+        name = tool_name.strip()
+        if name in indexed and default_tool_output_indicates_failure(entry.get("result") or ""):
+            continue
+        indexed[name] = entry
     return indexed
 
 
