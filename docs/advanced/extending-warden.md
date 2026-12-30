@@ -98,7 +98,7 @@ class MyAgentAdapter(AgentAdapterPort):
 
 The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. `ToolCallRefused` covers a tool, resource, or skill the step does not allow, and arguments that do not fit. An MCP session your adapter opens itself is outside all of that.
 
-An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md).
+An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md) (experimental).
 
 See `common/agent_adapter.py` for the full parameter list and output envelope.
 

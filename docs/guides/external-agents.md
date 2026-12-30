@@ -2,7 +2,13 @@
 sidebar_position: 2
 ---
 
-# Bring your own agent
+# Bring your own agent (experimental)
+
+:::warning[Experimental]
+
+External agents may change or be removed in any release, without a deprecation period. The built-in agent is the default and is not affected.
+
+:::
 
 A **reason** step can run on an agent that is its own service, in any language and with any framework. Warden calls it over HTTP, serves it the step's tools over MCP, and checks its answer. Everything around the step stays the same: allowlists, output schemas, facts, policies, human review, and compensation.
 
