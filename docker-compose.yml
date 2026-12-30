@@ -160,6 +160,8 @@ services:
     build:
       context: .
       dockerfile: workers/Dockerfile
+    # The image runs as an ordinary user, who may not open the Docker socket mounted below.
+    user: root
     env_file:
       - .env
     environment:

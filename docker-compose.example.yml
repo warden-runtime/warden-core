@@ -45,7 +45,6 @@ services:
       - .env
     environment:
       PATH: /app/.venv/bin:/usr/local/bin:/usr/bin:/bin
-      PYTHONPATH: /app
       DB_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     volumes:
       - ./db:/app/db:ro
@@ -68,7 +67,6 @@ services:
       - .env
     environment:
       PATH: /app/.venv/bin:/usr/local/bin:/usr/bin:/bin
-      PYTHONPATH: /app
       ENGINE_API_HOST: "0.0.0.0" # inside the container; the published port is loopback-only
       DB_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       PROMPTS_ROOT: /app/prompts
@@ -87,7 +85,17 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    command: ["/app/.venv/bin/python", "-m", "engine.main"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     networks:
       - warden
 
@@ -100,7 +108,6 @@ services:
       - .env
     environment:
       PATH: /app/.venv/bin:/usr/local/bin:/usr/bin:/bin
-      PYTHONPATH: /app
       DB_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
     depends_on:
       postgres:
@@ -108,8 +115,7 @@ services:
       migrate:
         condition: service_completed_successfully
       engine:
-        condition: service_started
-    command: ["/app/.venv/bin/python", "-m", "workers.main"]
+        condition: service_healthy
     # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (20), so running steps can finish or be handed back.
     stop_grace_period: 40s
     networks:
