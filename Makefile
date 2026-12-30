@@ -124,8 +124,12 @@ check: lint check-boundary check-docs
 
 PIP_AUDIT_CACHE ?= .pip-audit-cache
 
-audit-deps:
-	uv run pip-audit --cache-dir $(PIP_AUDIT_CACHE)
+audit-deps: ## Look for known vulnerabilities in the packages users install (not the dev tools)
+	uv export --quiet --frozen --all-packages --extra engine --extra worker --extra cli \
+		--no-emit-workspace --output-file .audit-requirements.txt
+	uv run pip-audit --cache-dir $(PIP_AUDIT_CACHE) --disable-pip --require-hashes \
+		--requirement .audit-requirements.txt; \
+		status=$$?; rm -f .audit-requirements.txt; exit $$status
 
 audit-semgrep:
 	@mkdir -p $(SEMGREP_CACHE)
@@ -142,6 +146,9 @@ gen-docs-api: ## Export OpenAPI JSON and generate docs/api reference MDX (requir
 check-docs: ## Verify docs deploy gates (OpenAPI drift + Docusaurus build)
 	uv run --extra engine python scripts/export_openapi.py --check
 	cd website && npm ci && npm run build
+
+smoke-images: ## Build both images and run a mock saga on them, beside any running stack
+	@./scripts/smoke_images.sh
 
 tests: ## Run OSS tests with coverage (requires Docker for Postgres tests, or WARDEN_TEST_POSTGRES_URL)
 	@echo "Running test suite with coverage (includes Postgres tests via Docker testcontainers)..."

@@ -1,5 +1,7 @@
 name: CI
 
+# Python comes from .python-version, the same version as the Docker images.
+
 on:
   push:
     branches:
@@ -11,13 +13,17 @@ on:
       - 'cli.py'
       - 'tests/**'
       - 'scripts/**'
+      - 'config/**'
       - 'db/migrations/**'
       - 'docs/**'
       - 'website/**'
+      - 'mcp/**'
       - 'pyproject.toml'
       - 'uv.lock'
+      - '.python-version'
       - 'Makefile'
-      - 'mcp/**'
+      - '.dockerignore'
+      - 'docker-compose.example.yml'
       - '.github/workflows/ci.yml'
   pull_request:
     branches:
@@ -29,45 +35,120 @@ on:
       - 'cli.py'
       - 'tests/**'
       - 'scripts/**'
+      - 'config/**'
       - 'db/migrations/**'
       - 'docs/**'
       - 'website/**'
+      - 'mcp/**'
       - 'pyproject.toml'
       - 'uv.lock'
+      - '.python-version'
       - 'Makefile'
-      - 'mcp/**'
+      - '.dockerignore'
+      - 'docker-compose.example.yml'
       - '.github/workflows/ci.yml'
 
 permissions:
   contents: read
 
+# A new push to a pull request replaces the run in progress. Runs on main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check-and-test:
+  lint:
+    name: Lint, types, and boundary
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Python
-        uses: astral-sh/setup-uv@v5
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
       - name: Install dependencies
         run: make sync-dev
 
+      - name: Lint and typecheck
+        run: make lint
+
+      - name: Unused code
+        run: make vulture
+
+      - name: Open-core boundary
+        run: make check-boundary
+
+  docs:
+    name: Docs and OpenAPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: website/package-lock.json
 
-      - name: Lint, typecheck, boundary, and docs
-        run: make check
+      - name: OpenAPI drift and site build
+        run: make check-docs
 
-      - name: Test (OSS suite with Postgres via testcontainers)
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: make sync-dev
+
+      - name: OSS suite (Postgres via testcontainers)
         run: make tests
 
-      - name: Test control-plane MCP adapter
+      - name: Control-plane MCP adapter
         run: make test-mcp
+
+  images:
+    name: Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Build the images and run a saga on them
+        run: make smoke-images
+
+  # One result for all of the above, for branch protection to require.
+  check-and-test:
+    needs: [lint, docs, tests, images]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
