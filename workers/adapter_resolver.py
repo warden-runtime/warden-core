@@ -8,7 +8,8 @@ from typing import Any
 from common.agent_adapter import AgentAdapterPort
 from common.models import ProviderSecret
 from common.schemas.worker import WorkerBlueprint
-from workers.adapters.langchain import LangChainAdapter
+from workers.adapters.builtin import BuiltinAdapter
+from workers.adapters.external import ExternalAgentAdapter
 
 ProviderCredential = ProviderSecret | SimpleNamespace
 
@@ -26,19 +27,22 @@ def resolve_adapter(
         context: Optional context passed to the adapter (e.g. headers).
 
     Returns:
-        AgentAdapterPort instance (e.g. LangChainAdapter).
+        ExternalAgentAdapter when the manifest sets ``agent``, else the named adapter.
 
     Raises:
-        ValueError: If adapter name is unknown or not implemented (e.g. "adk").
+        ValueError: If adapter name is unknown.
     """
-    adapter_name = str(getattr(worker_definition, "adapter", None) or "langchain").strip().lower()
-    adapter_name = adapter_name or "langchain"
-    if adapter_name == "langchain":
-        return LangChainAdapter(
+    agent = getattr(worker_definition, "agent", None)
+    if agent is not None:
+        return ExternalAgentAdapter(
+            worker_definition=worker_definition, agent=agent, context=context
+        )
+    adapter_name = str(getattr(worker_definition, "adapter", None) or "builtin").strip().lower()
+    adapter_name = adapter_name or "builtin"
+    if adapter_name == "builtin":
+        return BuiltinAdapter(
             worker_definition=worker_definition,
             secret=secret,
             context=context,
         )
-    if adapter_name == "adk":
-        raise ValueError("Adapter 'adk' is not implemented. Use adapter='langchain'.")
-    raise ValueError(f"Unknown adapter {adapter_name!r}. Supported: langchain.")
+    raise ValueError(f"Unknown adapter {adapter_name!r}. Supported: builtin.")

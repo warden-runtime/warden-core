@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import anthropic
+import httpx2
+import openai
 import pytest
+from workers.llm.call_error import reason_step_error
 from workers.llm.retry_policy import is_transient_llm_error, suggested_retry_delay_s
 
 
@@ -36,6 +40,35 @@ class _HintError(Exception):
         self.body = body
 
 
+def _quota_error() -> openai.RateLimitError:
+    request = httpx2.Request("POST", "https://api.openai.com/v1/chat/completions")
+    return openai.RateLimitError(
+        "You exceeded your current quota",
+        response=httpx2.Response(429, request=request),
+        body={"code": "insufficient_quota", "type": "insufficient_quota"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        (_quota_error(), "MODEL_QUOTA_EXCEEDED"),
+        (_StatusError(401), "MODEL_AUTH_FAILED"),
+        (_StatusError(429), "MODEL_RATE_LIMITED"),
+        (_StatusError(500), "MODEL_UNAVAILABLE"),
+        (_StatusError(501), "MODEL_UNAVAILABLE"),
+        (ConnectionError("conn"), "MODEL_UNAVAILABLE"),
+        (_StatusError(404), "MODEL_REQUEST_REJECTED"),
+        (ValueError("bad"), "REASON_STEP_ERROR"),
+    ],
+)
+def test_failed_model_calls_have_a_code(exc: Exception, code: str) -> None:
+    details = reason_step_error(exc, phase="agent_invoke").error_details
+    assert details["code"] == code
+    assert details["message"] == details["error"] == str(exc)
+    assert details.get("http_status") == getattr(exc, "status_code", None)
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
@@ -44,6 +77,13 @@ class _HintError(Exception):
         (_StatusError(429), True),
         (_StatusError(503), True),
         (_NestedStatusError(504), True),
+        (_StatusError(408), True),
+        (_StatusError(500), True),
+        (_StatusError(529), True),
+        (_StatusError(501), False),
+        (_StatusError(402), False),
+        (_quota_error(), False),
+        (_StatusError(200), False),
         (_StatusError(400), False),
         (_StatusError(404), False),
         (ValueError("bad"), False),
@@ -54,13 +94,15 @@ def test_is_transient_llm_error(exc: BaseException, expected: bool):
     assert is_transient_llm_error(exc) is expected
 
 
-def test_is_transient_llm_error_openai_rate_limit_when_available():
-    openai = pytest.importorskip("openai")
-    exc = openai.RateLimitError(
-        message="rate limited",
-        response=MagicMock(status_code=429, request=MagicMock()),
-        body=None,
-    )
+@pytest.mark.parametrize(
+    "exc",
+    [
+        openai.APITimeoutError(request=MagicMock()),
+        anthropic.APIConnectionError(request=MagicMock()),
+        httpx2.RemoteProtocolError("peer closed connection mid-stream"),
+    ],
+)
+def test_lost_connections_are_transient(exc: Exception):
     assert is_transient_llm_error(exc) is True
 
 

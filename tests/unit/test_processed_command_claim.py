@@ -7,7 +7,8 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from common.contracts import CommandType
+from common.contracts import CommandType, EventType
+from common.messaging.protocols import DeliveryLostError
 from common.models import ProcessedCommand
 from common.plugins.context import ExecutionScope
 from common.processed_command_claim import mark_claim_result_emitted
@@ -66,14 +67,16 @@ async def test_finalize_success_skips_emit_when_superseded():
         system_prompt="x",
     )
     emit = AsyncMock()
-    await _finalize_success(
-        scope=scope,
-        worker_definition=worker_def,
-        idempotency_key="superseded-finalize",
-        claim_token=token,
-        handler_started_at=datetime.now(UTC) - timedelta(minutes=5),
-        result_event_type="STEP_COMPLETED",
-        output={},
-        emit=emit,
-    )
+    with pytest.raises(DeliveryLostError):
+        await _finalize_success(
+            scope=scope,
+            worker_definition=worker_def,
+            idempotency_key="superseded-finalize",
+            claim_token=token,
+            handler_started_at=datetime.now(UTC) - timedelta(minutes=5),
+            result_event_type="STEP_COMPLETED",
+            output={},
+            failure_event_type=EventType.STEP_FAILED,
+            emit=emit,
+        )
     emit.assert_not_awaited()

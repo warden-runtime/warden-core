@@ -69,15 +69,14 @@ def test_build_llm_local_uses_openai_adapter_with_base_url(monkeypatch):
     monkeypatch.setenv("WARDEN_LOCAL_LLM_BASE_URL", "http://ollama.test/v1")
     llm = build_llm(provider="local", model_name="llama3", api_key="")
     adapter = _inner_openai(llm)
-    assert adapter._base_url == "http://ollama.test/v1"
-    assert adapter._llm.openai_api_base == "http://ollama.test/v1"
+    assert str(adapter._client.base_url) == "http://ollama.test/v1/"
 
 
 def test_build_llm_local_default_base_url_when_env_unset(monkeypatch):
     """local provider falls back to default Ollama-style base URL."""
     monkeypatch.delenv("WARDEN_LOCAL_LLM_BASE_URL", raising=False)
     llm = build_llm(provider="local", model_name="llama3", api_key="")
-    assert _inner_openai(llm)._base_url == "http://localhost:11434/v1"
+    assert str(_inner_openai(llm)._client.base_url) == "http://localhost:11434/v1/"
 
 
 def test_build_llm_retry_disabled_returns_bare_adapter(monkeypatch):
@@ -144,7 +143,6 @@ def test_build_llm_openai_passes_max_tokens(monkeypatch):
     )
     assert isinstance(llm, OpenAIChatAdapter)
     assert llm._max_tokens == 4096
-    assert llm._llm.max_tokens == 4096
 
 
 def test_build_llm_openai_bind_tools_preserves_max_tokens(monkeypatch):
@@ -170,7 +168,6 @@ def test_build_llm_anthropic_passes_max_tokens(monkeypatch):
     )
     assert isinstance(llm, AnthropicChatAdapter)
     assert llm._max_tokens == 8192
-    assert llm._llm.max_tokens == 8192
     assert not isinstance(llm, RetryingChatModelPort)
 
 
@@ -224,9 +221,9 @@ def test_build_llm_azure_returns_retrying_wrapper_by_default(monkeypatch):
     assert isinstance(llm, ChatModelPort)
     adapter = _inner_azure(llm)
     assert isinstance(adapter, AzureChatAdapter)
-    assert adapter._base_url == "https://example.openai.azure.com/openai/v1/"
+    assert str(adapter._client.base_url) == "https://example.openai.azure.com/openai/v1/"
     # Chat Completions by default — better Azure prompt-cache behavior than Responses.
-    assert adapter._llm.use_responses_api is not True
+    assert adapter._use_responses is False
 
 
 def test_build_llm_azure_responses_api_opt_in(monkeypatch):
@@ -237,7 +234,7 @@ def test_build_llm_azure_responses_api_opt_in(monkeypatch):
         model_name="gpt-5.4-mini-1",
         api_key="azure-fake-key",
     )
-    assert _inner_azure(llm)._llm.use_responses_api is True
+    assert _inner_azure(llm)._use_responses is True
 
 
 def test_build_llm_azure_prompt_cache_retention(monkeypatch):
@@ -248,7 +245,7 @@ def test_build_llm_azure_prompt_cache_retention(monkeypatch):
         model_name="gpt-5.4-mini-1",
         api_key="azure-fake-key",
     )
-    assert _inner_azure(llm)._llm.model_kwargs.get("prompt_cache_retention") == "24h"
+    assert _inner_azure(llm)._cache_retention == "24h"
 
 
 def test_build_llm_azure_normalizes_provider(monkeypatch):
@@ -282,3 +279,18 @@ def test_build_llm_azure_retry_disabled_returns_bare_adapter(monkeypatch):
     )
     assert isinstance(llm, AzureChatAdapter)
     assert not isinstance(llm, RetryingChatModelPort)
+
+
+def test_build_llm_azure_passes_max_tokens(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
+    llm = build_llm(provider="azure", model_name="dep", api_key="k", max_tokens=4096)
+    assert _inner_azure(llm)._max_tokens == 4096
+
+
+def test_provider_sdks_do_not_retry_on_their_own(monkeypatch):
+    """Retries live in RetryingChatModelPort; the SDK defaults would multiply them."""
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com/")
+    for provider in ("openai", "local", "anthropic", "azure"):
+        llm = build_llm(provider=provider, model_name="m", api_key="k")
+        assert isinstance(llm, RetryingChatModelPort)
+        assert llm._inner._client.max_retries == 0

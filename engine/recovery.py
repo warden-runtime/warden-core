@@ -97,6 +97,14 @@ async def _load_saga_step_locked(
     return saga, step
 
 
+_WORKER_RESULT_EVENTS = (
+    EventType.STEP_COMPLETED.value,
+    EventType.STEP_FAILED.value,
+    EventType.STEP_COMPENSATED.value,
+    EventType.COMPENSATION_FAILED.value,
+)
+
+
 def _enforce_commit_force_gating(
     *,
     step: SagaStepInstance,
@@ -110,15 +118,43 @@ def _enforce_commit_force_gating(
         )
 
 
-async def _handle_active_claim(
-    *,
-    idempotency_key: str,
-    force: bool,
-    conn: BaseDBAsyncClient,
-) -> None:
+async def _result_on_its_way(step: SagaStepInstance, *, conn: BaseDBAsyncClient) -> bool:
+    """True when the worker reported a result that the engine has yet to ingest."""
+    return (
+        await OutboxEvent.filter(
+            namespace=step.namespace,
+            saga_trace_id=step.saga_trace_id,
+            step_span_id=step.span_id,
+            destination_topic=TOPIC_ORCHESTRATOR_EVENTS,
+            event_type__in=_WORKER_RESULT_EVENTS,
+            status__in=[OutboxStatus.PENDING, OutboxStatus.IN_PROGRESS],
+        )
+        .using_db(conn)
+        .exists()
+    )
+
+
+async def _command_finished(
+    step: SagaStepInstance, *, force: bool, conn: BaseDBAsyncClient
+) -> bool:
+    """Whether the worker reported a result for the step's current command.
+
+    A finished command is never delivered again, so a retry needs a new one. An abandoned
+    claim is released, which lets the same command run again.
+
+    Raises:
+        RecoveryClaimActiveError: Not forced, and a worker is still on the command or its
+            result is waiting for the engine.
+    """
+    idempotency_key = step.idempotency_key
     row = await ProcessedCommand.filter(idempotency_key=idempotency_key).using_db(conn).first()
-    if row is None or row.result_emitted:
-        return
+    if row is None:
+        return False
+    if row.result_emitted:
+        awaiting_result = step.status in (StepStatus.IN_PROGRESS, StepStatus.COMPENSATING)
+        if awaiting_result and not force and await _result_on_its_way(step, conn=conn):
+            raise RecoveryClaimActiveError(idempotency_key=idempotency_key)
+        return True
     if claim_is_stale(row) or force:
         await release_worker_claim_for_retry(idempotency_key, conn=conn)
         if force:
@@ -126,10 +162,8 @@ async def _handle_active_claim(
                 "Operator force released ProcessedCommand idempotency_key=%s",
                 idempotency_key,
             )
-        return
-    raise RecoveryClaimActiveError(
-        idempotency_key=idempotency_key,
-    )
+        return False
+    raise RecoveryClaimActiveError(idempotency_key=idempotency_key)
 
 
 async def _requeue_worker_outbox(
@@ -278,8 +312,10 @@ async def _clear_compensation_ingest_dedup(
     saga_trace_id: str,
     step_span_id: str,
     *,
+    namespace: str,
     conn: BaseDBAsyncClient,
 ) -> None:
+    """Drop earlier undo results; their keys would hide the results of the retry."""
     from common.models import ProcessedIngestEvent
 
     keys = [
@@ -287,6 +323,35 @@ async def _clear_compensation_ingest_dedup(
         f"{saga_trace_id}:{EventType.COMPENSATION_FAILED.value}:{step_span_id}",
     ]
     await ProcessedIngestEvent.filter(event_dedup_key__in=keys).using_db(conn).delete()
+    await (
+        OutboxEvent.filter(
+            namespace=namespace,
+            destination_topic=TOPIC_ORCHESTRATOR_EVENTS,
+            idempotency_key__in=keys,
+        )
+        .using_db(conn)
+        .delete()
+    )
+
+
+async def _forget_finished_undo_command(
+    comp_step: SagaStepInstance, *, conn: BaseDBAsyncClient
+) -> None:
+    """Make room for a new undo command under the same key.
+
+    The key stays, so that a tool can recognise an undo it has already done. The old command
+    goes together with its claim: it must not be delivered beside the new one.
+    """
+    await (
+        OutboxEvent.filter(
+            namespace=comp_step.namespace,
+            destination_topic=TOPIC_WORKER_COMMANDS,
+            idempotency_key=comp_step.idempotency_key,
+        )
+        .using_db(conn)
+        .delete()
+    )
+    await release_worker_claim_for_retry(comp_step.idempotency_key, conn=conn)
 
 
 async def _build_compensation_command_for_step(
@@ -460,7 +525,7 @@ async def _execute_step_retry(
     if replayed is not None:
         return replayed
     try:
-        await _handle_active_claim(idempotency_key=prior_key, force=force, conn=conn)
+        finished = await _command_finished(step, force=force, conn=conn)
     except RecoveryClaimActiveError:
         return {
             "status": "claim_active",
@@ -468,7 +533,7 @@ async def _execute_step_retry(
             "worker_command_key": prior_key,
             "recovery_token": token,
         }
-    requeued = await _requeue_worker_outbox(
+    requeued = not finished and await _requeue_worker_outbox(
         namespace=namespace,
         idempotency_key=prior_key,
         conn=conn,
@@ -568,22 +633,7 @@ async def enqueue_step_retry(
     )
 
 
-async def _execute_compensation_retry(
-    conn: BaseDBAsyncClient,
-    *,
-    namespace: str,
-    trace_id: str,
-    step_span_id: str,
-    token: str,
-    force: bool,
-    reason: str | None,
-) -> dict[str, str]:
-    saga, comp_step = await _load_saga_step_locked(
-        namespace=namespace,
-        trace_id=trace_id,
-        step_span_id=step_span_id,
-        conn=conn,
-    )
+def _assert_compensation_retryable(saga: SagaInstance, comp_step: SagaStepInstance) -> None:
     if comp_step.compensates_span_id is None:
         raise RecoveryConflictError("retry-compensation applies to compensation steps only.")
     if comp_step.step_kind == "spawn_sagas":
@@ -603,6 +653,25 @@ async def _execute_compensation_retry(
         raise RecoveryConflictError(
             f"Step status is {comp_step.status}; expected FAILED, IN_PROGRESS, or COMPENSATING."
         )
+
+
+async def _execute_compensation_retry(
+    conn: BaseDBAsyncClient,
+    *,
+    namespace: str,
+    trace_id: str,
+    step_span_id: str,
+    token: str,
+    force: bool,
+    reason: str | None,
+) -> dict[str, str]:
+    saga, comp_step = await _load_saga_step_locked(
+        namespace=namespace,
+        trace_id=trace_id,
+        step_span_id=step_span_id,
+        conn=conn,
+    )
+    _assert_compensation_retryable(saga, comp_step)
     forward = (
         await SagaStepInstance.filter(
             span_id=comp_step.compensates_span_id,
@@ -618,6 +687,17 @@ async def _execute_compensation_retry(
     )
     if replayed is not None:
         return replayed
+    try:
+        finished = await _command_finished(comp_step, force=force, conn=conn)
+    except RecoveryClaimActiveError:
+        return {
+            "status": "claim_active",
+            "idempotency_key": comp_step.idempotency_key,
+            "worker_command_key": comp_step.idempotency_key,
+            "recovery_token": token,
+        }
+    if finished:
+        await _forget_finished_undo_command(comp_step, conn=conn)
     if saga.status == SagaStatus.FAILED:
         saga.status = SagaStatus.COMPENSATING
         await save_fields(saga, conn=conn, fields=["status"])
@@ -625,12 +705,7 @@ async def _execute_compensation_retry(
     comp_step.error_details = None
     comp_step.end_time = None
     await save_fields(comp_step, conn=conn, fields=["status", "error_details", "end_time"])
-    await _clear_compensation_ingest_dedup(trace_id, step_span_id, conn=conn)
-    await _handle_active_claim(
-        idempotency_key=comp_step.idempotency_key,
-        force=force,
-        conn=conn,
-    )
+    await _clear_compensation_ingest_dedup(trace_id, step_span_id, namespace=namespace, conn=conn)
     requeued = await _requeue_worker_outbox(
         namespace=namespace,
         idempotency_key=comp_step.idempotency_key,
@@ -734,7 +809,7 @@ async def _execute_retry_forward(
     _assert_awaiting_recovery_forward(saga, step, recovery_kind="retry-forward")
     if is_dirty_forward_step(step) and not allow_destructive:
         raise RecoveryConflictError(
-            "retry-forward on a dirty failure (timeout/SYSTEM_CRASH) requires "
+            "retry-forward on a dirty failure (timeout/SYSTEM_CRASH/RESULT_NOT_SAVED) requires "
             "allow_destructive=true (risk of duplicate side effects)."
         )
     _enforce_commit_force_gating(
@@ -744,7 +819,7 @@ async def _execute_retry_forward(
     )
     prior_key = step.idempotency_key
     try:
-        await _handle_active_claim(idempotency_key=prior_key, force=force, conn=conn)
+        await _command_finished(step, force=force, conn=conn)
     except RecoveryClaimActiveError:
         return {
             "status": "claim_active",

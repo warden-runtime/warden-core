@@ -29,11 +29,11 @@ Warden uses the word **adapter** in three places — they are not interchangeabl
 | Layer | Interface | Selected by | Shipped today |
 |-------|-----------|-------------|---------------|
 | **LLM adapter** | `ChatModelPort` | Worker manifest `provider` → `build_llm()` | `openai`, `anthropic`, `azure`, `local`, `mock` |
-| **Agent adapter** | `AgentAdapterPort` | Worker manifest `adapter` (optional, default `langchain`) → `resolve_adapter()` | `langchain` only |
-| **Reason strategy** | Inside `AgentAdapterPort` | Saga step `agent-adapter: react \| simple` (default `react`) | `react`, `simple` on `langchain` |
+| **Agent adapter** | `AgentAdapterPort` | Worker manifest `adapter` (optional, default `builtin`) → `resolve_adapter()` | `builtin` only |
+| **Reason strategy** | Inside `AgentAdapterPort` | Saga step `agent-adapter: react \| simple` (default `react`) | `react`, `simple` on `builtin` |
 | **Adapter hooks** | `AdapterHooks` (registry `adapter` slot) | `register_adapter_hooks()` at plugin install | NoOp default |
 
-Add an **LLM adapter** when you integrate a new model API. Add an **agent adapter** when you replace the worker's reason/commit/compensation execution port (MCP binding, structured output, single-tool undo). **`agent-adapter` on saga steps** chooses `react` vs `simple` inside the shipped `langchain` port — not a separate worker manifest field. Use **adapter hooks** only to observe or extend behavior after a reason step without replacing the loop.
+Add an **LLM adapter** when you integrate a new model API. Add an **agent adapter** when you replace how the worker runs reason steps (agent loop, structured output). **`agent-adapter` on saga steps** chooses `react` vs `simple` inside the shipped `builtin` port — not a separate worker manifest field. Use **adapter hooks** only to observe or extend behavior after a reason step without replacing the loop.
 
 ### Add an LLM provider
 
@@ -44,16 +44,21 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Self
 
-from common.llm import ChatMessage, ChatResponse, ToolProtocol
+from common.llm import ChatMessage, ChatResponse, ToolDefinition
 
 
 class ChatModelPort(ABC):
     @abstractmethod
-    def bind_tools(self, tools: Sequence[ToolProtocol]) -> Self: ...
+    def bind_tools(self, tools: Sequence[ToolDefinition]) -> Self: ...
 
     @abstractmethod
     async def ainvoke(self, messages: Sequence[ChatMessage]) -> ChatResponse: ...
+
+    async def ainvoke_json(self, messages, schema) -> ChatResponse | None:
+        return None  # optional: the provider constrains the answer to a JSON schema
 ```
+
+Without `ainvoke_json`, `agent-adapter: simple` asks for JSON in the prompt instead. Set `ChatResponse.finish` to `truncated` or `refused` when the model did not finish: Warden then fails the step rather than acting on the answer. An adapter built on a provider SDK can start from `SdkChatAdapter` in `workers/llm/base.py`; turn off the SDK's own retries, because `build_llm()` adds Warden's.
 
 **Steps:**
 
@@ -65,35 +70,43 @@ An unsupported `provider` fails at worker startup with `ValueError` from `build_
 
 ### Add an agent adapter
 
-`AgentAdapterPort` in `common/agent_adapter.py` owns reason, commit, and compensation execution. The shipped `LangChainAdapter` branches on saga-step `agent_adapter`: **`react`** runs the multi-turn ReAct loop with MCP tools and virtual `_submit`; **`simple`** runs a single tiered structured LLM call with no tools.
+`AgentAdapterPort` in `common/agent_adapter.py` runs **reason** steps. Commit and compensation steps call exactly one tool with no agent, so the worker makes those calls itself (`workers/tool_steps.py`) and an adapter never sees them.
 
-At minimum, a custom adapter implements three async entry points:
+The shipped `BuiltinAdapter` branches on saga-step `agent_adapter`: **`react`** runs the multi-turn ReAct loop with MCP tools and virtual `_submit`; **`simple`** runs a single tiered structured LLM call with no tools.
+
+A custom adapter implements one async entry point, and reaches tools only through `ToolGateway`:
 
 ```python
-from common.agent_adapter import AgentAdapterPort, CompensationResult, StepResult
+from common.agent_adapter import AgentAdapterPort, StepResult
+from workers.gateway import ToolCallRefused, ToolGateway
 
 
 class MyAgentAdapter(AgentAdapterPort):
-    async def run_step(self, *, system_prompt: str, prompt_template: str, arguments: dict, ...) -> StepResult:
-        # ReAct or structured reason-step loop — honor tool allowlists and output_schema
-        ...
-
-    async def run_commit(self, *, arguments: dict, tool_specs: list[dict], ...) -> StepResult:
-        # Single governed MCP tool call — no LLM
-        ...
-
-    async def run_compensation(self, *, original_input: dict, tool_specs: list[dict], ...) -> CompensationResult:
-        # Single-tool deterministic undo (same shape as run_commit)
-        ...
+    async def run_step(self, *, arguments: dict, tool_specs: list[dict], context: dict, ...) -> StepResult:
+        async with ToolGateway.open(
+            worker_definition=self._worker_definition,
+            tool_specs=tool_specs,
+            context=context,
+        ) as gateway:
+            gateway.tools  # name, description, input_schema: show these to your model
+            try:
+                result = await gateway.call(name, model_arguments)
+            except ToolCallRefused as exc:
+                ...  # nothing was called: give str(exc) to the model and let it go on
+        return StepResult(output={"data": {...}})
 ```
 
-See `common/agent_adapter.py` for the full parameter list and adapter contract (allowlists, output envelope shape, `ExecutionStepError` on tool failure).
+The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. `ToolCallRefused` covers a tool, resource, or skill the step does not allow, and arguments that do not fit. An MCP session your adapter opens itself is outside all of that.
 
-Today every shipped worker manifest omits `adapter` — deploy stores `langchain` from the schema default, and `resolve_adapter()` uses that. You only add `adapter: <name>` to YAML after you register a second implementation in `workers/adapter_resolver.py`.
+An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md) (experimental).
+
+See `common/agent_adapter.py` for the full parameter list and output envelope.
+
+Today every shipped worker manifest omits `adapter` — deploy stores `builtin` from the schema default, and `resolve_adapter()` uses that. You only add `adapter: <name>` to YAML after you register a second implementation in `workers/adapter_resolver.py`.
 
 **Steps:**
 
-1. Implement `AgentAdapterPort` under `workers/adapters/` (reference: `workers/adapters/langchain.py`).
+1. Implement `AgentAdapterPort` under `workers/adapters/` (reference: `workers/adapters/builtin.py`).
 2. Register the adapter name in `workers/adapter_resolver.py` → `resolve_adapter()`.
 3. Set `adapter: <name>` on the worker manifest.
 
@@ -101,13 +114,13 @@ An unknown `adapter` fails at worker startup with `ValueError` from `resolve_ada
 
 ### How the worker combines both
 
-When a command is claimed, the flow is always the same:
+When a command is claimed, the flow is:
 
 1. Worker loads `WorkerBlueprint` from `WorkerDefinition.body` and the provider secret.
 
-2. `resolve_adapter()` returns an `AgentAdapterPort` (today: `LangChainAdapter`).
-3. The agent adapter calls `build_llm(provider=..., model_name=..., api_key=...)` for a `ChatModelPort`.
-4. `run_step` / `run_commit` / `run_compensation` execute through the agent adapter. Optional `AdapterHooks.after_reason_step` runs when a plugin registers hooks.
+2. For commit and compensation commands, the worker opens a `ToolGateway` and calls the step's one tool. No adapter or model is involved.
+3. For reason steps, `resolve_adapter()` returns an `AgentAdapterPort` (`ExternalAgentAdapter` when the manifest sets `agent`, otherwise `BuiltinAdapter`). The built-in one calls `build_llm(provider=..., model_name=..., api_key=...)` for a `ChatModelPort`.
+4. `run_step` runs the agent; its tool calls go through a `ToolGateway`. Optional `AdapterHooks.after_reason_step` runs when a plugin registers hooks.
 
 Manifest fields: [Worker manifests](../guides/manifests/worker-manifests.md).
 

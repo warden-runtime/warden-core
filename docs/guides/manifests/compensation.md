@@ -67,7 +67,7 @@ Warden link-checks the pin when you deploy the forward step (and again when a sa
 
 ## Mock compensation walkthrough
 
-The mock stack can finish a live LIFO undo without API keys. The mock MCP `ack` tool returns a JSON object, which `run_commit` requires for `output.data`.
+The mock stack can finish a live LIFO undo without API keys. The mock MCP `ack` tool returns a JSON object, which commit and undo steps require for `output.data`.
 
 Deploy order:
 
@@ -109,7 +109,7 @@ Right before Warden figures out the arguments for your cleanup step, it injects 
 | Field | Meaning |
 |-------|---------|
 | `blind_cleanup` | Forward step has no usable output (timeout or crash before output was written). |
-| `dirty_failure` | Forward step is `TIMED_OUT` or `SYSTEM_CRASH`. |
+| `dirty_failure` | Forward step is `TIMED_OUT`, `SYSTEM_CRASH`, or `RESULT_NOT_SAVED`. |
 | `has_forward_output` | Structured output exists for JSONPath. |
 | `idempotency_key` | Command key (`comp-{trace}-{undo_span}`). |
 | `undo_span_id` / `forward_span_id` | Child and forward span IDs. |
@@ -120,9 +120,19 @@ Missing JSONPath targets resolve to `null` — they won't crash the engine. When
 
 Your cleanup workers talk to external APIs over the network, so your undo logic needs to be idempotent. Warden tries to schedule each compensation step once, but network blips, worker drops, or queue timeouts can cause the same cleanup command to run twice.
 
-Warden injects `warden_idempotency_key` into every compensation tool call's MCP arguments. Pass it through to your undo API as a deduplication token so reruns are safe.
+Every commit and compensation call carries an idempotency key that stays the same when the command is retried or redelivered:
 
-Forward **commit** steps get the same argument key with a **stable** value `fwd-{trace_id}-{span_id}` (ledger step `span_id`, not the rotating command/outbox `idempotency_key`). Retries keep that tool key so remotes can dedupe; tools must honor it.
+| Step | Key |
+|------|-----|
+| Compensation | `comp-{trace_id}-{undo_span_id}` |
+| Commit | `fwd-{trace_id}-{span_id}` (ledger step `span_id`, not the rotating command/outbox `idempotency_key`) |
+
+The key reaches the MCP server in two places:
+
+- **Always** in the request's `_meta`, under `org.warden-runtime/idempotency-key`.
+- As the argument `warden_idempotency_key`, when the tool's `inputSchema` declares it.
+
+The key only helps if the server reads it and passes it to the downstream API as a deduplication token. A tool that ignores both places can repeat its side effect on a rerun.
 
 ## Worker snapshot
 
@@ -147,7 +157,7 @@ Warden freezes the worker **version** on the compensation command when it schedu
 If the compensation is safe to retry:
 
 1. Wait for automatic claim + outbox reap (see [Configuration — recovery timeouts](../../getting-started/configuration.md#recovery-timeouts)), or fix the environment and run **`warden saga retry-compensation TRACE_ID STEP_SPAN_ID`**.
-2. Confirm the external undo is idempotent via `warden_idempotency_key`.
+2. Confirm the MCP server uses the [idempotency key](#tool-idempotency) for the external undo.
 3. Use `--force` only when a live worker may still hold the claim (same cautions as forward-step retry).
 
 Do not schedule a second compensation child row for the same forward span. The engine deduplicates compensation rows that are already running or finished.

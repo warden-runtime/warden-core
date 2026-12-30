@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from common.models import SagaInstance, SagaStepInstance
+from common.models import SagaStepInstance
 
 
 async def load_forward_step(
@@ -24,13 +24,6 @@ async def load_forward_step(
             f"Saga step not found: namespace={namespace!r} trace={saga_trace_id!r} span={step_span_id!r}"
         )
     return step
-
-
-async def load_saga_instance(*, namespace: str, saga_trace_id: str) -> SagaInstance:
-    saga = await SagaInstance.get_or_none(namespace=namespace, trace_id=saga_trace_id)
-    if saga is None:
-        raise ValueError(f"Saga not found: namespace={namespace!r} trace_id={saga_trace_id!r}")
-    return saga
 
 
 def _tool_specs_by_name(specs: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:

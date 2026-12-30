@@ -97,11 +97,11 @@ steps:
 
 ## Reason step execution (agent-adapter)
 
-Reason steps choose **how** the worker completes the step — separate from the worker manifest's `adapter` field (usually `langchain`).
+Reason steps choose **how** the worker completes the step — separate from the worker manifest's `adapter` field (usually `builtin`).
 
 | YAML field | Where | Meaning |
 |------------|-------|---------|
-| `adapter: langchain` | [Worker manifest](worker-manifests.md#optional-fields) | Which agent runtime implementation the worker loads |
+| `adapter: builtin` | [Worker manifest](worker-manifests.md#optional-fields) | Which agent runtime implementation the worker loads |
 | `agent-adapter: react \| simple` | Reason step in [step manifest](step-manifests.md) | Execution strategy **inside** that port |
 
 ### Decision matrix
@@ -166,6 +166,16 @@ tools:
 | `react` | `empty_submit_result` | `_submit` called with `{}` |
 | `simple` | `structured_output_failed` | Model response was not parseable JSON (common on weak local models) |
 | `simple` | `empty_structured_result` | Parsed JSON object was empty |
+| either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
+| either | `CONTEXT_OVERFLOW` | The conversation no longer fits the model's context window. Return less from tools, lower `max_turns`, or split the step |
+| either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
+| either | `MODEL_QUOTA_EXCEEDED` | The provider account is out of credit. Not retried |
+| either | `MODEL_AUTH_FAILED` | The provider refused the API key (HTTP 401 or 403) |
+| either | `MODEL_RATE_LIMITED` | Still rate limited after the [automatic retries](../../getting-started/configuration.md#llm-retries-automated-backoff) |
+| either | `MODEL_UNAVAILABLE` | The provider could not be reached or answered HTTP 5xx, also after retries |
+| either | `MODEL_REQUEST_REJECTED` | The provider rejected the request with another HTTP 4xx, for example an unknown model |
+| either | `REASON_STEP_ERROR` | Any other error while running the step |
+| any step | `RESULT_NOT_SAVED` | The step ran but its result could not be saved. It may have taken effect, so compensation includes its own undo |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
 | either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
 
@@ -175,6 +185,7 @@ Optional context fields on `error_details` (CLI `warden list steps --errors` / `
 |-------|----------------|
 | `reason`, `turns_used`, `last_assistant_content` | `no_submit_call` when the model exited with prose instead of `_submit` (`reason: model_text_exit`) |
 | `reason`, `turns_used`, `last_tool_errors` | `no_submit_call` when tool output matched MCP failure heuristics (e.g. `MCP error: …`) |
+| `http_status` | `MODEL_*` errors where the provider answered |
 | `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens` | `STEP_TOKEN_LIMIT_EXCEEDED` |
 | `tool_result_preview` | `FACT_EXTRACTION_FAILED` / `TOOL_RESULT_TRUNCATED` when tool text explains the failure |
 | `truncation_limit` | `TOOL_RESULT_TRUNCATED` when JSON was cut at the worker record limit |
@@ -483,17 +494,17 @@ There is no built-in reviewer UI — the kernel exposes CLI and HTTP only. For c
 |-------|------------|---------|---------|
 | `max_turns` | **`react` only** | **25** (max **200**) | Cap on back-and-forth tool/LLM rounds. **`simple`** ignores it (always one LLM call). |
 | `max_step_tokens` | **`react` and `simple`** | unlimited (omit / null) | Financial guardrail: abort when accumulated provider-reported **`total_tokens`** (prompt + completion across the step) exceed this budget. |
-| `max_completion_tokens` | **`react` and `simple`** | no Warden override (omit / null) | Per-call generation cap passed to the provider as `max_tokens`. Distinct from `max_step_tokens`. |
+| `max_completion_tokens` | **`react` and `simple`** | no Warden override (omit / null) | Per-call generation cap passed to the provider. On reasoning models, thinking counts towards it. Distinct from `max_step_tokens`. |
 
 `max_step_tokens` counts **gross physical tokens** from the provider usage metadata — not cache-discounted billed tokens. Prompt caching can make the invoice much smaller than the counted total; the budget still uses the raw counter. Token budgets apply to **reason** steps only; compensation undo is a single MCP call and does not use LLM budgets.
 
-`max_completion_tokens` limits how much the model may generate **on each LLM call** (every ReAct turn shares the same cap). Omit it to leave the provider default (Anthropic via LangChain may still default to 8192).
+`max_completion_tokens` limits how much the model may generate **on each LLM call** (every ReAct turn shares the same cap). Omit it to leave the provider default; Claude requires a cap, so Warden sends 32000. A response that hits the cap fails the step with `MODEL_OUTPUT_TRUNCATED`, and its tool calls are not run.
 
 Optional process-wide fallbacks: set worker env `WARDEN_MAX_STEP_TOKENS` / `WARDEN_MAX_COMPLETION_TOKENS` (see [Configuration](../../getting-started/configuration.md)). Each applies only when the step omits the matching field. Unset or `0` means no fallback.
 
 When the step budget is exceeded, the step fails with `error_details.code: STEP_TOKEN_LIMIT_EXCEEDED` (includes `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens`). Usage from completed LLM turns is still written to `execution_usage` on `STEP_FAILED`.
 
-`timeout_seconds` is a safety clock for step execution (default **600** seconds). If a worker claims a step and then crashes or hangs, Warden waits for this window to expire, marks the step `FAILED`, and can trigger compensation — it won't auto-retry a stuck step. See [Saga recovery](../cli/saga-recovery.md) for how the open kernel vs enterprise handle timeouts and stale claims.
+`timeout_seconds` limits how long a worker may spend running a step (default **600** seconds), for reason, commit, and undo steps alike. When it passes, the worker cancels the work and the step ends as `TIMED_OUT` with `error_details.code: STEP_TIMEOUT`, then follows its `on_failure` strategy. A tool call may already have taken effect, so compensation includes the timed-out step's own undo. Time spent waiting in the queue does not count. If the worker crashes instead, another one picks the step up and starts it again with a fresh `timeout_seconds`. See [Saga recovery](../cli/saga-recovery.md).
 
 On `triage` (catalog budgets; saga refs may only **tighten** these):
 
@@ -527,14 +538,14 @@ Reason steps can require a fixed JSON shape for worker output in `output.data`. 
 
 ### Supported schema subset
 
-Warden binds `output_schema` for **`simple`** structured output via a Pydantic subset, then validates with JSON Schema for both adapters. Supported structural pieces:
+For **`simple`** steps Warden asks the provider to constrain the answer to `output_schema`, or asks for JSON in the prompt when the provider cannot express the schema. For both adapters it then validates the answer with JSON Schema. Supported structural pieces:
 
 - `type`: `object`, `string`, `integer`, `number`, `boolean`, `array`, and nullable unions like `["string","null"]`
 - `properties`, `required`, `items`, `description`
 - Validation-only constraints such as `minLength`, `enum`, `minimum`
-- `additionalProperties: false` — also applied at bind (`extra="forbid"` on the Pydantic model for `simple` / `_submit`); omit it or set `true` and bind allows extra keys (JSON Schema gate still follows the keyword)
+- `additionalProperties` — provider-constrained answers contain only the listed properties. Set it to `true` (or a schema) when extra keys matter: Warden then asks for JSON in the prompt
 
-**Rejected at deploy / saga start** (silent no-ops at the structured-output binder): `if`, `then`, `else`, `allOf`, `anyOf`, `oneOf`, `$ref`, `$defs`, `definitions`. Flatten conditionals into always-required fields or split steps; inline `$ref` targets.
+**Rejected at deploy / saga start** (structured output cannot express them): `if`, `then`, `else`, `allOf`, `anyOf`, `oneOf`, `$ref`, `$defs`, `definitions`. Flatten conditionals into always-required fields or split steps; inline `$ref` targets.
 
 On `triage` (`react`):
 

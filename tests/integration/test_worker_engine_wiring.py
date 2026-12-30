@@ -23,6 +23,7 @@ from common.agent_adapter import ExecutionStepError
 from common.contracts import HumanApprovedOutboxPayload, coerce_saga_ingest_dict
 from common.models import (
     OutboxEvent,
+    OutboxStatus,
     ProcessedCommand,
     ProcessedIngestEvent,
     SagaInstance,
@@ -30,8 +31,10 @@ from common.models import (
     SagaStepInstance,
     StepStatus,
 )
+from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
 from engine.api.saga_start import start_saga
 from engine.logic import process_saga_event
+from engine.recovery import enqueue_compensation_retry, enqueue_step_retry
 from workers.logic import handle_worker_command
 
 INTEGRATION_WORKER = "integration-worker"
@@ -733,9 +736,10 @@ async def test_two_step_clean_failure_compensates_via_worker(
     saga = await SagaInstance.get(trace_id=trace_id)
 
     fake_adapter = patch_successful_run_step(mocker)
-    fake_adapter.run_compensation = AsyncMock(
-        return_value=MagicMock(output={"refund_id": "rf-1", "data": {"status": "voided"}}),
+    run_compensation = AsyncMock(
+        return_value=MagicMock(output={"refund_id": "rf-1", "data": {"status": "voided"}})
     )
+    mocker.patch("workers.logic.run_compensation_step", run_compensation)
 
     do0 = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
     assert do0 is not None
@@ -822,7 +826,7 @@ async def test_hitl_retry_requeues_worker_then_completes_after_approval(
     mocker,
     hitl_two_step_saga_definition: None,
 ) -> None:
-    """HUMAN_RETRY releases prior claim, re-runs worker with guidance, then approve finishes saga."""
+    """HUMAN_RETRY re-runs the worker under a new key with guidance, then approve finishes saga."""
     trace_id, (step0, step1) = await bootstrap_running_saga(
         namespace="default",
         name=INTEGRATION_HITL_SAGA_NAME,
@@ -864,7 +868,7 @@ async def test_hitl_retry_requeues_worker_then_completes_after_approval(
     assert step0.status == StepStatus.IN_PROGRESS
     assert step0.hitl_retry_count == 1
     assert step0.idempotency_key != prior_key
-    assert not await ProcessedCommand.filter(idempotency_key=prior_key).exists()
+    assert await ProcessedCommand.filter(idempotency_key=prior_key).exists()
 
     retry_do = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
     assert retry_do is not None
@@ -1053,9 +1057,10 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     saga = await SagaInstance.get(trace_id=trace_id)
 
     fake_adapter = patch_successful_run_step(mocker)
-    fake_adapter.run_compensation = AsyncMock(
-        return_value=MagicMock(output={"refund_id": "rf-dirty", "data": {"status": "voided"}}),
+    run_compensation = AsyncMock(
+        return_value=MagicMock(output={"refund_id": "rf-dirty", "data": {"status": "voided"}})
     )
+    mocker.patch("workers.logic.run_compensation_step", run_compensation)
 
     do0 = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
     assert do0 is not None
@@ -1112,4 +1117,156 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     assert undo0.status == StepStatus.COMPENSATED
     assert saga.status == SagaStatus.COMPENSATED
     assert await latest_outbox(trace_id, "SAGA_COMPENSATED") is not None
-    assert fake_adapter.run_compensation.await_count == 2
+    assert run_compensation.await_count == 2
+
+
+# --- a finished command is not run again, and retries still work ---
+
+
+async def _run_worker() -> None:
+    """Handle every waiting worker command, settling its row like the consumer does."""
+    rows = await OutboxEvent.filter(
+        destination_topic=TOPIC_WORKER_COMMANDS, status=OutboxStatus.PENDING
+    )
+    for row in rows:
+        await handle_worker_command(dict(row.payload))
+        await OutboxEvent.filter(id=row.id).update(status=OutboxStatus.COMPLETED)
+
+
+async def _run_engine() -> None:
+    while row := (
+        await OutboxEvent.filter(
+            destination_topic=TOPIC_ORCHESTRATOR_EVENTS, status=OutboxStatus.PENDING
+        )
+        .order_by("created_at")
+        .first()
+    ):
+        await process_saga_event({**row.payload, "event_type": row.event_type})
+        await OutboxEvent.filter(id=row.id).update(status=OutboxStatus.COMPLETED)
+
+
+def _tool_down() -> ExecutionStepError:
+    return ExecutionStepError("tool down", error_details={"code": "TOOL_INVOKE_FAILED"})
+
+
+async def _saga_with_failing_undo(mocker, *outcomes: object) -> tuple[str, str, AsyncMock]:
+    """Trace id, undo span id, and undo mock of a saga whose undo is about to run."""
+    adapter = patch_successful_run_step(mocker)
+    ok = MagicMock(output={"data": {"done": True}})
+    adapter.run_step = AsyncMock(side_effect=[ok, _tool_down()])
+    undo_call = AsyncMock(side_effect=list(outcomes))
+    mocker.patch("workers.logic.run_compensation_step", undo_call)
+    trace_id = (
+        await start_saga(
+            namespace="default",
+            name=INTEGRATION_COMP_SAGA_NAME,
+            version=INTEGRATION_COMP_SAGA_VERSION,
+            input={},
+        )
+    ).trace_id
+    for _ in range(2):
+        await _run_engine()
+        await _run_worker()
+    await _run_engine()
+    undo = await SagaStepInstance.get(saga_trace_id=trace_id, compensates_span_id__isnull=False)
+    return trace_id, undo.span_id, undo_call
+
+
+async def _retry_undo(trace_id: str, span_id: str) -> str:
+    result = await enqueue_compensation_retry(
+        namespace="default", trace_id=trace_id, step_span_id=span_id
+    )
+    return result["status"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_command_is_not_run_again_on_redelivery(
+    mocker, compensating_two_step_saga_definition: None
+) -> None:
+    """The worker reported the failure and died before its outbox row was settled."""
+    trace_id, (step0, _) = await bootstrap_running_saga(
+        namespace="default",
+        name=INTEGRATION_COMP_SAGA_NAME,
+        version=INTEGRATION_COMP_SAGA_VERSION,
+    )
+    adapter = patch_successful_run_step(mocker)
+    adapter.run_step = AsyncMock(side_effect=_tool_down())
+    command = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
+    assert command is not None
+    for _ in range(2):
+        await handle_worker_command(do_step_dict_from_outbox(command))
+    assert adapter.run_step.await_count == 1
+    assert await OutboxEvent.filter(event_type="STEP_FAILED").count() == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_retry_compensation_runs_a_failed_undo_until_it_works(
+    mocker, compensating_two_step_saga_definition: None
+) -> None:
+    ok = MagicMock(output={"data": {"status": "voided"}})
+    trace_id, span_id, undo_call = await _saga_with_failing_undo(
+        mocker, _tool_down(), _tool_down(), ok
+    )
+    await _run_worker()
+    await _run_engine()
+    for attempts in (2, 3):
+        undo = await SagaStepInstance.get(span_id=span_id)
+        assert undo.status == StepStatus.FAILED
+        assert (await SagaInstance.get(trace_id=trace_id)).status == SagaStatus.FAILED
+        assert await _retry_undo(trace_id, span_id) == "scheduled"
+        await _run_worker()
+        await _run_engine()
+        assert undo_call.await_count == attempts
+    assert (await SagaStepInstance.get(span_id=span_id)).status == StepStatus.COMPENSATED
+    assert (await SagaInstance.get(trace_id=trace_id)).status == SagaStatus.COMPENSATED
+    # The tool can recognise a repeated undo by its key.
+    assert len({c.kwargs["idempotency_key"] for c in undo_call.await_args_list}) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_retry_compensation_waits_for_a_result_on_its_way(
+    mocker, compensating_two_step_saga_definition: None
+) -> None:
+    """The undo is done and the engine has yet to hear of it: do not undo twice."""
+    trace_id, span_id, undo_call = await _saga_with_failing_undo(
+        mocker, MagicMock(output={"data": {"status": "voided"}})
+    )
+    await _run_worker()
+    assert await _retry_undo(trace_id, span_id) == "claim_active"
+    await _run_worker()
+    await _run_engine()
+    assert undo_call.await_count == 1
+    assert (await SagaInstance.get(trace_id=trace_id)).status == SagaStatus.COMPENSATED
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_retry_step_after_a_reported_failure_uses_a_new_command(
+    mocker, compensating_two_step_saga_definition: None
+) -> None:
+    """The engine could not ingest the failure, and the worker's row was put back in the queue."""
+    trace_id, (step0, _) = await bootstrap_running_saga(
+        namespace="default",
+        name=INTEGRATION_COMP_SAGA_NAME,
+        version=INTEGRATION_COMP_SAGA_VERSION,
+    )
+    adapter = patch_successful_run_step(mocker)
+    ok = MagicMock(output={"data": {"done": True}})
+    adapter.run_step = AsyncMock(side_effect=[_tool_down(), ok])
+    await OutboxEvent.filter(event_type="SAGA_STARTED").delete()
+    command = await latest_outbox(trace_id, "DO_STEP", step_span_id=step0.span_id)
+    assert command is not None
+    await handle_worker_command(do_step_dict_from_outbox(command))
+    retry = {"namespace": "default", "trace_id": trace_id, "step_span_id": step0.span_id}
+
+    assert (await enqueue_step_retry(**retry))["status"] == "claim_active"  # result on its way
+    await OutboxEvent.filter(event_type="STEP_FAILED").update(status=OutboxStatus.FAILED)
+    assert (await enqueue_step_retry(**retry))["status"] == "scheduled"
+
+    await _run_worker()  # both commands
+    assert adapter.run_step.await_count == 2
+    await _run_engine()
+    assert (await SagaStepInstance.get(span_id=step0.span_id)).status == StepStatus.COMPLETED

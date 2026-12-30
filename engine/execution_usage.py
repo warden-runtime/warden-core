@@ -25,10 +25,6 @@ async def finalize_step_execution_usage(
     return step.execution_usage
 
 
-def clear_step_usage_fields(step: SagaStepInstance) -> None:
-    step.execution_usage = None
-
-
 async def merge_step_usage_if_needed(
     step: SagaStepInstance,
     *,

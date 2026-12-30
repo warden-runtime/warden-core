@@ -7,19 +7,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from common.agent_adapter import ExecutionStepError
-from common.compensation_context import (
-    WARDEN_TOOL_IDEMPOTENCY_KEY,
-    fence_tool_arguments,
-)
 from common.llm import ChatResponse, ToolCall
-from common.tool_arg_bind import overlay_bound_tool_arguments
-from workers.adapters.langchain import (
-    LangChainAdapter,
-    _build_submit_tool,
+from tests.fake_mcp import FakeMcpServer, FakeTool, install_servers
+from workers.adapters.builtin import (
+    BuiltinAdapter,
     _human_message_content,
-    _validate_structured_payload,
+    _submit_tool,
     _validate_submit_payload,
 )
+from workers.adapters.reason_result import validate_structured_payload
 
 
 def test_human_message_content_passes_string_prompts_through():
@@ -57,37 +53,13 @@ def _make_worker_def(
     w = MagicMock()
     w.name = "test-worker"
     w.version = "1.0.0"
-    w.adapter = "langchain"
+    w.adapter = "builtin"
     w.provider = model_provider
     w.model_name = model_name
     w.system_prompt = system_prompt
     w.tool_sources = tool_sources or []
     w.temperature = temperature
     return w
-
-
-def test_fence_tool_arguments_copies_resolved_input():
-    fenced = fence_tool_arguments(
-        {
-            "payment_id": "pay-000001",
-            "reservation_id": "res-000001",
-            "amount_cents": 100,
-        },
-    )
-    assert fenced == {
-        "payment_id": "pay-000001",
-        "reservation_id": "res-000001",
-        "amount_cents": 100,
-    }
-
-
-def test_fence_tool_arguments_injects_idempotency_key():
-    fenced = fence_tool_arguments(
-        {"payment_id": "pay-1"},
-        idempotency_key="comp-trace-span",
-    )
-    assert fenced[WARDEN_TOOL_IDEMPOTENCY_KEY] == "comp-trace-span"
-    assert fenced["payment_id"] == "pay-1"
 
 
 def _make_secret(api_key: str = "sk-fake"):
@@ -98,7 +70,7 @@ def _make_secret(api_key: str = "sk-fake"):
 
 def _patch_build_llm(mocker, responses: list[ChatResponse]):
     return mocker.patch(
-        "workers.adapters.langchain.build_llm",
+        "workers.adapters.builtin.build_llm",
         return_value=_ScriptedLLM(responses),
     )
 
@@ -119,13 +91,8 @@ async def test_run_step_returns_submit_payload_when_agent_calls_submit(mocker):
             )
         ],
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(temperature=0.4),
         secret=_make_secret(),
     )
@@ -151,7 +118,7 @@ async def test_run_step_sends_string_prompt_as_plain_human_text(mocker):
             return await super().ainvoke(messages)
 
     mocker.patch(
-        "workers.adapters.langchain.build_llm",
+        "workers.adapters.builtin.build_llm",
         return_value=_RecordingLLM(
             [
                 ChatResponse(
@@ -166,14 +133,9 @@ async def test_run_step_sends_string_prompt_as_plain_human_text(mocker):
             ]
         ),
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
 
     prompt = "# Task\nFix the bug in {{repo}}.\n"
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -197,16 +159,16 @@ async def test_run_step_sends_string_prompt_as_plain_human_text(mocker):
 @pytest.mark.asyncio
 async def test_run_step_simple_adapter_returns_structured_output(mocker):
     mocker.patch(
-        "workers.adapters.langchain.invoke_structured_output",
+        "workers.adapters.builtin.invoke_structured_output",
         new_callable=AsyncMock,
         return_value={"summary": "ok"},
     )
-    mocker.patch("workers.adapters.langchain.build_llm")
+    mocker.patch("workers.adapters.builtin.build_llm")
 
     mock_registry = MagicMock()
     mock_registry.tools.on_allowlist_passed = AsyncMock()
     mock_registry.adapter.after_reason_step = AsyncMock()
-    mocker.patch("workers.adapters.langchain.get_registry", return_value=mock_registry)
+    mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
 
     scope = MagicMock()
     scope.namespace = "default"
@@ -214,12 +176,12 @@ async def test_run_step_simple_adapter_returns_structured_output(mocker):
     scope.step_span_id = "step"
     scope.idempotency_key = "idem"
     mocker.patch(
-        "workers.adapters.langchain.execution_scope_from_injection",
+        "workers.adapters.reason_result.execution_scope_from_injection",
         return_value=scope,
     )
-    mocker.patch("workers.adapters.langchain.db_conn_from_injection", return_value=None)
+    mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -248,13 +210,8 @@ async def test_run_step_raises_when_no_submit(mocker):
             ChatResponse(content='{"summary": "still no submit"}'),
         ],
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -278,13 +235,8 @@ async def test_run_step_raises_when_no_submit_and_prose_content(mocker):
             ChatResponse(content="still prose, no _submit"),
         ],
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -301,7 +253,7 @@ async def test_run_step_raises_when_no_submit_and_prose_content(mocker):
 
 @pytest.mark.asyncio
 async def test_run_step_raises_when_submit_reserved_as_mcp_tool_name():
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -322,13 +274,8 @@ async def test_run_step_raises_when_empty_submit(mocker):
         mocker,
         [ChatResponse(tool_calls=[ToolCall(name="_submit", args={}, id="1")])],
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -361,24 +308,19 @@ async def test_run_step_records_after_reason_step_when_output_schema_fails(mocke
                 )
             ],
         )
-        mocker.patch(
-            "workers.adapters.langchain.build_tools_for_worker",
-            new_callable=AsyncMock,
-            return_value=[],
-        )
         mock_after = AsyncMock()
         mock_registry = MagicMock()
         mock_registry.tools.on_allowlist_passed = AsyncMock()
         mock_registry.adapter.after_reason_step = mock_after
-        mocker.patch("workers.adapters.langchain.get_registry", return_value=mock_registry)
+        mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
         scope = MagicMock()
         mocker.patch(
-            "workers.adapters.langchain.execution_scope_from_injection",
+            "workers.adapters.reason_result.execution_scope_from_injection",
             return_value=scope,
         )
-        mocker.patch("workers.adapters.langchain.db_conn_from_injection", return_value=None)
+        mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
-        adapter = LangChainAdapter(
+        adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
             secret=_make_secret(),
         )
@@ -425,13 +367,8 @@ async def test_run_step_raises_when_output_schema_validation_fails(mocker, monke
                 )
             ],
         )
-        mocker.patch(
-            "workers.adapters.langchain.build_tools_for_worker",
-            new_callable=AsyncMock,
-            return_value=[],
-        )
 
-        adapter = LangChainAdapter(
+        adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
             secret=_make_secret(),
         )
@@ -455,7 +392,7 @@ async def test_run_step_raises_when_output_schema_validation_fails(mocker, monke
         get_settings.cache_clear()
 
 
-def test_build_submit_tool_args_schema_matches_output_schema():
+def test_submit_tool_args_schema_matches_output_schema():
     """_submit tool schema properties/required match step output_schema (not generic result: dict)."""
     output_schema = {
         "type": "object",
@@ -466,16 +403,16 @@ def test_build_submit_tool_args_schema_matches_output_schema():
             "optional_note": {"type": "string"},
         },
     }
-    tool = _build_submit_tool(output_schema)
-    js = tool.args_schema.model_json_schema()
+    tool = _submit_tool(output_schema)
+    js = tool.input_schema
     assert set(js["properties"]) == set(output_schema["properties"])
     assert set(js.get("required", [])) == set(output_schema["required"])
     assert "result" not in js["properties"]
 
 
-def test_build_submit_tool_without_output_schema_keeps_result_dict():
-    tool = _build_submit_tool(None)
-    js = tool.args_schema.model_json_schema()
+def test_submit_tool_without_output_schema_keeps_result_dict():
+    tool = _submit_tool(None)
+    js = tool.input_schema
     assert set(js["properties"]) == {"result"}
 
 
@@ -518,7 +455,7 @@ def test_validate_structured_payload_admits_stringified_boolean():
         "required": ["feasible"],
         "properties": {"feasible": {"type": "boolean"}},
     }
-    admitted = _validate_structured_payload(
+    admitted = validate_structured_payload(
         {"feasible": "true"},
         output_schema=schema,
     )
@@ -565,12 +502,7 @@ async def test_run_step_soft_retries_submit_schema_then_succeeds(mocker, monkeyp
                 ),
             ],
         )
-        mocker.patch(
-            "workers.adapters.langchain.build_tools_for_worker",
-            new_callable=AsyncMock,
-            return_value=[],
-        )
-        adapter = LangChainAdapter(
+        adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
             secret=_make_secret(),
         )
@@ -613,24 +545,19 @@ async def test_run_step_soft_retry_exhausted_raises_schema_code(mocker, monkeypa
                 ),
             ],
         )
-        mocker.patch(
-            "workers.adapters.langchain.build_tools_for_worker",
-            new_callable=AsyncMock,
-            return_value=[],
-        )
         mock_after = AsyncMock()
         mock_registry = MagicMock()
         mock_registry.tools.on_allowlist_passed = AsyncMock()
         mock_registry.adapter.after_reason_step = mock_after
-        mocker.patch("workers.adapters.langchain.get_registry", return_value=mock_registry)
+        mocker.patch("workers.adapters.reason_result.get_registry", return_value=mock_registry)
         scope = MagicMock()
         mocker.patch(
-            "workers.adapters.langchain.execution_scope_from_injection",
+            "workers.adapters.reason_result.execution_scope_from_injection",
             return_value=scope,
         )
-        mocker.patch("workers.adapters.langchain.db_conn_from_injection", return_value=None)
+        mocker.patch("workers.adapters.reason_result.db_conn_from_injection", return_value=None)
 
-        adapter = LangChainAdapter(
+        adapter = BuiltinAdapter(
             worker_definition=_make_worker_def(),
             secret=_make_secret(),
         )
@@ -658,149 +585,39 @@ async def test_run_step_soft_retry_exhausted_raises_schema_code(mocker, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_run_step_raises_when_tool_message_indicates_failure(mocker):
-    mock_tool = MagicMock()
-    mock_tool.name = "some_tool"
-    mock_tool.ainvoke = AsyncMock(return_value="MCP error: connection refused")
-
+async def test_run_step_survives_a_tool_call_not_in_allowlist(mocker):
     _patch_build_llm(
         mocker,
-        [ChatResponse(tool_calls=[ToolCall(name="some_tool", args={}, id="1")])],
-    )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[mock_tool],
+        [
+            ChatResponse(tool_calls=[ToolCall(name="disallowed_tool", args={}, id="1")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"summary": "ok"}, id="2")]),
+        ],
     )
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
-    with pytest.raises(ExecutionStepError):
-        await adapter.run_step(
-            system_prompt="You are helpful.",
-            prompt_template="Hi",
-            arguments={},
-            tool_specs=[{"name": "some_tool"}],
-            context={},
-        )
-
-
-@pytest.mark.asyncio
-async def test_run_step_raises_when_tool_call_not_in_allowlist(mocker):
-    _patch_build_llm(
-        mocker,
-        [ChatResponse(tool_calls=[ToolCall(name="disallowed_tool", args={}, id="1")])],
-    )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await adapter.run_step(
-            system_prompt="You are helpful.",
-            prompt_template="Hi",
-            arguments={},
-            tool_specs=[{"name": "allowed_tool"}],
-            context={},
-        )
-    assert "allowlist" in str(exc_info.value).lower() or "disallowed" in str(exc_info.value).lower()
-    assert exc_info.value.tool == "disallowed_tool"
-    assert "disallowed_tools" in (exc_info.value.error_details or {})
-    assert "allowed_tools" in (exc_info.value.error_details or {})
-
-
-@pytest.mark.asyncio
-async def test_run_commit_invokes_single_tool_and_returns_parsed_json(mocker):
-    mock_tool = MagicMock()
-    mock_tool.name = "write_row"
-    mock_tool.ainvoke = AsyncMock(return_value='{"inserted": 1}')
-
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[mock_tool],
-    )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    result = await adapter.run_commit(
-        arguments={"id": "x"},
-        tool_specs=[{"name": "write_row"}],
+    result = await adapter.run_step(
+        system_prompt="You are helpful.",
+        prompt_template="Hi",
+        arguments={},
+        tool_specs=[],
         context={},
-        output_schema=None,
     )
-    assert result.output == {"data": {"inserted": 1}}
-    mock_tool.ainvoke.assert_called_once()
-    call_kw = mock_tool.ainvoke.call_args[0][0]
-    assert call_kw == {"id": "x"}
-
-
-@pytest.mark.asyncio
-async def test_run_commit_fences_stable_forward_tool_idempotency_key(mocker):
-    from common.plugins.context import ExecutionScope
-
-    mock_tool = MagicMock()
-    mock_tool.name = "write_row"
-    mock_tool.ainvoke = AsyncMock(return_value='{"inserted": 1}')
-
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[mock_tool],
-    )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    trace = "a" * 32
-    span = "b" * 16
-    result = await adapter.run_commit(
-        arguments={"id": "x"},
-        tool_specs=[{"name": "write_row"}],
-        context={
-            "execution_scope": ExecutionScope(
-                namespace="default",
-                trace_id=trace,
-                step_span_id=span,
-                idempotency_key=f"{trace}-rotated-cmd",
-                command_type="DO_COMMIT",
-                worker_name="w",
-            )
-        },
-        output_schema=None,
-    )
-    assert result.output == {"data": {"inserted": 1}}
-    call_kw = mock_tool.ainvoke.call_args[0][0]
-    assert call_kw["id"] == "x"
-    assert call_kw[WARDEN_TOOL_IDEMPOTENCY_KEY] == f"fwd-{trace}-{span}"
+    assert result.output["data"] == {"summary": "ok"}
 
 
 @pytest.mark.asyncio
 async def test_run_step_passes_max_turns_to_react_loop(mocker):
     mock_loop = mocker.patch(
-        "workers.adapters.langchain.run_react_loop",
+        "workers.adapters.builtin.run_react_loop",
         new_callable=AsyncMock,
         return_value=mocker.MagicMock(submit_payload={"summary": "ok"}),
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
     _patch_build_llm(mocker, [ChatResponse(content="", tool_calls=[])])
 
-    adapter = LangChainAdapter(
+    adapter = BuiltinAdapter(
         worker_definition=_make_worker_def(),
         secret=_make_secret(),
     )
@@ -817,197 +634,69 @@ async def test_run_step_passes_max_turns_to_react_loop(mocker):
 
 
 @pytest.mark.asyncio
-async def test_run_compensation_single_tool_invokes_mcp_once_no_llm(mocker):
-    mock_tool = MagicMock()
-    mock_tool.name = "undo"
-    mock_tool.ainvoke = AsyncMock(return_value='{"status": "compensated"}')
-
-    async def _build_tools(*, worker_def, tool_specs, exit_stack, context, resource_specs=None):
-        return [mock_tool]
-
-    build_llm = mocker.patch("workers.adapters.langchain.build_llm")
-
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        side_effect=_build_tools,
-    )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    result = await adapter.run_compensation(
-        original_input={"claim_id": "c1"},
-        step_output={"summary": "did something"},
-        failure_reason=None,
-        context_snapshot={},
-        tool_specs=[{"name": "undo"}],
-        context={},
-    )
-    assert result.output.get("rollback_status") == "completed"
-    assert result.output.get("data", {}).get("status") == "compensated"
-    assert len(result.output.get("tool_results", [])) == 1
-    build_llm.assert_not_called()
-    mock_tool.ainvoke.assert_called_once()
-    assert mock_tool.ainvoke.call_args[0][0] == {"claim_id": "c1"}
-
-
-@pytest.mark.asyncio
-async def test_run_compensation_single_tool_records_full_result(mocker):
-    large_inner = {"status": "compensated", "detail": "x" * 9000}
-    mock_tool = MagicMock()
-    mock_tool.name = "undo"
-    mock_tool.ainvoke = AsyncMock(return_value=json.dumps(large_inner))
-
-    async def _build_tools(*, worker_def, tool_specs, exit_stack, context, resource_specs=None):
-        return [mock_tool]
-
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        side_effect=_build_tools,
-    )
-    mocker.patch("workers.adapters.langchain.build_llm")
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    result = await adapter.run_compensation(
-        original_input={"claim_id": "c1"},
-        step_output={"summary": "did something"},
-        failure_reason=None,
-        context_snapshot={},
-        tool_specs=[{"name": "undo"}],
-        context={},
-    )
-    recorded = result.output.get("tool_results", [])[0]["result"]
-    assert len(recorded) > 8000
-    assert result.output.get("data") == large_inner
-
-
-@pytest.mark.asyncio
-async def test_run_compensation_rejects_multi_tool(mocker):
-    build_llm = mocker.patch("workers.adapters.langchain.build_llm")
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        return_value=[],
-    )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await adapter.run_compensation(
-            original_input={},
-            step_output={},
-            failure_reason=None,
-            context_snapshot={},
-            tool_specs=[{"name": "a"}, {"name": "b"}],
-            context={},
-        )
-    assert (exc_info.value.error_details or {}).get("code") == "compensation_tool_count"
-    build_llm.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_run_compensation_rejects_zero_tools(mocker):
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await adapter.run_compensation(
-            original_input={},
-            step_output={},
-            failure_reason=None,
-            context_snapshot={},
-            tool_specs=[],
-            context={},
-        )
-    assert (exc_info.value.error_details or {}).get("code") == "compensation_tool_count"
-
-
-@pytest.mark.asyncio
-async def test_run_step_passes_resource_specs_to_build_tools(mocker):
-    captured: dict[str, object] = {}
-
-    async def _capture_build_tools(**kwargs):
-        captured.update(kwargs)
-        return []
-
-    _patch_build_llm(
-        mocker,
+async def test_run_step_drives_tools_through_the_gateway(mocker, monkeypatch):
+    """The model sees unbound arguments only; bound values reach the server."""
+    schema = {
+        "type": "object",
+        "properties": {"container_id": {"type": "string"}, "command": {"type": "string"}},
+        "required": ["container_id", "command"],
+    }
+    server = FakeMcpServer([FakeTool("sandbox_exec", schema)])
+    llm = _ScriptedLLM(
         [
             ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="_submit",
-                        args={"result": {"summary": "Done."}},
-                        id="1",
-                    )
-                ]
-            )
-        ],
+                tool_calls=[ToolCall(name="sandbox_exec", args={"command": "ls"}, id="1")]
+            ),
+            ChatResponse(
+                tool_calls=[ToolCall(name="_submit", args={"result": {"done": True}}, id="2")]
+            ),
+        ]
     )
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        side_effect=_capture_build_tools,
+    bind = mocker.spy(llm, "bind_tools")
+    mocker.patch("workers.adapters.builtin.build_llm", return_value=llm)
+    adapter = BuiltinAdapter(
+        worker_definition=install_servers(monkeypatch, sandbox=server), secret=_make_secret()
     )
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    resource_specs = [{"uri": "file:///policies/fraud-v3.md"}]
-    await adapter.run_step(
-        system_prompt="You are helpful.",
-        prompt_template="Do the task.",
-        arguments={},
-        tool_specs=[],
-        resource_specs=resource_specs,
-        context={},
-    )
-    assert captured.get("resource_specs") == resource_specs
-
-
-@pytest.mark.asyncio
-async def test_run_step_passes_tool_bind_keys_to_build_and_react(mocker):
-    captured_build: dict[str, object] = {}
-    mock_loop = mocker.patch(
-        "workers.adapters.langchain.run_react_loop",
-        new_callable=AsyncMock,
-        return_value=mocker.MagicMock(submit_payload={"summary": "ok"}),
-    )
-
-    async def _capture_build_tools(**kwargs):
-        captured_build.update(kwargs)
-        return []
-
-    mocker.patch(
-        "workers.adapters.langchain.build_tools_for_worker",
-        new_callable=AsyncMock,
-        side_effect=_capture_build_tools,
-    )
-    _patch_build_llm(mocker, [ChatResponse(content="", tool_calls=[])])
-
-    adapter = LangChainAdapter(
-        worker_definition=_make_worker_def(),
-        secret=_make_secret(),
-    )
-    await adapter.run_step(
+    result = await adapter.run_step(
         system_prompt="sys",
-        prompt_template="Hello {{ container_id }}",
-        arguments={"container_id": "saga-real-id", "problem": "x"},
+        prompt_template="Work in {{ container_id }}",
+        arguments={"container_id": "saga-id"},
         tool_specs=[{"name": "sandbox_exec"}],
         context={},
         tool_bind_keys=["container_id"],
     )
-    assert list(captured_build.get("omit_arg_keys") or []) == ["container_id"]
-    assert mock_loop.await_args is not None
-    assert mock_loop.await_args.kwargs["merge_context"] == {"container_id": "saga-real-id"}
-    assert mock_loop.await_args.kwargs["merge_tool_args"] is overlay_bound_tool_arguments
+    assert result.output == {"data": {"done": True}}
+    exec_tool, submit = bind.call_args.args[0]
+    assert set(exec_tool.input_schema["properties"]) == {"command"}
+    assert submit.name == "_submit"
+    assert server.calls[0].arguments == {"container_id": "saga-id", "command": "ls"}
+
+
+@pytest.mark.asyncio
+async def test_facts_survive_a_submit_schema_retry(mocker, monkeypatch):
+    """The tool ran before the rejected answer; its result still counts."""
+    server = FakeMcpServer([FakeTool("crm.lookup", {"type": "object"}, reply='{"name": "Ada"}')])
+    sources = install_servers(monkeypatch, crm=server).tool_sources
+    _patch_build_llm(
+        mocker,
+        [
+            ChatResponse(tool_calls=[ToolCall(name="crm_lookup", args={}, id="1")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"count": "many"}, id="2")]),
+            ChatResponse(tool_calls=[ToolCall(name="_submit", args={"count": 1}, id="3")]),
+        ],
+    )
+    adapter = BuiltinAdapter(_make_worker_def(tool_sources=sources), _make_secret())
+    result = await adapter.run_step(
+        system_prompt="s",
+        prompt_template="go",
+        arguments={},
+        tool_specs=[{"name": "crm.lookup"}],
+        output_schema={
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"],
+        },
+        facts_extractors=[{"tool": "crm.lookup", "into": "customer", "fields": {"name": "$.name"}}],
+    )
+    assert result.output["data"] == {"count": 1}
+    assert result.output["facts"] == {"customer": {"name": "Ada"}}

@@ -126,7 +126,7 @@ You normally do not run `make migrate` for a first boot — the one-shot **migra
 | `MANIFEST_MAX_BODY_BYTES` | **engine** | Max `POST /v1/manifests` body size (default 2 MiB) |
 | `ENGINE_MAX_IN_FLIGHT` | **engine** | Engine events ingested concurrently per engine process (default `4`). Concurrency is across sagas; one saga's events are still applied one at a time, in order. See [Throughput and parallelism](#throughput-and-parallelism) |
 | `OPENAI_API_KEY` | worker | when `provider: openai` — not required for `provider: local` or `provider: mock`. Checked at **step runtime**, not at deploy |
-| `ANTHROPIC_API_KEY` | worker | when `provider: anthropic` — Claude via LangChain. Checked at **step runtime**, not at deploy |
+| `ANTHROPIC_API_KEY` | worker | when `provider: anthropic` — Claude models. Checked at **step runtime**, not at deploy |
 | `AZURE_OPENAI_API_KEY` | worker | when `provider: azure` — Azure OpenAI / Foundry API key. Checked at **step runtime**, not at deploy |
 | `AZURE_OPENAI_ENDPOINT` | worker | when `provider: azure` — Foundry / Azure OpenAI host from the deployment Code sample (e.g. `https://YOUR-RESOURCE.services.ai.azure.com` or `https://YOUR-RESOURCE.openai.azure.com/`). Project portal URLs (`…/api/projects/…`) are normalized. Warden uses `/openai/v1/`. Required at step runtime |
 | `WARDEN_AZURE_USE_RESPONSES_API` | worker | when `provider: azure` — set `1`/`true` to use the Responses API; default is Chat Completions (preferred for Azure prompt-cache hits) |
@@ -235,19 +235,19 @@ Repo defaults under `./config/` are `prompts`, `skills`, `policies`, and `schema
 
 ## Worker tuning
 
-Adjust these for your workload and model context window. Large MCP tool returns are governed at the **tool contract** layer (pagination, field projection) — see [MCP and tools → Tool payload hygiene](../guides/manifests/mcp-and-tools.md#tool-payload-hygiene). Warden does not truncate tool payloads in the ReAct transcript.
+Adjust these for your workload and model context window. Large MCP tool returns are governed at the **tool contract** layer (pagination, field projection) — see [MCP and tools → Tool payload hygiene](../guides/manifests/mcp-and-tools.md#tool-payload-hygiene). Warden does not truncate tool payloads or shorten the ReAct transcript: every turn sends the whole conversation, which keeps prompt caching effective. A step that outgrows the model's context window fails with `CONTEXT_OVERFLOW`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore) |
-| `WARDEN_REACT_MEMORY_COMPRESSION` | `1` | Master switch for golden-ratio ReAct memory compression; set `0` / `false` / `off` to disable (A/B vs unbounded transcript) |
-| `WARDEN_REACT_CONTEXT_LIMIT` | unset / `0` | Optional token-axis budget for golden-ratio ReAct memory compression; `0` or unset = turn-axis only (when compression is on) |
-| `WARDEN_REACT_CONTEXT_HEADROOM` | `0.9` | Fraction of `WARDEN_REACT_CONTEXT_LIMIT` used for φ budgets (absorbs EMA estimator lag); clamped to `(0, 1]` |
+| `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore). The repo's `docker-compose.yml` sets `4` |
+| `WARDEN_GATEWAY_URL` | unset | Address at which [external agents](../guides/external-agents.md) reach this worker process. Unset: no port is opened |
+| `WARDEN_GATEWAY_HOST` | `0.0.0.0` | Interface the worker listens on for external agents |
+| `WARDEN_GATEWAY_PORT` | `8090` | Port the worker listens on for external agents |
 | `WARDEN_REACT_SUBMIT_TEXT_RETRIES` | `1` | On `react` submit steps, how many soft recoveries to attempt when the model exits with prose instead of `_submit` (`0` = fail immediately) |
 | `WARDEN_MAX_STEP_TOKENS` | unset / `0` | Process-wide fallback token budget for reason steps that omit `max_step_tokens`; `0` or unset = no fallback |
 | `WARDEN_MAX_COMPLETION_TOKENS` | unset / `0` | Process-wide fallback per-call generation cap for reason steps that omit `max_completion_tokens`; `0` or unset = no Warden override |
 
-On **`react` submit** steps, tool return text that matches failure heuristics normally raises `TOOL_OUTPUT_ERROR` and fails the step. A narrow set of **recoverable** mismatches (default: `old_text` miss/ambiguous/empty, write “file exists”, missing path, patch-apply text failures, directory/file-type mistakes, and Pydantic tool-arg validation messages) are instead appended as tool-role messages — with a one-line recovery hint — so the model can re-read and retry within `max_turns`. MCP `CallToolResult.isError` payloads are normalized to `Error:` and follow the same path. Recoverable **invoke exceptions** (e.g. `IsADirectoryError`) are converted to `Error:` strings instead of aborting with `TOOL_INVOKE_FAILED`; infrastructure failures (MCP transport, connection/timeout, docker/container death — including when nested inside an `ExceptionGroup`) still hard-fail the step. `apply_patch_sandbox` JSON rejects (`{"ok": false, "phase": ...}`) already stay in-transcript; they get the same hint. `MCP error` / invalid-argument style failures stay hard. Enterprise plugins may override via `ToolLifecycleHooks.tool_output_is_recoverable`.
+On **`react`** steps, an error a tool reports goes back to the model as the tool's result, so it can retry or work around it within `max_turns`. That covers MCP `isError` results and text starting with `Error:`. Known file and patch mistakes also get a one-line recovery hint. The step fails with `TOOL_OUTPUT_ERROR` or `TOOL_INVOKE_FAILED` only when the connection to the tool is broken (`MCP error`, connection refused, timeouts, a dead container) or the MCP server rejects the arguments as invalid. Commit and compensation steps have no model to react, so any tool error fails them. Enterprise plugins may override this via `ToolLifecycleHooks.tool_output_is_recoverable`.
 
 ### LLM JSON admission
 
@@ -295,21 +295,28 @@ Example: four worker containers with default `WORKER_MAX_IN_FLIGHT=1` can execut
 
 **Connection pool sizing.** Every in-flight handler holds one Postgres connection for its transaction, and each process also needs connections for its own API / reap loops. Keep `*_MAX_IN_FLIGHT` **below** the process's pool size—Tortoise defaults to `maxsize=5`; raise it with a `DB_URL` query parameter, e.g. `postgres://…/engine_db?maxsize=12`. Engine and worker log a warning at startup when the pool is too small for the configured concurrency.
 
+## Stopping a worker {/* #stopping-a-worker */}
+
+On SIGTERM or Ctrl-C a worker stops taking steps and lets the running ones finish for `WORKER_SHUTDOWN_GRACE_SECONDS` (default `20`). It then stops the rest and puts them back in the queue, so another worker starts them again right away. A second signal skips the wait.
+
+A step that is started again can repeat tool calls it already made. To avoid that on deploys, set the grace period to the length of your longest steps. Your platform must wait longer than the grace period before it kills the process, with about 15 seconds to spare: `stop_grace_period` in Compose, `terminationGracePeriodSeconds` on Kubernetes (30 by default). A worker that is killed outright recovers through the timeouts below.
+
+The **engine** stops in the same way, within 10 seconds and with nothing to configure: it takes no more events, finishes or hands back the running ones, then stops its API.
+
 ## Recovery timeouts {/* #recovery-timeouts */}
 
-Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. Set these timeouts **above** worst-case step latency (LLM + MCP) for your manifests.
+Background loops in the worker and engine processes recover from worker crashes and outbox consumer stalls. A worker renews its claim and outbox row while a step runs, so this window does **not** need to exceed step duration. It sets how soon another worker takes over after a crash. How long a step may run is its manifest's [`timeout_seconds`](../guides/manifests/saga-manifests.md).
 
 | Variable | Default | Consumer | Purpose |
 |----------|---------|----------|---------|
-| `WORKER_STALE_CLAIM_SECONDS` | `1800` | worker | Reap unfinished `processed_commands` claims |
+| `WARDEN_STALE_AFTER_SECONDS` | `120` | engine, worker | Work in progress (a worker's claim, an outbox row) not renewed for this long is delivered again. Minimum `60`. Running workers renew theirs every quarter of it. Set the same value on engine and workers |
 | `WORKER_CLAIM_REAP_INTERVAL_SECONDS` | `60` | worker | Claim reap tick interval |
-| `OUTBOX_STALE_IN_PROGRESS_SECONDS` | `1800` | engine, worker | Reap outbox rows stuck `IN_PROGRESS` |
 | `OUTBOX_REAP_INTERVAL_SECONDS` | `60` | engine, worker | Outbox reap tick interval |
 | `OUTBOX_REAP_BATCH_SIZE` | `20` | engine, worker | Max rows reaped per tick per topic |
 | `OUTBOX_POLL_INTERVAL_S` | `1.0` | engine, worker | Idle wait / safety-poll interval for the Postgres outbox consumer |
-| `OUTBOX_WAKE_ENABLED` | `false` | engine, worker | When `true`, wake on topic-scoped `LISTEN/NOTIFY` after empty polls (payload still in `outbox_events`) |
+| `OUTBOX_WAKE_ENABLED` | `true` | engine, worker | Wake on topic-scoped `LISTEN/NOTIFY` after empty polls (payload still in `outbox_events`). Uses one extra database connection per process. When `false`, or when that connection fails, work is found by polling only |
 
-Workers use `claim_token` fencing: superseded handlers log `claim_superseded` with `execution_duration_s` instead of emitting duplicate results. Frequent supersession within a few seconds means these timeouts are too low.
+A worker that loses its claim (or cannot renew it before the window ends) cancels the step, logs `claim_superseded`, and reports nothing. Frequent supersession means workers are stalling or losing the database for longer than the window; raise it. Keep worker clocks in sync: staleness compares timestamps written by different hosts.
 
 Operator recovery (after automation): `warden saga retry-step` / `warden saga retry-compensation`. **`--force` on commit steps requires `--allow-destructive`** (duplicate side-effect risk). See [Saga recovery](../guides/cli/saga-recovery.md).
 
@@ -336,7 +343,7 @@ For compliance-grade capabilities—forensic audit history, extended operational
 
 ## LLM retries (automated backoff)
 
-`WARDEN_LLM_RETRY_*` variables configure **transient LLM API resilience** inside the worker — network blips, rate limits, and short provider outages on each `ainvoke` call (ReAct turns on **`react`** steps, the single call on **`simple`** steps). The worker retries with exponential backoff and jitter; when the provider suggests a wait (`Retry-After` or “Please try again in Xs”), the sleep is **at least** that duration (still capped by `WARDEN_LLM_RETRY_MAX_DELAY_S`). It does **not** restart a failed saga step, re-run compensation, or replace operator actions.
+`WARDEN_LLM_RETRY_*` variables configure **transient LLM API resilience** inside the worker — network blips, rate limits, and short provider outages on each `ainvoke` call (ReAct turns on **`react`** steps, the single call on **`simple`** steps). The worker retries with exponential backoff and jitter; when the provider suggests a wait (`Retry-After` or “Please try again in Xs”), the sleep is **at least** that duration (still capped by `WARDEN_LLM_RETRY_MAX_DELAY_S`). An account out of credit (OpenAI's `insufficient_quota`) is not retried. It does **not** restart a failed saga step, re-run compensation, or replace operator actions.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|

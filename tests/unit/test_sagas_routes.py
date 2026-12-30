@@ -163,3 +163,25 @@ async def test_post_sagas_start_400_on_other_value_error(mocker, app_no_db):
         )
     assert resp.status_code == 400
     assert "invalid" in resp.json().get("detail", "").lower()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("input", r'{"a": ["x\u0000"]}'),
+        ("input", r'{"a": "\ud83d"}'),
+        ("input", '{"a": NaN}'),
+        ("idempotency_key", r'"k\u0000"'),
+    ],
+)
+def test_post_sagas_start_400_when_postgres_cannot_store_it(mocker, app_no_db, field, value):
+    start = mocker.patch("engine.api.routes.sagas.start_saga", new_callable=AsyncMock)
+    with TestClient(app_no_db) as c:
+        resp = c.post(
+            "/v1/sagas/start",
+            content=f'{{"name": "s", "version": "1.0.0", "{field}": {value}}}',
+            headers={"content-type": "application/json"},
+        )
+    assert resp.status_code == 400
+    assert resp.json()["detail"].startswith(f"{field} contains")
+    start.assert_not_awaited()

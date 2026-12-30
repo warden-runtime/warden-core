@@ -8,10 +8,10 @@ Warden is an open-core runtime for building resilient, durable, inspectable, and
 
 Building autonomous agents for real work means living with non-determinism. When loops run entirely in ephemeral application memory, they lack a true transaction boundary. If an LLM returns malformed JSON, a third-party API drops mid-sequence, or a worker container crashes, execution state vanishes—you are left with partial side effects and no safe way to resume or recover.
 
-Warden persists a durable **saga state machine** in Postgres. Work becomes explicit, persistent steps—not an opaque in-memory script firing network calls. Bring your agent logic; Warden owns durability, policy, and rollback.
+Warden persists a durable **saga state machine** in Postgres. Work becomes explicit, persistent steps—not an opaque in-memory script firing network calls. Describe the agent work in manifests; Warden owns durability, policy, and rollback.
 
 - **Durable state** — Every step is a Postgres row before the workflow advances. If a process dies, you pick up from recorded state, not from scratch.
-- **Pre-flight safety** — Enforce policy rules (CEL) on tool arguments and step output inside the engine, before payloads hit your APIs or MCP tools.
+- **Pre-flight safety** — Enforce policy rules (CEL) inside the engine: on a commit step's tool arguments before the call is dispatched, and on a reason step's output before it is accepted.
 - **Human-in-the-loop review** — Pause high-risk mutations for operator approval or rejection; state stays in Postgres until a human decides.
 - **Transactional rollbacks** — When a multi-step run fails partway through, orchestrate a **last-in, first-out (LIFO)** compensation loop to undo prior external side effects in order.
 

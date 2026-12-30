@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
-_TRANSIENT_HTTP_STATUS = frozenset({429, 502, 503, 504})
+import anthropic
+import httpx2
+import openai
+
+# 5xx is transient too (Anthropic's "overloaded" is 529), except 501 Not Implemented.
+_TRANSIENT_CLIENT_STATUS = frozenset({408, 429})
+# Anthropic reports a failure after streaming began in the event body, under HTTP 200.
+_TRANSIENT_ERROR_TYPES = frozenset(
+    {"api_error", "overloaded_error", "rate_limit_error", "timeout_error"}
+)
+_CONNECTION_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    openai.APIConnectionError,
+    anthropic.APIConnectionError,
+    httpx2.TransportError,
+)
+
+_OPENAI_QUOTA_CODE = "insufficient_quota"
+_ANTHROPIC_QUOTA_TEXT = "credit balance is too low"
 
 # OpenAI: "Please try again in 1.234s." / "Please try again in 758ms."
 _TRY_AGAIN_IN_RE = re.compile(
@@ -16,7 +34,7 @@ _TRY_AGAIN_IN_RE = re.compile(
 )
 
 
-def _http_status_from_exception(exc: BaseException) -> int | None:
+def http_status_from_exception(exc: BaseException) -> int | None:
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
         return status
@@ -28,40 +46,40 @@ def _http_status_from_exception(exc: BaseException) -> int | None:
     return None
 
 
-def _is_openai_transient(exc: BaseException) -> bool:
-    try:
-        from openai import (
-            APIConnectionError,
-            APITimeoutError,
-            InternalServerError,
-            RateLimitError,
-        )
-    except ImportError:
-        return False
+def _error_type_from_body(exc: BaseException) -> str | None:
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    error_type = error.get("type") if isinstance(error, dict) else None
+    return error_type if isinstance(error_type, str) else None
 
-    return isinstance(
-        exc,
-        (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError),
+
+def is_quota_exhausted(exc: BaseException) -> bool:
+    """True when the account is out of credit. OpenAI sends this as a 429, like a rate limit."""
+    return (
+        http_status_from_exception(exc) == 402
+        or _OPENAI_QUOTA_CODE in (getattr(exc, "code", None), getattr(exc, "type", None))
+        or _error_type_from_body(exc) == _OPENAI_QUOTA_CODE
+        or _ANTHROPIC_QUOTA_TEXT in str(exc).lower()
     )
 
 
 def is_transient_llm_error(exc: BaseException) -> bool:
     """
-    Return True when an LLM ainvoke failure is likely transient and safe to retry.
+    Return True when a model call failure is likely transient and safe to retry.
 
-    Does not retry validation, client errors (except 429), or governance failures.
+    Does not retry validation, client errors (except 408/429), an account without credit,
+    or governance failures.
     """
-    if isinstance(exc, (TimeoutError, ConnectionError, asyncio.TimeoutError)):
+    if is_quota_exhausted(exc):
+        return False
+    if isinstance(exc, _CONNECTION_ERRORS):
         return True
-
-    if _is_openai_transient(exc):
-        return True
-
-    status = _http_status_from_exception(exc)
-    if status is not None:
-        return status in _TRANSIENT_HTTP_STATUS
-
-    return False
+    status = http_status_from_exception(exc)
+    if status is None:
+        return False
+    if status < 400:
+        return _error_type_from_body(exc) in _TRANSIENT_ERROR_TYPES
+    return status in _TRANSIENT_CLIENT_STATUS or (status >= 500 and status != 501)
 
 
 def _parse_retry_after_header(value: str) -> float | None:

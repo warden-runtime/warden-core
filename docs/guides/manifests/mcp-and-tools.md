@@ -51,6 +51,25 @@ On **`react`** reason steps only, the virtual **`_submit`** tool is always avail
 
 Syntax and examples: [Worker manifests](worker-manifests.md) for `tool_sources`, [Saga manifests](saga-manifests.md) for `tools.allow`.
 
+## Argument checks
+
+Every tool call goes through the worker's **tool gateway**, which checks the arguments against the tool's own MCP `inputSchema` before the call leaves the worker. There is nothing to configure in the manifest.
+
+- Missing, mistyped, or out-of-range arguments are rejected.
+- **Arguments the tool does not declare are rejected** too, so a typo cannot be silently ignored. A tool that accepts extra arguments must say so in its schema (`additionalProperties`).
+
+| Step | What happens on a rejected call |
+|------|--------------------------------|
+| **`react`** reason step | The tool is not called. The model gets the reason as the tool result and can correct the call. Common LLM slips (`"5"` for `5`, JSON inside a string) are repaired first. |
+| Reason step on an [external agent](../external-agents.md) | Same: the agent gets the reason as an MCP tool error. |
+| Commit and compensation | The step fails with `TOOL_ARGUMENTS_INVALID` before the call. Values are never repaired, because policy and reviewers saw them as they are; only `null` for an argument that does not allow it is dropped. |
+
+A call to a tool **outside the allowlist** is refused in the same way: the agent is told, and the step continues. So is a resource URI or skill the step does not allow. The refused tool call reaches plugins through `on_input_validation_failed`.
+
+A value from `tools.bind` that the tool's schema rejects fails the step with `TOOL_BIND_INVALID`: the model cannot fix it. An external agent sees it as a tool error instead. A step also fails before running if a tool on its allowlist cannot be found on any connected source (`MCP_UNAVAILABLE`).
+
+The model sees the full schema, including descriptions, enums, and nested types, minus `tools.bind` keys and `warden_idempotency_key`.
+
 ## Skills (`skills.allow`)
 
 Skills are **worker-scoped playbooks** on disk under `SKILLS_ROOT/<worker_name>/<skill_id>.md` (YAML frontmatter + markdown body). They are not MCP tools.
@@ -157,7 +176,8 @@ Warden does **not** truncate MCP tool returns in the ReAct loop. The same string
 - Prefer **summary tools** in `tools.allow` when the step only needs counts or ids for `when.cel` / `facts`.
 - Use **`facts`** JSONPath on small stable fields (e.g. `total_count` from `list_issues`) instead of trusting `_submit` prose for branching — see the [GitHub MCP demo](../../getting-started/demo-github-mcp.md).
 - Bind saga **`with`** values onto tool args via **`tools.bind`** (e.g. fixed page size, repo scope) so the model cannot request unbounded pages.
-- When context is still tight after tool design: golden-ratio **memory compression** (digest/drop on **historical** turns only), step **`max_turns`**, and optional **`WARDEN_REACT_CONTEXT_LIMIT`** — see [Configuration → Worker tuning](../../getting-started/configuration.md#worker-tuning).
+- When context is still tight after tool design, lower **`max_turns`** or split the step. Warden sends the whole conversation on every turn; one that no longer fits the model's context window fails with `CONTEXT_OVERFLOW`.
+- Some local servers drop the oldest messages instead of returning an error when a conversation is too long. Configure the server's context size for your longest step.
 
 ### Third-party MCP servers
 
@@ -169,7 +189,7 @@ Warden delivers worker commands **at-least-once** — see [Architecture — Idem
 
 Assume retry, not exactly-once, when you author MCP tools and commit steps:
 
-- Tools that bill, mutate infrastructure, or send messages must be **idempotent** or keyed by stable platform identifiers (`saga_trace_id`, `step_span_id`, command `idempotency_key`) in your external system.
+- Tools that bill, mutate infrastructure, or send messages must be **idempotent** or keyed in your external system. Warden sends a stable key with every commit and compensation call — see [Tool idempotency](compensation.md#tool-idempotency). Calls made by a reason step carry no key.
 - Commit steps with side effects and compensation undo handlers share the same boundary — design handlers for safe retry.
 
 ## What's next

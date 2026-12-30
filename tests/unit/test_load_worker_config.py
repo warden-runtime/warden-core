@@ -63,7 +63,7 @@ async def test_load_worker_config_raises_when_version_missing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handle_worker_command_missing_worker_emits_step_failed_and_releases_claim() -> None:
+async def test_handle_worker_command_missing_worker_emits_step_failed_and_finishes_claim() -> None:
     """Catalog not-found after claim must not leave the step stuck IN_PROGRESS."""
     trace_id = "a" * 32
     span_id = "b" * 16
@@ -92,7 +92,8 @@ async def test_handle_worker_command_missing_worker_emits_step_failed_and_releas
     )
 
     claim = await ProcessedCommand.get_or_none(idempotency_key=idem)
-    assert claim is None
+    assert claim is not None
+    assert claim.result_emitted
 
     failed = await OutboxEvent.filter(
         saga_trace_id=trace_id,
@@ -106,7 +107,7 @@ async def test_handle_worker_command_missing_worker_emits_step_failed_and_releas
 
 
 @pytest.mark.asyncio
-async def test_handle_worker_command_inactive_worker_emits_step_failed_and_releases_claim() -> None:
+async def test_handle_worker_command_inactive_worker_emits_step_failed_and_finishes_claim() -> None:
     trace_id = "c" * 32
     span_id = "d" * 16
     idem = f"{trace_id}-inactive-worker"
@@ -140,7 +141,7 @@ async def test_handle_worker_command_inactive_worker_emits_step_failed_and_relea
         }
     )
 
-    assert await ProcessedCommand.get_or_none(idempotency_key=idem) is None
+    assert (await ProcessedCommand.get(idempotency_key=idem)).result_emitted
     failed = await OutboxEvent.filter(
         saga_trace_id=trace_id,
         destination_topic=TOPIC_ORCHESTRATOR_EVENTS,

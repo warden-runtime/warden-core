@@ -129,9 +129,9 @@ For a reference integration flow — seed saga rows, process outbox events, asse
 The suite never calls real inference providers or live MCP servers during unit or integration runs. That keeps tests deterministic and avoids surprise usage bills.
 
 - **LLM provider wiring** — `build_llm(provider="mock", …)` returns `MockChatAdapter`, a scripted responder that parses prompt text and emits predictable tool calls. See `tests/unit/test_llm_factory.py` and `tests/unit/test_llm_mock.py`.
-- **Reason-step logic** — pass a small `_ScriptedLLM` (or patch `build_llm`) to exercise the ReAct loop without network I/O. See `tests/unit/test_react_loop.py` and `tests/unit/test_adapters_langchain.py`.
-- **Engine ↔ worker wiring** — integration tests patch `workers.logic.resolve_adapter` with a fake adapter whose `run_step` / `run_commit` / `run_compensation` return canned outputs. See `patch_successful_run_step` in `tests/integration/test_worker_engine_wiring.py`.
-- **MCP tool plumbing** — unit tests mock MCP sessions and `call_tool` responses rather than opening Streamable HTTP/stdio transports. See `tests/unit/test_workers_tools_extended.py`.
+- **Reason-step logic** — pass a small `_ScriptedLLM` (or patch `build_llm`) to exercise the ReAct loop without network I/O. See `tests/unit/test_react_loop.py` and `tests/unit/test_adapters_builtin.py`.
+- **Engine ↔ worker wiring** — integration tests patch `workers.logic.resolve_adapter` with a fake adapter whose `run_step` returns canned outputs, and `workers.logic.run_commit_step` / `run_compensation_step` for steps that call one tool. See `patch_successful_run_step` in `tests/integration/test_worker_engine_wiring.py`.
+- **MCP tool plumbing** — `tests/fake_mcp.py` runs an MCP server in memory, so gateway tests use the real MCP client without opening Streamable HTTP/stdio transports. See `tests/unit/test_tool_gateway.py`; transport setup is covered in `tests/unit/test_mcp_sources.py`.
 
 For a hands-on stack that uses the mock LLM and mock MCP server end-to-end, see [Demo: Mock LLM and MCP](../getting-started/demo-mock-llm-and-mcp.md).
 :::
@@ -145,6 +145,8 @@ Most of the suite never touches a real database. A few kernel paths depend on Po
 | `tests/postgres/test_outbox_reap_paired.py` | Paired reap evicts stale claims; concurrent reaps respect `SKIP LOCKED` |
 | `tests/postgres/test_recovery_schema_migration.py` | Greenfield `000_initial_schema.sql` includes recovery columns (`updated_at`, `claim_token`, …) |
 | `tests/postgres/test_outbox_consumer_capacity.py` | Consumers claim only free handler slots (no hoarding across replicas / shutdown); per-saga FIFO on `engine-events` |
+| `tests/postgres/test_claim_heartbeat.py` | A running step's claim is renewed, so it is not started twice; a worker that lost its claim reports nothing |
+| `tests/postgres/test_worker_shutdown.py`, `test_engine_shutdown.py` | Real processes on SIGTERM: running work finishes or is handed back at once |
 | `tests/postgres/test_saga_start_budget.py` | Saga start / child spawn statement budgets independent of saga size and child count; bulk-inserted step rows match single-row creates |
 | `tests/postgres/test_terminal_notifications.py` | Terminal notifications are emitted; ingesting them takes no lock / dedup row; a `SAGA_COMPLETED` for an unfinished saga is rejected |
 | `tests/postgres/test_compensation_walk.py` | LIFO walk selects candidates in SQL (one locked row per hop, undo-status probes inside the candidate query); an undo dispatch is one candidate query + two INSERTs; a re-walk past compensated rows is one query |

@@ -25,6 +25,7 @@ from common.compensation import (
     undo_timeout_seconds,
 )
 from common.compensation_context import (
+    DIRTY_FAILURE_CODES,
     compensation_parameter_context,
     step_output_for_saga_context,
     worker_snapshot_for_compensation,
@@ -69,7 +70,6 @@ from common.policy_gate import (
     run_policy_gate,
     step_has_policy_gate,
 )
-from common.processed_command_reap import release_worker_claim_for_retry
 from common.schemas.engine_events import AuditEngineEventType
 from common.schemas.saga import WORKER_STEP_KINDS, is_engine_native_kind
 from common.skills import skills_coverage_gaps, skills_definition_by_name
@@ -116,15 +116,6 @@ from engine.utils import resolve_parameters_spec
 
 if TYPE_CHECKING:
     from common.resource_specs import ResourceSpec
-
-
-async def _forward_step_count(*, saga_trace_id: str, db_conn: BaseDBAsyncClient) -> int:
-    """Number of forward (non-compensation) step rows for this saga."""
-    return await (
-        SagaStepInstance.filter(saga_trace_id=saga_trace_id, compensates_span_id__isnull=True)
-        .using_db(db_conn)
-        .count()
-    )
 
 
 _WHEN_SKIP_FIELDS = ("status", "end_time", "execution_timing")
@@ -1781,7 +1772,6 @@ async def handle_human_retry(
     # Step changes below are staged and written by trigger_step (same instance, passed as
     # ``locked_step``) in one UPDATE together with the dispatch fields.
     prior_worker_key = _reset_step_for_hitl_retry(step, saga.trace_id)
-    await release_worker_claim_for_retry(prior_worker_key, conn=db_conn)
     await _clear_worker_result_ingest_dedup(
         saga.trace_id,
         step.span_id,
@@ -2001,7 +1991,7 @@ async def _apply_step_failure_lifecycle(
         )
         return
 
-    is_dirty_failure = step.status == StepStatus.TIMED_OUT or code == "SYSTEM_CRASH"
+    is_dirty_failure = step.status == StepStatus.TIMED_OUT or code in DIRTY_FAILURE_CODES
     start_compensation_seq = step.forward_seq if is_dirty_failure else step.forward_seq - 1
 
     if start_compensation_seq < 0:
@@ -2585,13 +2575,14 @@ async def _build_commit_worker_command(
     return cmd, CommandType.DO_COMMIT.value
 
 
-async def _require_frozen_prompt_definition(step: SagaStepInstance) -> None:
+async def _require_frozen_prompt_definition(step: SagaStepInstance) -> str:
     if not step.prompt_ref:
         raise ValueError(
             f"Step {step.span_id} has no prompt_ref; "
             "file-based prompts are required for reason steps."
         )
     await load_prompt_template(step)
+    return step.prompt_ref
 
 
 def _skill_ids_from_specs(skill_specs: list[dict[str, Any]]) -> list[str]:
@@ -2642,7 +2633,7 @@ async def _build_reason_worker_command(
     resource_specs: list[Any],
     skill_specs: list[dict[str, Any]],
 ) -> tuple[DoStepCommand, str]:
-    await _require_frozen_prompt_definition(step)
+    prompt_ref = await _require_frozen_prompt_definition(step)
     await _require_frozen_skills_definition(step, skill_specs)
     cmd = DoStepCommand(
         type=CommandType.DO_STEP,
@@ -2652,7 +2643,7 @@ async def _build_reason_worker_command(
         worker_name=step.worker,
         worker_version=step.worker_version,
         idempotency_key=step.idempotency_key,
-        prompt_ref=step.prompt_ref,
+        prompt_ref=prompt_ref,
         arguments=step.resolved_arguments or {},
         tool_specs=slim_tool_specs(tool_specs),
         resource_specs=resource_specs,

@@ -39,6 +39,7 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
+from engine.registry.external_agents import reject_builtin_loop_settings
 from engine.saga_hydrate import (
     assert_catalog_step_artifact_pins,
     assert_hydrated_step_pins,
@@ -466,6 +467,9 @@ async def _assert_saga_workers_registered(
                 f"{inactive}"
             ),
         )
+    for step in _reason_steps(blueprint):
+        worker_body = by_key[(step.worker, step.worker_version)].body
+        reject_builtin_loop_settings(step, worker_body=worker_body, label=f"Saga step {step.id!r}")
 
 
 async def _assert_step_worker_registered(
@@ -500,6 +504,18 @@ async def _assert_step_worker_registered(
             name=blueprint.worker,
             version=blueprint.worker_version,
         )
+    if blueprint.step_kind == "reason":
+        reject_builtin_loop_settings(
+            blueprint, worker_body=found.body, label=f"Step {blueprint.name!r}"
+        )
+
+
+def _reason_steps(blueprint: HydratedSagaBlueprint) -> list[Any]:
+    """Reason steps, loop bodies included."""
+    steps: list[Any] = []
+    for step in blueprint.steps:
+        steps.extend(step.steps if isinstance(step, LoopSagaStep) else [step])
+    return [step for step in steps if step.kind == "reason"]
 
 
 class RegistryService:

@@ -8,7 +8,6 @@ import pytest
 from common.llm import ChatMessage, ToolCall
 from workers.llm.mock import (
     MockChatAdapter,
-    MockStructuredChatAdapter,
     _human_content_as_text,
     extract_name_from_messages,
 )
@@ -132,5 +131,3 @@ async def test_mock_adapter_json_mode_returns_summary_object():
     assert response.tool_calls == []
     payload = json.loads(response.content)
     assert payload == {"summary": "Mock model is reachable."}
-    bound = adapter.bind_json_schema({"type": "object"})
-    assert isinstance(bound, MockStructuredChatAdapter)

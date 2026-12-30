@@ -219,29 +219,6 @@ def load_skill_document(skills_root: str, worker_name: str, skill_id: str) -> Sk
     return parse_skill_document(raw, skill_id=(skill_id or "").strip())
 
 
-def load_skill_meta(skills_root: str, worker_name: str, skill_id: str) -> SkillDocument:
-    """Alias for load_skill_document (meta + body); callers may ignore body."""
-    return load_skill_document(skills_root, worker_name, skill_id)
-
-
-def load_skill_body(skills_root: str, worker_name: str, skill_id: str) -> str:
-    """Return the markdown body of a skill file."""
-    return load_skill_document(skills_root, worker_name, skill_id).body
-
-
-def assert_skill_files_exist(
-    skills_root: str | None,
-    worker_name: str,
-    skill_ids: list[str],
-) -> None:
-    """Verify each skill file exists without requiring a full frontmatter parse."""
-    if not skill_ids:
-        return
-    root = resolve_skills_root(skills_root)
-    for skill_id in skill_ids:
-        resolved_skill_path(root, worker_name, skill_id)
-
-
 def skills_definition_by_name(
     skills_def: list[Any] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -309,12 +286,3 @@ def validate_skill_files_at_register(
     for skill_id in skill_ids:
         docs.append(load_skill_document(root, worker_name, skill_id))
     return docs
-
-
-def validate_skills_root_if_configured() -> None:
-    """Fail fast at startup when SKILLS_ROOT is set but not a readable directory."""
-    from common.config import get_settings
-
-    root = get_settings().skills_root
-    if root:
-        resolve_skills_root(root)

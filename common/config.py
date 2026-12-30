@@ -129,13 +129,14 @@ class Settings(BaseSettings):
         validation_alias="LOGGING_LEVEL",
         description="Root logger level for engine/worker JSON logs (e.g. INFO, DEBUG).",
     )
-    processed_command_stale_claim_seconds: int = Field(
-        default=1800,
+    stale_after_seconds: int = Field(
+        default=120,
         ge=60,
-        validation_alias="WORKER_STALE_CLAIM_SECONDS",
+        validation_alias="WARDEN_STALE_AFTER_SECONDS",
         description=(
-            "Claims with result_emitted=False older than this are reaped so worker "
-            "commands can be redelivered after a crash before emit."
+            "Work in progress (a worker's claim, an outbox row) not renewed for this long is "
+            "taken from its process and delivered again. Running workers renew theirs several "
+            "times within it."
         ),
     )
     processed_command_reap_interval_seconds: int = Field(
@@ -143,14 +144,6 @@ class Settings(BaseSettings):
         ge=5,
         validation_alias="WORKER_CLAIM_REAP_INTERVAL_SECONDS",
         description="Background interval for batch reaping stale ProcessedCommand rows.",
-    )
-    outbox_stale_in_progress_seconds: int = Field(
-        default=1800,
-        ge=60,
-        validation_alias="OUTBOX_STALE_IN_PROGRESS_SECONDS",
-        description=(
-            "Outbox rows IN_PROGRESS older than this are reset to PENDING for redelivery."
-        ),
     )
     outbox_reap_interval_seconds: int = Field(
         default=60,
@@ -176,7 +169,7 @@ class Settings(BaseSettings):
         ),
     )
     outbox_wake_enabled: bool = Field(
-        default=False,
+        default=True,
         validation_alias="OUTBOX_WAKE_ENABLED",
         description=(
             "When true, Postgres outbox consumers LISTEN for topic-scoped NOTIFY wakes "
@@ -200,6 +193,36 @@ class Settings(BaseSettings):
         ge=1,
         validation_alias="WORKER_MAX_IN_FLIGHT",
         description="Max concurrent worker commands per process (Postgres consumer semaphore).",
+    )
+    worker_shutdown_grace_seconds: float = Field(
+        default=20.0,
+        ge=0,
+        validation_alias="WORKER_SHUTDOWN_GRACE_SECONDS",
+        description=(
+            "How long running steps may finish after SIGTERM or SIGINT. The rest are stopped "
+            "and handed to another worker."
+        ),
+    )
+    gateway_url: str | None = Field(
+        default=None,
+        validation_alias="WARDEN_GATEWAY_URL",
+        description=(
+            "Address at which external agents reach this worker process, e.g. "
+            "http://worker-0:8090. Must lead to this replica only. Unset: the worker opens "
+            "no port and cannot run external agents."
+        ),
+    )
+    gateway_host: str = Field(
+        default="0.0.0.0",
+        validation_alias="WARDEN_GATEWAY_HOST",
+        description="Interface the worker listens on for external agents.",
+    )
+    gateway_port: int = Field(
+        default=8090,
+        ge=1,
+        le=65535,
+        validation_alias="WARDEN_GATEWAY_PORT",
+        description="Port the worker listens on for external agents.",
     )
     hitl_review_timeout_seconds: int = Field(
         default=86400,

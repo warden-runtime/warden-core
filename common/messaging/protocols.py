@@ -9,6 +9,17 @@ from collections.abc import Awaitable, Callable
 from tortoise.backends.base.client import BaseDBAsyncClient
 
 
+class DeliveryLostError(Exception):
+    """Raised by a handler that no longer owns its message.
+
+    The consumer must neither acknowledge nor fail it: another delivery owns it, or will.
+    """
+
+
+class DeliveryReleasedError(Exception):
+    """Raised by a handler that gave up its message unfinished, so another can start it now."""
+
+
 class MessageQueueProducer(ABC):
     """Port: publish messages to the outbox in the same DB transaction as domain changes."""
 
@@ -52,5 +63,8 @@ class MessageQueueConsumer(ABC):
 
     @abstractmethod
     async def stop(self) -> None:
-        """Graceful shutdown."""
+        """Take no more messages; ``start`` returns once running handlers finish."""
         ...
+
+    def abort(self) -> None:  # noqa: B027 - optional: by default running handlers finish
+        """Like ``stop``, but cancel running handlers. They may still hand their message back."""

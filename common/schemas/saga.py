@@ -53,8 +53,9 @@ class Tool(BaseModel):
 
     name: str
     description: str | None = None
-    strict_schema: dict[str, Any] | None = None
     output_schema: dict[str, Any] | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class ToolsSpec(BaseModel):

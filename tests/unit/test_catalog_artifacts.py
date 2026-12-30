@@ -28,7 +28,7 @@ provider: mock
 model_name: demo
 system_prompt: You are helpful.
 tool_sources: []
-adapter: langchain
+adapter: builtin
 """
 
 

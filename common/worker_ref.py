@@ -24,11 +24,6 @@ def resolve_worker_from_compensation(
     return name, version
 
 
-def worker_identity_label(name: str, version: str) -> str:
-    """Human-readable worker definition key for logs and errors."""
-    return f"{name}@{version}"
-
-
 async def require_worker_definition(
     *,
     namespace: str,

@@ -79,7 +79,7 @@ def test_default_factory_passes_max_in_flight_to_consumer():
 
 def test_default_factory_passes_poll_and_wake_from_settings(monkeypatch):
     monkeypatch.setenv("OUTBOX_POLL_INTERVAL_S", "0.5")
-    monkeypatch.setenv("OUTBOX_WAKE_ENABLED", "true")
+    monkeypatch.setenv("OUTBOX_WAKE_ENABLED", "false")
     from common.config import get_settings
 
     get_settings.cache_clear()
@@ -87,7 +87,7 @@ def test_default_factory_passes_poll_and_wake_from_settings(monkeypatch):
     consumer = get_registry().messaging.create_consumer("t", "g", _noop_handler)
     assert isinstance(consumer, PostgresQueueConsumer)
     assert consumer._poll_interval == 0.5
-    assert consumer._wake_enabled is True
+    assert consumer._wake_enabled is False
     get_settings.cache_clear()
 
 

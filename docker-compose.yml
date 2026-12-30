@@ -149,6 +149,8 @@ services:
       - watchfiles
       - --filter
       - python
+      - --sigint-timeout
+      - "9"
       - /app/.venv/bin/python -m engine.main
       - .
     networks:
@@ -166,6 +168,11 @@ services:
       DB_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       LOGGING_LEVEL: INFO
       OTEL_SERVICE_NAME: worker
+      # Steps run at once. Keep below the DB pool size (5 unless DB_URL sets ?maxsize=).
+      WORKER_MAX_IN_FLIGHT: ${WORKER_MAX_IN_FLIGHT:-4}
+      # Where external agents on this network reach the worker. With several replicas, each
+      # needs its own address.
+      WARDEN_GATEWAY_URL: ${WARDEN_GATEWAY_URL:-http://worker:8090}
       OTLP_ENDPOINT: http://jaeger:4317
       OTLP_INSECURE: "true"
       OTEL_TRACES_EXPORTER: otlp_proto_grpc
@@ -184,6 +191,8 @@ services:
         condition: service_completed_successfully
       engine:
         condition: service_healthy
+    # Longer than WORKER_SHUTDOWN_GRACE_SECONDS (20), so running steps can finish or be handed back.
+    stop_grace_period: 40s
     # Dev: watchfiles restarts the worker on file changes.
     command:
       - /app/.venv/bin/python
@@ -191,6 +200,8 @@ services:
       - watchfiles
       - --filter
       - python
+      - --sigint-timeout
+      - "35"
       - /app/.venv/bin/python -m workers.main
       - .
     networks:

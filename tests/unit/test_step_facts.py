@@ -111,3 +111,15 @@ def test_validate_facts_extractors_rejects_bad_jsonpath() -> None:
     specs = [{"tool": "t", "into": "bucket", "fields": {"f": "$.[not valid"}}]
     with pytest.raises(ValueError, match="invalid JSONPath"):
         validate_facts_extractors(specs)
+
+
+def test_failed_call_does_not_hide_an_earlier_result() -> None:
+    facts = extract_step_facts(
+        [
+            {"tool": "count", "result": "Error: upstream 503"},
+            {"tool": "count", "result": '{"total": 3}'},
+            {"tool": "count", "result": "Error: upstream 503"},
+        ],
+        [{"tool": "count", "into": "c", "fields": {"total": "$.total"}}],
+    )
+    assert facts == {"c": {"total": 3}}

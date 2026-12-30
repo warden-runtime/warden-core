@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -5,10 +6,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 
-from common.agent_adapter import StepResult
+from common.agent_adapter import CompensationResult, StepResult
 from common.catalog_errors import CatalogError
+from common.compensation_context import RESULT_NOT_SAVED
 from common.contracts import (
     CommandType,
     CompensationFailedEvent,
@@ -21,23 +23,27 @@ from common.contracts import (
     StepFailedResultEvent,
     coerce_worker_command_dict,
 )
+from common.error_details import build_step_error_details
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import (
     WorkerUsageAccumulator,
     effective_max_completion_tokens,
     effective_max_step_tokens,
 )
+from common.messaging.postgres import TRANSIENT_RETRY_DELAYS_S, is_transient_db_error
+from common.messaging.protocols import DeliveryLostError, DeliveryReleasedError
 from common.models import ProcessedCommand, ProviderSecret
 from common.outbox import emit_saga_event
 from common.plugins.context import ExecutionScope
 from common.plugins.registry import get_registry
 from common.processed_command_claim import (
     ClaimResult,
+    log_claim_superseded,
     mark_claim_result_emitted,
-    verify_claim_before_emit,
 )
 from common.processed_command_reap import reap_stale_claim_by_key
 from common.schemas.worker import WorkerBlueprint, parse_worker_blueprint
+from common.storable_json import storable_json
 from common.telemetry import trace_boundary
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS
 from common.worker_ref import assert_worker_snapshot_version, require_worker_definition
@@ -47,14 +53,21 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 from workers.adapter_resolver import resolve_adapter
+from workers.claimed_run import ClaimLostError, HeldClaim, run_while_claimed
 from workers.step_context import (
     load_forward_step,
     merge_resource_specs,
     merge_skill_specs,
     merge_tool_specs,
 )
+from workers.tool_steps import run_commit_step, run_compensation_step
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# Pause before a command that met a database error is queued again.
+_REQUEUE_DELAY_S = 1.0
 
 
 def _command_type_wire(command_type: Any) -> str:
@@ -73,9 +86,9 @@ class _PreparedExecution:
     skills_definition: list[dict[str, Any]]
     output_schema: dict[str, Any] | None
     prompt_template: str | None
-    step_output: dict[str, Any] | None
-    context_snapshot: dict[str, Any] | None
     saga_vars: dict[str, Any]
+    step_id: str
+    timeout_seconds: int
     max_turns: int
     max_step_tokens: int | None
     max_completion_tokens: int | None
@@ -104,9 +117,9 @@ async def _prepare_compensation_command(
         skills_definition=[],
         output_schema=None,
         prompt_template=None,
-        step_output=None,
-        context_snapshot=None,
         saga_vars=dict(cmd.original_input or {}),
+        step_id=comp_step.step_id,
+        timeout_seconds=comp_step.timeout_seconds,
         # Unused on the undo path (dataclass fields shared with forward prepare).
         max_turns=1,
         max_step_tokens=None,
@@ -171,9 +184,9 @@ async def _prepare_forward_command(
         skills_definition=skills_definition,
         output_schema=output_schema,
         prompt_template=prompt_template,
-        step_output=None,
-        context_snapshot=None,
         saga_vars=dict(cmd.arguments or {}),
+        step_id=step.step_id,
+        timeout_seconds=step.timeout_seconds,
         max_turns=step.max_turns,
         max_step_tokens=getattr(step, "max_step_tokens", None),
         max_completion_tokens=getattr(step, "max_completion_tokens", None),
@@ -223,33 +236,10 @@ def _build_execution_scope(
     step_span_id: str,
     idempotency_key: str,
     command_type: Any,
-    worker_definition: WorkerBlueprint,
-    trace_context: dict[str, Any],
-) -> ExecutionScope:
-    return ExecutionScope(
-        namespace=namespace,
-        trace_id=saga_trace_id,
-        step_span_id=step_span_id,
-        idempotency_key=idempotency_key,
-        command_type=_command_type_wire(command_type),
-        worker_name=worker_definition.name,
-        worker_version=worker_definition.version,
-        trace_context=trace_context,
-    )
-
-
-def _build_execution_scope_from_command(
-    *,
-    namespace: str,
-    saga_trace_id: str,
-    step_span_id: str,
-    idempotency_key: str,
-    command_type: Any,
     worker_name: str,
     worker_version: str,
     trace_context: dict[str, Any],
 ) -> ExecutionScope:
-    """Execution scope when worker definition could not be loaded."""
     return ExecutionScope(
         namespace=namespace,
         trace_id=saga_trace_id,
@@ -364,6 +354,17 @@ def _map_execution_exception_to_output(
     return {"error": format_exception_chain(exc)}, generic_error_code
 
 
+def _log_stopped_after_lost_claim(
+    idempotency_key: str, claim_token: uuid.UUID, handler_started_at: datetime
+) -> None:
+    log_claim_superseded(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        handler_started_at=handler_started_at,
+        claim_created_at=None,
+    )
+
+
 async def _run_forward_command(
     *,
     run: Callable[[], Awaitable[StepResult]],
@@ -383,6 +384,9 @@ async def _run_forward_command(
 ) -> None:
     try:
         result = await run()
+    except ClaimLostError:
+        _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
+        raise
     except Exception as e:
         logger.exception("%s failed: %s", failure_log_prefix, e)
         wire_timing = timing_acc.to_wire() or None
@@ -409,35 +413,37 @@ async def _run_forward_command(
     else:
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
-        await _finalize_success(
+        output = storable_json(result.output)
+        saved = await _finalize_success(
             scope=scope,
             worker_definition=worker_definition,
             idempotency_key=idempotency_key,
             claim_token=claim_token,
             handler_started_at=handler_started_at,
             result_event_type=EventType.STEP_COMPLETED.value,
-            output=result.output,
+            output=output,
+            failure_event_type=EventType.STEP_FAILED,
             emit=lambda active_conn: _emit_step_completed(
                 active_conn,
                 namespace=namespace,
                 saga_trace_id=saga_trace_id,
                 step_span_id=step_span_id,
-                output=result.output,
+                output=output,
                 timing=wire_timing,
                 usage=wire_usage,
             ),
+            timing=wire_timing,
+            usage=wire_usage,
         )
-        logger.info(success_log_message, step_span_id)
+        if saved:
+            logger.info(success_log_message, step_span_id)
 
 
 async def _run_compensation_command(
     *,
-    adapter: Any,
-    cmd: DoCompensationCommand,
-    prepared: _PreparedExecution,
-    worker_definition: WorkerBlueprint,
-    injection_context: dict[str, Any],
+    run: Callable[[], Awaitable[CompensationResult]],
     scope: ExecutionScope,
+    worker_definition: WorkerBlueprint,
     idempotency_key: str,
     claim_token: uuid.UUID,
     handler_started_at: datetime,
@@ -448,20 +454,17 @@ async def _run_compensation_command(
     usage_acc: WorkerUsageAccumulator,
 ) -> None:
     try:
-        result = await adapter.run_compensation(
-            original_input=cmd.original_input,
-            step_output=prepared.step_output,
-            failure_reason=cmd.failure_reason,
-            context_snapshot=prepared.context_snapshot or {},
-            tool_specs=prepared.tool_specs,
-            resource_specs=prepared.resource_specs,
-            context=injection_context,
-            idempotency_key=cmd.idempotency_key,
-        )
+        result = await run()
+    except ClaimLostError:
+        _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
+        raise
     except Exception as e:
         logger.exception("Compensation failed: %s", e)
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
+        output, error_code = _map_execution_exception_to_output(
+            e, generic_error_code="compensation_failed"
+        )
         await _finalize_failure(
             scope=scope,
             worker_definition=worker_definition,
@@ -472,8 +475,8 @@ async def _run_compensation_command(
             saga_trace_id=saga_trace_id,
             step_span_id=step_span_id,
             event_type=EventType.COMPENSATION_FAILED,
-            output={"error": str(e)},
-            error_code="compensation_failed",
+            output=output,
+            error_code=error_code,
             timing=wire_timing,
             usage=wire_usage,
         )
@@ -481,6 +484,7 @@ async def _run_compensation_command(
     else:
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
+        output = storable_json(result.output)
 
         async def _emit_compensated(active_conn: BaseDBAsyncClient) -> None:
             await report_result(
@@ -488,7 +492,7 @@ async def _run_compensation_command(
                 trace_id=saga_trace_id,
                 span_id=step_span_id,
                 event_type=EventType.STEP_COMPENSATED,
-                output=result.output,
+                output=output,
                 timing=wire_timing,
                 usage=wire_usage,
                 conn=active_conn,
@@ -501,9 +505,35 @@ async def _run_compensation_command(
             claim_token=claim_token,
             handler_started_at=handler_started_at,
             result_event_type=EventType.STEP_COMPENSATED.value,
-            output=result.output,
+            output=output,
+            failure_event_type=EventType.COMPENSATION_FAILED,
             emit=_emit_compensated,
+            timing=wire_timing,
+            usage=wire_usage,
         )
+
+
+async def _save(write: Callable[[BaseDBAsyncClient], Awaitable[None]]) -> None:
+    """Run ``write`` in a transaction, again after a transient database error.
+
+    The step has run, so its result is worth waiting for. ``write`` starts by finishing the
+    claim, so it cannot take effect twice.
+
+    Raises:
+        DeliveryLostError: The database stayed unavailable. The command is left for the reapers.
+    """
+    for delay in (*TRANSIENT_RETRY_DELAYS_S, None):
+        try:
+            async with in_transaction() as conn:
+                await write(conn)
+            return
+        except Exception as exc:
+            if not is_transient_db_error(exc):
+                raise
+            if delay is None:
+                raise DeliveryLostError("could not save the result") from exc
+            logger.warning("Could not save the result, retrying in %.2fs: %r", delay, exc)
+            await asyncio.sleep(delay)
 
 
 async def _finalize_success(
@@ -515,9 +545,16 @@ async def _finalize_success(
     handler_started_at: datetime,
     result_event_type: str,
     output: dict[str, Any] | None,
+    failure_event_type: EventType,
     emit: Callable[[BaseDBAsyncClient], Awaitable[None]],
-    conn: BaseDBAsyncClient | None = None,
-) -> None:
+    timing: dict[str, Any] | None = None,
+    usage: dict[str, Any] | None = None,
+) -> bool:
+    """Save the result; if that is impossible, report a failure so the saga does not wait forever.
+
+    Returns whether the result was saved.
+    """
+
     async def _write(active_conn: BaseDBAsyncClient) -> None:
         if not await mark_claim_result_emitted(
             idempotency_key=idempotency_key,
@@ -525,7 +562,7 @@ async def _finalize_success(
             handler_started_at=handler_started_at,
             conn=active_conn,
         ):
-            return
+            raise ClaimLostError(idempotency_key)
         await emit(active_conn)
         await get_registry().worker.on_execution_completed(
             scope=scope,
@@ -540,11 +577,30 @@ async def _finalize_success(
             result_event_type=result_event_type,
         )
 
-    if conn is not None:
-        await _write(conn)
-    else:
-        async with in_transaction() as active_conn:
-            await _write(active_conn)
+    try:
+        await _save(_write)
+    except DeliveryLostError:
+        raise
+    except Exception as exc:
+        logger.exception("Could not save the result of step %s", scope.step_span_id)
+        message = f"The step ran, but its result could not be saved ({type(exc).__name__})."
+        await _finalize_failure(
+            scope=scope,
+            worker_definition=worker_definition,
+            idempotency_key=idempotency_key,
+            claim_token=claim_token,
+            handler_started_at=handler_started_at,
+            namespace=scope.namespace,
+            saga_trace_id=scope.trace_id,
+            step_span_id=scope.step_span_id,
+            event_type=failure_event_type,
+            output=build_step_error_details(code=RESULT_NOT_SAVED, message=message),
+            error_code=RESULT_NOT_SAVED,
+            timing=timing,
+            usage=usage,
+        )
+        return False
+    return True
 
 
 async def _finalize_adapter_resolution_failure(
@@ -573,7 +629,6 @@ async def _finalize_adapter_resolution_failure(
             event_type=EventType.STEP_FAILED,
             output={"error": error, "code": "adapter_resolution_failed"},
             error_code="adapter_resolution_failed",
-            release_claim=True,
             conn=conn,
         )
 
@@ -594,7 +649,7 @@ async def _finalize_worker_config_load_failure(
         if isinstance(cmd, DoCompensationCommand)
         else EventType.STEP_FAILED
     )
-    scope = _build_execution_scope_from_command(
+    scope = _build_execution_scope(
         namespace=str(cmd.namespace),
         saga_trace_id=cmd.saga_trace_id,
         step_span_id=cmd.step_span_id,
@@ -628,7 +683,6 @@ async def _finalize_worker_config_load_failure(
             event_type=result_event,
             output=failure_output,
             error_code=error_code,
-            release_claim=True,
             conn=conn,
         )
 
@@ -646,19 +700,21 @@ async def _finalize_failure(
     event_type: EventType,
     output: dict[str, Any],
     error_code: str | None = None,
-    release_claim: bool = True,
     timing: dict[str, Any] | None = None,
     usage: dict[str, Any] | None = None,
     conn: BaseDBAsyncClient | None = None,
 ) -> None:
+    output = storable_json(output)
+
     async def _write(active_conn: BaseDBAsyncClient) -> None:
-        if not await verify_claim_before_emit(
+        # Finished, like a success: a redelivery must not run the step again.
+        if not await mark_claim_result_emitted(
             idempotency_key=idempotency_key,
             claim_token=claim_token,
             handler_started_at=handler_started_at,
             conn=active_conn,
         ):
-            return
+            raise ClaimLostError(idempotency_key)
         await report_result(
             namespace=namespace,
             trace_id=saga_trace_id,
@@ -682,18 +738,11 @@ async def _finalize_failure(
             worker_definition=worker_definition,
             result_event_type=event_type.value,
         )
-        if release_claim:
-            await _release_command_claim(
-                idempotency_key,
-                claim_token=claim_token,
-                conn=active_conn,
-            )
 
     if conn is not None:
         await _write(conn)
     else:
-        async with in_transaction() as active_conn:
-            await _write(active_conn)
+        await _save(_write)
 
 
 @dataclass(frozen=True)
@@ -707,12 +756,21 @@ class _WorkerCommandExecution:
     scope: ExecutionScope
     idempotency_key: str
     claim_token: uuid.UUID
+    claim: HeldClaim
     handler_started_at: datetime
     namespace: str
     saga_trace_id: str
     step_span_id: str
     timing_acc: WorkerTimingAccumulator
     usage_acc: WorkerUsageAccumulator
+
+    async def run_guarded(self, run: Callable[[], Awaitable[T]]) -> T:
+        """Run the step's work under its timeout, for as long as this worker owns it."""
+        return await run_while_claimed(
+            run,
+            claim=self.claim,
+            timeout_s=self.prepared.timeout_seconds,
+        )
 
 
 async def _prepare_worker_command_execution(
@@ -739,7 +797,7 @@ async def _prepare_worker_command_execution(
     inject(headers_to_pass)
     trace_context = {"headers": dict(headers_to_pass)}
 
-    scope = _build_execution_scope_from_command(
+    scope = _build_execution_scope(
         namespace=namespace,
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
@@ -750,18 +808,62 @@ async def _prepare_worker_command_execution(
         trace_context=trace_context,
     )
 
-    claim = await _claim_idempotency_key(
-        idempotency_key=idempotency_key,
-        namespace=namespace,
-        scope=scope,
-    )
-    if not claim.claimed:
+    try:
+        result = await _claim_idempotency_key(
+            idempotency_key=idempotency_key,
+            namespace=namespace,
+            scope=scope,
+        )
+    except Exception as exc:
+        if not is_transient_db_error(exc):
+            raise
+        # The claim may exist all the same, so only the reapers can clear it.
+        raise DeliveryLostError(idempotency_key) from exc
+    if not result.claimed:
         return None
-    if claim.claim_token is None or claim.handler_started_at is None:
+    if result.claim_token is None or result.handler_started_at is None:
         logger.error("Claim succeeded but missing claim_token or handler_started_at")
         return None
+    claim = HeldClaim(
+        idempotency_key=idempotency_key, claim_token=result.claim_token, namespace=namespace
+    )
+    try:
+        return await _prepare_claimed_command(
+            cmd,
+            command_type,
+            claim=claim,
+            handler_started_at=result.handler_started_at,
+            headers=headers_to_pass,
+        )
+    except asyncio.CancelledError:
+        await _hand_back(claim, reason="shutdown")
+        raise
+    except Exception as exc:
+        if not is_transient_db_error(exc):
+            raise
+        logger.warning("Could not prepare step %s: %r", step_span_id, exc)
+        await asyncio.sleep(_REQUEUE_DELAY_S)
+        await _hand_back(claim, reason="a database error")
+        raise DeliveryLostError(idempotency_key) from exc
+
+
+async def _prepare_claimed_command(
+    cmd: DoStepCommand | DoCommitCommand | DoCompensationCommand,
+    command_type: CommandType,
+    *,
+    claim: HeldClaim,
+    handler_started_at: datetime,
+    headers: dict[str, str],
+) -> _WorkerCommandExecution | None:
+    """Load what the step needs. None when that fails for good, which is then reported."""
+    saga_trace_id = cmd.saga_trace_id
+    step_span_id = cmd.step_span_id
+    namespace = claim.namespace
+    idempotency_key = claim.idempotency_key
     claim_token = claim.claim_token
-    handler_started_at = claim.handler_started_at
+    worker_name = str(cmd.worker_name)
+    worker_version = str(cmd.worker_version)
+    trace_context = {"headers": dict(headers)}
     timing_acc = WorkerTimingAccumulator()
     usage_acc = WorkerUsageAccumulator()
 
@@ -814,12 +916,16 @@ async def _prepare_worker_command_execution(
         step_span_id=step_span_id,
         idempotency_key=idempotency_key,
         command_type=command_type,
-        worker_definition=worker_definition,
+        worker_name=worker_definition.name,
+        worker_version=worker_definition.version,
         trace_context=trace_context,
     )
 
     injection_context: dict[str, Any] = {
-        "headers": headers_to_pass,
+        "claim": claim,
+        "step_id": prepared.step_id,
+        "timeout_seconds": prepared.timeout_seconds,
+        "headers": headers,
         "execution_scope": scope,
         "worker_definition": worker_definition,
         "resource_specs": prepared.resource_specs,
@@ -830,10 +936,15 @@ async def _prepare_worker_command_execution(
     }
 
     try:
-        adapter = resolve_adapter(
-            worker_definition=worker_definition,
-            secret=secret,
-            context=injection_context,
+        # Commit and compensation steps call one tool; only reason steps run an agent.
+        adapter = (
+            resolve_adapter(
+                worker_definition=worker_definition,
+                secret=secret,
+                context=injection_context,
+            )
+            if isinstance(cmd, DoStepCommand)
+            else None
         )
     except Exception as e:
         timing_acc.stop("setup", bucket="setup_ms")
@@ -882,6 +993,7 @@ async def _prepare_worker_command_execution(
         scope=scope,
         idempotency_key=idempotency_key,
         claim_token=claim_token,
+        claim=claim,
         handler_started_at=handler_started_at,
         namespace=namespace,
         saga_trace_id=saga_trace_id,
@@ -895,12 +1007,17 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
     cmd = execution.cmd
     if isinstance(cmd, DoCompensationCommand):
         await _run_compensation_command(
-            adapter=execution.adapter,
-            cmd=cmd,
-            prepared=execution.prepared,
-            worker_definition=execution.worker_definition,
-            injection_context=execution.injection_context,
+            run=lambda: execution.run_guarded(
+                lambda: run_compensation_step(
+                    worker_definition=execution.worker_definition,
+                    arguments=cmd.original_input,
+                    tool_specs=execution.prepared.tool_specs,
+                    idempotency_key=cmd.idempotency_key,
+                    context=execution.injection_context,
+                )
+            ),
             scope=execution.scope,
+            worker_definition=execution.worker_definition,
             idempotency_key=execution.idempotency_key,
             claim_token=execution.claim_token,
             handler_started_at=execution.handler_started_at,
@@ -917,23 +1034,25 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
         if not prompt_template:
             raise ValueError("DO_STEP prepare did not load prompt_template")
         await _run_forward_command(
-            run=lambda: execution.adapter.run_step(
-                system_prompt=execution.worker_definition.system_prompt,
-                prompt_template=prompt_template,
-                arguments=cmd.arguments,
-                tool_specs=execution.prepared.tool_specs,
-                resource_specs=execution.prepared.resource_specs,
-                skill_specs=execution.prepared.skill_specs,
-                context=execution.injection_context,
-                output_schema=execution.prepared.output_schema,
-                max_turns=execution.prepared.max_turns,
-                max_step_tokens=effective_max_step_tokens(execution.prepared.max_step_tokens),
-                max_completion_tokens=effective_max_completion_tokens(
-                    execution.prepared.max_completion_tokens
-                ),
-                facts_extractors=execution.prepared.facts_extractors or None,
-                agent_adapter=execution.prepared.agent_adapter,  # type: ignore[arg-type]
-                tool_bind_keys=execution.prepared.tool_bind_keys or None,
+            run=lambda: execution.run_guarded(
+                lambda: execution.adapter.run_step(
+                    system_prompt=execution.worker_definition.system_prompt,
+                    prompt_template=prompt_template,
+                    arguments=cmd.arguments,
+                    tool_specs=execution.prepared.tool_specs,
+                    resource_specs=execution.prepared.resource_specs,
+                    skill_specs=execution.prepared.skill_specs,
+                    context=execution.injection_context,
+                    output_schema=execution.prepared.output_schema,
+                    max_turns=execution.prepared.max_turns,
+                    max_step_tokens=effective_max_step_tokens(execution.prepared.max_step_tokens),
+                    max_completion_tokens=effective_max_completion_tokens(
+                        execution.prepared.max_completion_tokens
+                    ),
+                    facts_extractors=execution.prepared.facts_extractors or None,
+                    agent_adapter=execution.prepared.agent_adapter,  # type: ignore[arg-type]
+                    tool_bind_keys=execution.prepared.tool_bind_keys or None,
+                )
             ),
             scope=execution.scope,
             worker_definition=execution.worker_definition,
@@ -953,12 +1072,14 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
 
     if isinstance(cmd, DoCommitCommand):
         await _run_forward_command(
-            run=lambda: execution.adapter.run_commit(
-                arguments=cmd.arguments,
-                tool_specs=execution.prepared.tool_specs,
-                resource_specs=execution.prepared.resource_specs,
-                context=execution.injection_context,
-                output_schema=execution.prepared.output_schema,
+            run=lambda: execution.run_guarded(
+                lambda: run_commit_step(
+                    worker_definition=execution.worker_definition,
+                    arguments=cmd.arguments,
+                    tool_specs=execution.prepared.tool_specs,
+                    context=execution.injection_context,
+                    output_schema=execution.prepared.output_schema,
+                )
             ),
             scope=execution.scope,
             worker_definition=execution.worker_definition,
@@ -992,24 +1113,28 @@ async def handle_worker_command(raw_command: dict[str, Any]) -> None:
     execution = await _prepare_worker_command_execution(raw_command)
     if execution is None:
         return
-    await _dispatch_worker_command_execution(execution)
+    try:
+        await _dispatch_worker_command_execution(execution)
+    except asyncio.CancelledError:
+        await _hand_back(execution.claim, reason="shutdown")
+        raise
 
 
-async def _release_command_claim(
-    idempotency_key: str,
-    *,
-    claim_token: uuid.UUID | None = None,
-    conn: BaseDBAsyncClient | None = None,
-) -> None:
-    """Remove ProcessedCommand row so redelivery can retry after a failure."""
-    q = ProcessedCommand.filter(idempotency_key=idempotency_key)
-    if claim_token is not None:
-        q = q.filter(claim_token=claim_token)
-    if conn is not None:
-        q = q.using_db(conn)
-    deleted = await q.delete()
-    if deleted:
-        logger.debug("Released claim for idempotency_key=%s to allow retry", idempotency_key)
+async def _hand_back(claim: HeldClaim, *, reason: str) -> None:
+    """Let another worker start a command that this one cannot finish.
+
+    Raises:
+        DeliveryReleasedError: The claim is released. Otherwise the result was already
+            reported, or the claim is left for the reaper.
+    """
+    try:
+        released = await claim.release()
+    except Exception:
+        logger.exception("Could not release claim %s; it will be reaped", claim.idempotency_key)
+        return
+    if released:
+        logger.warning("Command %s interrupted by %s, handed back", claim.idempotency_key, reason)
+        raise DeliveryReleasedError(claim.idempotency_key)
 
 
 def _env_var_for_provider(provider: str) -> str | None:
@@ -1179,6 +1304,8 @@ async def _resolve_provider_secret(
     namespace: str,
     worker_definition: WorkerBlueprint,
 ) -> ProviderSecret | SimpleNamespace:
+    if worker_definition.agent is not None:
+        return SimpleNamespace(api_key="")
     provider = (worker_definition.provider or "").strip().lower()
     secret = await ProviderSecret.get_or_none(
         namespace=namespace, provider=worker_definition.provider

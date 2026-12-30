@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 
@@ -6,10 +8,12 @@ from common.db_startup import warn_if_pool_too_small
 from common.outbox_reap_loop import run_outbox_reap_loop
 from common.plugins.messaging_wire import wire_messaging_from_registry
 from common.plugins.registry import get_registry
+from common.shutdown import drain_consumer, stop_on_signals, wait_for_any
 from common.telemetry import configure_logging, setup_telemetry
 from common.topics import TOPIC_WORKER_COMMANDS
 from workers.claim_reap import run_claim_reap_loop
 from workers.db import init_db
+from workers.gateway.server import agent_gateway
 from workers.logic import handle_worker_command
 
 logger = logging.getLogger(__name__)
@@ -46,6 +50,10 @@ async def main():
         max_in_flight=settings.worker_max_in_flight,
         setting="WORKER_MAX_IN_FLIGHT",
     )
+    if settings.gateway_url:
+        await agent_gateway.start(
+            url=settings.gateway_url, host=settings.gateway_host, port=settings.gateway_port
+        )
     consumer = get_registry().messaging.create_consumer(
         topic=TOPIC_WORKER_COMMANDS,
         group_id="workers_consumer_group",
@@ -65,32 +73,24 @@ async def main():
         except Exception as e:
             logger.critical("Background worker task crashed unexpectedly: %s", e)
             shutdown.set()
-            if not consumer_task.done():
-                consumer_task.cancel()
 
     reap_task.add_done_callback(handle_reaper_exit)
     outbox_reap_task.add_done_callback(handle_reaper_exit)
 
+    stop_on_signals(shutdown, consumer)
+    grace_s = settings.worker_shutdown_grace_seconds
     try:
-        await consumer_task
+        await wait_for_any(shutdown, consumer_task)
     except asyncio.CancelledError:
-        try:
-            await asyncio.wait_for(consumer_task, timeout=5.0)
-        except (TimeoutError, asyncio.CancelledError):
-            consumer_task.cancel()
-            await _await_shutdown_task(consumer_task)
-    except Exception as e:
-        logger.exception("Worker failed to start: %s", e)
+        grace_s = 0.0
     finally:
         shutdown.set()
         reap_task.cancel()
         outbox_reap_task.cancel()
         await _await_shutdown_task(reap_task)
         await _await_shutdown_task(outbox_reap_task)
-        await consumer.stop()
-        if not consumer_task.done():
-            consumer_task.cancel()
-        await _await_shutdown_task(consumer_task)
+        await drain_consumer(consumer, consumer_task, grace_s=grace_s)
+        await agent_gateway.stop()  # last: steps still draining may need it
         logger.info("Worker shut down.")
 
 

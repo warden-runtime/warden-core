@@ -155,9 +155,10 @@ async def test_lifo_order_over_mixed_rows():
     assert commands == 2
 
 
-async def test_dirty_failure_includes_failing_step():
+@pytest.mark.parametrize("code", ["SYSTEM_CRASH", "RESULT_NOT_SAVED"])
+async def test_dirty_failure_includes_failing_step(code: str):
     saga, steps = await _saga(_done(3), compensated={3})
-    await process_saga_event(_failed(saga, steps[3], code="SYSTEM_CRASH"))
+    await process_saga_event(_failed(saga, steps[3], code=code))
     [undo] = await _undo_rows(saga)
     assert undo.compensates_span_id == steps[3].span_id
 

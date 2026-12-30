@@ -5,17 +5,17 @@ from typing import TYPE_CHECKING, Any
 from common.agent_adapter import AgentAdapterPort
 
 if TYPE_CHECKING:
-    from workers.adapters.langchain import LangChainAdapter
+    from workers.adapters.builtin import BuiltinAdapter
 
 __all__ = [
     "AgentAdapterPort",
-    "LangChainAdapter",
+    "BuiltinAdapter",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    if name == "LangChainAdapter":
-        from workers.adapters.langchain import LangChainAdapter as _LangChainAdapter
+    if name == "BuiltinAdapter":
+        from workers.adapters.builtin import BuiltinAdapter as _BuiltinAdapter
 
-        return _LangChainAdapter
+        return _BuiltinAdapter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

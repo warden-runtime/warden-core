@@ -20,7 +20,7 @@ provider: openai
 model_name: gpt-4o
 system_prompt: You are helpful.
 tool_sources: []
-adapter: langchain
+adapter: builtin
 """
 
 STEP_YAML = """
@@ -134,8 +134,8 @@ async def test_register_manifest_worker_creates_definition():
     assert w.body["model_name"] == "gpt-4o"
     assert w.version == "1.0.0"
     assert w.body["system_prompt"] == "You are helpful."
-    assert w.body["adapter"] == "langchain"
-    assert w.body.get("temperature") == 0.0
+    assert w.body["adapter"] == "builtin"
+    assert "temperature" not in w.body
 
 
 @pytest.mark.asyncio
@@ -1053,3 +1053,36 @@ timeout_seconds: 600
     finally:
         monkeypatch.delenv("POLICIES_ROOT", raising=False)
         get_settings.cache_clear()
+
+
+AGENT_WORKER_YAML = """
+kind: worker
+name: test-worker
+namespace: default
+version: "1.0.0"
+agent:
+  url: http://agent.internal/run
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting",
+    ["agent-adapter: simple", "max_turns: 5", "max_step_tokens: 9000", "max_completion_tokens: 50"],
+)
+async def test_step_on_external_agent_rejects_limits_warden_cannot_enforce(setting: str):
+    service = RegistryService()
+    await service.register_manifest(AGENT_WORKER_YAML)
+    with pytest.raises(ValueError, match=f"sets {setting.split(':')[0]}, but worker test-worker"):
+        await service.register_manifest(f"{STEP_YAML}{setting}\n")
+    await service.register_manifest(STEP_YAML)
+
+
+@pytest.mark.asyncio
+async def test_saga_cannot_add_those_limits_to_an_external_agents_step():
+    service = RegistryService()
+    await service.register_manifest(AGENT_WORKER_YAML)
+    await service.register_manifest(STEP_YAML)
+    with pytest.raises(ValueError, match="'step-1' sets max_turns"):
+        await service.register_manifest(f"{SAGA_YAML}    max_turns: 5\n")
+    await service.register_manifest(SAGA_YAML)

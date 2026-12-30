@@ -5,7 +5,6 @@ from workers.tool_names import (
     allowlist_entry_satisfied,
     allowlist_matches,
     matching_allowlist_entry,
-    resolve_unique_tool_aliases,
     sanitize_mcp_tool_name,
 )
 
@@ -26,14 +25,6 @@ def test_sanitize_length_cap():
 
 def test_sanitize_collapses_illegal_runs():
     assert sanitize_mcp_tool_name("foo..bar!!baz") == "foo_bar_baz"
-
-
-def test_resolve_unique_aliases_collision_suffixes():
-    aliases = resolve_unique_tool_aliases(["foo.bar", "foo_bar"])
-    assert set(aliases.values()) == {"foo.bar", "foo_bar"}
-    assert len(aliases) == 2
-    assert "foo_bar" in aliases
-    assert "foo_bar_2" in aliases
 
 
 def test_allocate_unique_sanitized_name_deterministic():

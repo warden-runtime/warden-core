@@ -322,19 +322,6 @@ async def get_saga_step_instance(
     return await q.first()
 
 
-async def list_saga_step_instances_by_step_id(
-    *,
-    saga_trace_id: str,
-    step_id: str,
-    namespace: str | None,
-) -> list[SagaStepInstance]:
-    """Return all step rows for a manifest step_id (may be multiple on retry/compensation)."""
-    q: Any = SagaStepInstance.filter(saga_trace_id=saga_trace_id, step_id=step_id)
-    if namespace is not None:
-        q = q.filter(namespace=namespace)
-    return await q.order_by("-started_at", "-span_id")
-
-
 def step_status_values() -> list[str]:
     return [s.value for s in StepStatus]
 

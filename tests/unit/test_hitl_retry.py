@@ -211,7 +211,8 @@ async def test_human_retry_requeues_worker_and_preserves_context(recording_hooks
     assert step0.pending_review_payload is None
     assert step0.idempotency_key != prior_key
     assert saga.context == context_before
-    assert not await ProcessedCommand.filter(idempotency_key=prior_key).exists()
+    # Kept, so that a late redelivery of the first command is skipped.
+    assert await ProcessedCommand.filter(idempotency_key=prior_key).exists()
     dedup_key = f"{saga.trace_id}:{EventType.STEP_COMPLETED.value}:{step0.span_id}"
     assert not await ProcessedIngestEvent.filter(event_dedup_key=dedup_key).exists()
     assert not await OutboxEvent.filter(

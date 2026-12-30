@@ -22,7 +22,7 @@ def build_llm(
     provider: str,
     model_name: str,
     api_key: str,
-    temperature: float = 0.0,
+    temperature: float | None = None,
     *,
     max_tokens: int | None = None,
 ) -> ChatModelPort:
@@ -33,7 +33,8 @@ def build_llm(
         provider: Provider identifier (e.g. "openai", "local", "anthropic", "azure").
         model_name: Model name (e.g. gpt-4o) or Azure Foundry deployment name.
         api_key: Provider API key.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature; None picks the adapter's default. Ignored for
+            Anthropic, whose API refuses it.
         max_tokens: Optional per-call completion cap (provider max_tokens).
 
     Returns:
@@ -74,11 +75,12 @@ def build_llm(
         return MockChatAdapter()
     if normalized == "anthropic":
         logger.info("Initializing Anthropic Claude LLM: model=%s", model_name)
+        if temperature is not None:
+            logger.warning("Ignoring temperature: the Claude API does not accept it")
         return wrap_llm_with_retry(
             AnthropicChatAdapter(
                 model_name=model_name,
                 api_key=api_key,
-                temperature=temperature,
                 max_tokens=max_tokens,
             )
         )
@@ -88,6 +90,7 @@ def build_llm(
                 model_name=model_name,
                 api_key=api_key,
                 temperature=temperature,
+                max_tokens=max_tokens,
             )
         )
     logger.error("Unknown LLM provider: %s", provider)

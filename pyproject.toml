@@ -17,33 +17,33 @@ dependencies = [
     "watchfiles>=1.1",
     "opentelemetry-api>=1.39",
     "opentelemetry-sdk>=1.39",
-    "opentelemetry-exporter-otlp>=1.39",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.39",
     "opentelemetry-instrumentation>=0.60b1",
     "opentelemetry-instrumentation-logging>=0.60b1",
     "jsonschema>=4.26",
     # common.prompts (engine + worker): FileSystemLoader / {% include %}
     "jinja2>=3.1",
+    # common.skills (engine + worker): SKILL.md front matter
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
 engine = [
     "fastapi>=0.136",
-    "python-multipart>=0.0.29",
     "uvicorn[standard]>=0.40",
     "opentelemetry-instrumentation-fastapi>=0.60b1",
     "jsonpath-ng>=1.8",
-    "pyyaml>=6.0",
     "cel-python>=0.5.0",
 ]
 worker = [
-    "httpx>=0.28",
-    "langchain>=1.2",
-    "langchain-openai>=1.2",
-    "langchain-core>=1.4",
+    "httpx2>=2.0",
+    "openai>=3.76,<4",
+    "anthropic>=2.25,<3",
     "jsonpath-ng>=1.8",
-    "mcp>=2.0,<3",
-    "opentelemetry-instrumentation-httpx>=0.60b1",
-    "langchain-anthropic>=1.4.0",
+    "mcp>=2.4,<3",
+    # workers.gateway.server: tools for external agents
+    "starlette>=1.0",
+    "uvicorn>=0.40",
 ]
 cli = [
     "typer>=0.21",
@@ -56,7 +56,6 @@ dev = [
     "testcontainers[postgres]>=4.9",
     "coverage>=7.13",
     "factory_boy>=3.3",
-    "faker>=38.2",
     "httpx2>=2.0",
     "ruff>=0.8",
     "radon>=6.0",

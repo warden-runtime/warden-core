@@ -14,7 +14,7 @@ from common.utils import coerce_dict
 # JSONPath / saga context key for rollback metadata (safe defaults on dirty failures).
 COMPENSATION_METADATA_KEY = "_compensation"
 
-# Injected into MCP tool arguments so external APIs can dedupe redelivered side effects.
+# Argument name a tool can declare to receive the key external APIs dedupe on.
 WARDEN_TOOL_IDEMPOTENCY_KEY = "warden_idempotency_key"
 
 
@@ -45,12 +45,17 @@ def forward_step_has_rollback_output(step: SagaStepInstance) -> bool:
     return bool(inner) if inner is not None else bool(merged)
 
 
+# The step failed, but what it did may have taken effect.
+RESULT_NOT_SAVED = "RESULT_NOT_SAVED"
+DIRTY_FAILURE_CODES = frozenset({"SYSTEM_CRASH", RESULT_NOT_SAVED})
+
+
 def is_dirty_forward_step(step: SagaStepInstance) -> bool:
-    """Forward step failed without a reliable completed output (timeout / crash)."""
+    """Forward step failed without a reliable completed output (timeout / crash / lost result)."""
     if step.status == StepStatus.TIMED_OUT:
         return True
     details = step.error_details if isinstance(step.error_details, dict) else {}
-    return details.get("code") == "SYSTEM_CRASH"
+    return details.get("code") in DIRTY_FAILURE_CODES
 
 
 def build_compensation_metadata(
@@ -122,22 +127,6 @@ def compensation_parameter_context(
             idempotency_key=idempotency_key,
         )
     return ctx
-
-
-def fence_tool_arguments(
-    original_input: dict[str, Any],
-    *,
-    idempotency_key: str | None = None,
-) -> dict[str, Any]:
-    """Copy tool args and inject ``warden_idempotency_key`` when absent."""
-    fenced = dict(original_input or {})
-    if idempotency_key and WARDEN_TOOL_IDEMPOTENCY_KEY not in fenced:
-        fenced[WARDEN_TOOL_IDEMPOTENCY_KEY] = idempotency_key
-    return fenced
-
-
-# Backward-compatible alias (compensation call sites / older imports).
-fence_compensation_tool_arguments = fence_tool_arguments
 
 
 def worker_snapshot_for_compensation(worker_version: str) -> dict[str, Any]:

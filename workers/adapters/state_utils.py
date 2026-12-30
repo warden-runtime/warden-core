@@ -1,22 +1,10 @@
 """
-Shared helpers for agent adapters that consume message-like objects.
-
-Supports LangChain message mocks and ``ChatMessage`` transcripts where still needed
-by structured output parsing and ReAct tool-failure classification.
+Shared helpers for structured output parsing and ReAct tool-failure classification.
 """
 
 import json
 import re
 from typing import Any
-
-from common.utils import tool_call_args_to_dict
-
-__all__ = [
-    "tool_call_args_to_dict",
-    "tool_output_indicates_failure",
-    "tool_output_is_recoverable",
-    "parse_json_object_from_assistant_text",
-]
 
 _FENCE_PATTERN = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
 

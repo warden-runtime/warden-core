@@ -219,7 +219,8 @@ class DefaultMessagingFactory:
             # not wait behind a stuck earlier command of the same saga.
             per_saga_fifo=topic == settings.topic_orchestrator_events,
             # Engine ingest is one deduplicated transaction, so it is safe to re-run. A worker
-            # command is not: its claim is committed before the LLM / tool call.
+            # command is not: its claim is committed before the LLM / tool call. Its handler
+            # deals with those errors itself.
             retry_transient=topic == settings.topic_orchestrator_events,
         )
 

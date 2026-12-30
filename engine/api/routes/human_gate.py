@@ -1,9 +1,9 @@
 """HITL approval/rejection API routes."""
 
-from typing import Any
+from typing import Any, cast
 
 from common.hitl_retry import HitlRetryLimitError
-from common.schemas.saga import WORKER_STEP_KINDS
+from common.schemas.saga import WORKER_STEP_KINDS, SagaStepKind
 from fastapi import APIRouter, HTTPException, Query
 
 from engine.api import read_queries
@@ -109,7 +109,7 @@ async def pending_review_steps(
                 step_span_id=row.span_id,
                 step_id=row.step_id,
                 step_name=row.step_name,
-                step_kind=row.step_kind,
+                step_kind=cast(SagaStepKind, row.step_kind),  # noqa: TC006
                 order_index=row.order_index,
                 worker=row.worker,
                 worker_version=row.worker_version,

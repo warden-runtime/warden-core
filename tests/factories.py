@@ -24,7 +24,7 @@ def worker_definition_body(
     model_name: str = "gpt-4o",
     system_prompt: str = "Hi.",
     tool_sources: list | None = None,
-    adapter: str = "langchain",
+    adapter: str = "builtin",
     temperature: float = 0.0,
     description: str | None = None,
     **overrides: Any,

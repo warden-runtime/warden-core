@@ -32,7 +32,7 @@ If a step stays `IN_PROGRESS` with no worker progress, do **not** patch `saga_st
 
 | Symptom | First checks | Recovery path |
 |---------|--------------|---------------|
-| `IN_PROGRESS`, worker crashed mid-command | Worker logs for `trace_id`; `processed_commands` idempotency row | Wait for claim reap (`WORKER_STALE_CLAIM_SECONDS`, default 1800s) to clear stale claims and redeliver the outbox command |
+| `IN_PROGRESS`, worker crashed mid-command | Worker logs for `trace_id`; `processed_commands` idempotency row | Wait for claim reap (`WARDEN_STALE_AFTER_SECONDS`, default 120s) to clear stale claims and redeliver the outbox command |
 | `COMPENSATING` with failed undo step | Worker logs for `EXECUTE_COMPENSATION` | Fix environment; see [Saga recovery](cli/saga-recovery.md) |
 
 ```sql
@@ -179,9 +179,9 @@ See [Compensation](manifests/compensation.md) for undo timing expectations.
 
 Forward steps and compensation undo rows may persist provider-reported LLM token totals in `saga_step_instances.execution_usage` (JSONB) — a sibling of `execution_timing`. Usage is **never** injected into user `output_payload` / saga context `data`.
 
-Worker result events carry top-level `usage.worker` on the outbox wire (same envelope shape as `timing.worker`). The engine writes that payload at ingest. Counts come from the provider via LangChain `AIMessage.usage_metadata` (OpenAI / Anthropic today); Warden does **not** run local tokenizers. Dollar / pricing conversion is intentionally out of core — capture raw tokens + `model_id` here; map to USD in a control plane.
+Worker result events carry top-level `usage.worker` on the outbox wire (same envelope shape as `timing.worker`). The engine writes that payload at ingest. Counts come from the provider in each response's usage block; Warden does **not** run local tokenizers. Dollar / pricing conversion is intentionally out of core — capture raw tokens + `model_id` here; map to USD in a control plane.
 
-Anthropic prompt caching is always enabled in the Anthropic adapter (ephemeral, 5m TTL): the system message and last bound tool get `cache_control` breakpoints, plus a top-level `cache_control` on each call. When the cached prefix clears Anthropic’s per-model minimum, `details.cache_read_tokens` / `cache_write_tokens` appear (LangChain `cache_read` / `cache_creation` and other provider variants normalize on ingest); short prompts below that threshold still show zeros. OpenAI-style providers often report reads only — writes may be absent.
+Anthropic prompt caching is always enabled in the Anthropic adapter (ephemeral, 5m TTL): the system message and last bound tool get `cache_control` breakpoints, plus a top-level `cache_control` on each call. When the cached prefix clears Anthropic’s per-model minimum, `details.cache_read_tokens` / `cache_write_tokens` appear (older key names normalize on ingest); short prompts below that threshold still show zeros. OpenAI-style providers often report reads only — writes may be absent.
 
 Reason steps may also set `max_step_tokens` (or worker env `WARDEN_MAX_STEP_TOKENS`) to abort when accumulated `total_tokens` exceed a budget — see [Saga manifests → Step budgets](manifests/saga-manifests.md#step-budgets). That guardrail uses the same gross physical counters (not cache-adjusted billed tokens). Failed budget aborts still persist usage on `STEP_FAILED`.
 
@@ -199,12 +199,6 @@ Reason steps may also set `max_step_tokens` (or worker env `WARDEN_MAX_STEP_TOKE
       "cache_read_tokens": 800,
       "cache_write_tokens": 120,
       "reasoning_tokens": 120
-    },
-    "memory": {
-      "compressions": 2,
-      "max_tier": 2,
-      "groups_evicted": 3,
-      "estimated_tokens_saved": 4200
     }
   }
 }
@@ -216,9 +210,6 @@ Reason steps may also set `max_step_tokens` (or worker env `WARDEN_MAX_STEP_TOKE
 | `llm_calls` | Number of provider invocations that reported usage |
 | `model_id` | Last non-empty model id from response metadata |
 | `details.*` | Extensible provider extras (cache / reasoning); summed ints; new keys need no migration |
-| `memory.*` | Optional golden-ratio compression counters (present when the layer fired at least once) |
-
-`memory` is estimator-based (not provider truth). Use it for A/B and ops; compare ON vs OFF runs via `prompt_tokens` for real savings.
 
 Missing metadata (mock / local without usage) leaves `usage` null — zeros are not invented.
 
@@ -238,7 +229,6 @@ WHERE saga_trace_id = :trace_id;
 |-----------|--------|
 | `llm.token_count.prompt` / `completion` / `total`, `llm.model_name` | Per-turn `react.llm.turn_*` child spans |
 | `usage.worker.prompt_tokens` (and sibling counters) | Cumulative on worker `handle_worker_command` (running totals, like `timing.worker.*`) |
-| `warden.memory.compressed` / `trigger_tier` / `groups_evicted` / `estimated_tokens_saved` | Per-turn `react.llm.turn_*` when memory compression ran (or `compressed=false` when enabled but idle) |
 
 Postgres `execution_usage` remains authoritative for step-level totals.
 

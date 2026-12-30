@@ -432,10 +432,6 @@ def _print_saga_instance_rows(items: list[dict[str, Any]]) -> None:
         )
 
 
-def _print_saga_step_rows(items: list[dict[str, Any]]) -> None:
-    _print_saga_step_list(items, show_errors=False)
-
-
 def _step_status_for_display(status: str, error_details: Any) -> str:
     if status in ("FAILED", "TIMED_OUT") and error_details:
         return f"{status}*"
@@ -1742,7 +1738,7 @@ def saga_retry_forward_cli(
         typer.Option(
             "--allow-destructive",
             help=(
-                "Required for dirty failures (timeout/SYSTEM_CRASH) and with --force on commit steps."
+                "Required for dirty failures (timeout/SYSTEM_CRASH/RESULT_NOT_SAVED) and with --force on commit steps."
             ),
         ),
     ] = False,

@@ -7,14 +7,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from common.agent_adapter import ExecutionStepError
 from common.llm import ChatMessage, ChatResponse, ToolCall
-from common.tool_arg_bind import overlay_bound_tool_arguments
+from common.step_facts import extract_step_facts
 from common.utils import tool_call_args_to_dict
-from mcp.types import Tool as McpTool
+from tests.fake_mcp import FakeMcpServer, FakeTool, gateway_for, install_servers
 from workers.adapters.react_loop import (
     _collect_last_tool_errors,
     run_react_loop,
 )
-from workers.tools import _convert_mcp_to_langchain
+from workers.gateway import ToolGateway
 
 
 class _ScriptedLLM:
@@ -30,66 +30,6 @@ class _ScriptedLLM:
         if not self._responses:
             raise RuntimeError("no more scripted responses")
         return self._responses.pop(0)
-
-
-@pytest.mark.asyncio
-async def test_memory_compression_toggle_skips_compress(monkeypatch):
-    """WARDEN_REACT_MEMORY_COMPRESSION=0 must not call compress_if_needed."""
-    calls: list[int] = []
-
-    def _track(messages, **kwargs):
-        from workers.adapters.react_memory import CompressionStats
-
-        calls.append(len(messages))
-        return list(messages), CompressionStats()
-
-    monkeypatch.setattr("workers.adapters.react_loop.compress_if_needed", _track)
-    monkeypatch.setenv("WARDEN_REACT_MEMORY_COMPRESSION", "0")
-
-    llm = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="_submit",
-                        args={"result": {"ok": True}},
-                        id="1",
-                    )
-                ]
-            )
-        ]
-    )
-    await run_react_loop(
-        llm=llm,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
-        max_turns=5,
-    )
-    assert calls == []
-
-    monkeypatch.setenv("WARDEN_REACT_MEMORY_COMPRESSION", "1")
-    llm2 = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="_submit",
-                        args={"result": {"ok": True}},
-                        id="2",
-                    )
-                ]
-            )
-        ]
-    )
-    await run_react_loop(
-        llm=llm2,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
-        max_turns=5,
-    )
-    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -110,8 +50,7 @@ async def test_submit_mode_returns_payload_on_submit_call():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=5,
     )
     assert result.submit_payload == {"summary": "Done.", "count": 2}
@@ -132,8 +71,7 @@ async def test_submit_mode_raises_when_no_submit(monkeypatch):
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[],
-            allowed_tool_names=[],
+            gateway=gateway_for(),
             max_turns=5,
         )
     assert "no_submit_call" in str(exc_info.value.error_details or {})
@@ -164,8 +102,7 @@ async def test_submit_mode_text_exit_soft_retry_then_submit(monkeypatch):
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=5,
     )
     assert result.submit_payload == {"summary": "recovered", "feasible": True}
@@ -177,6 +114,27 @@ async def test_submit_mode_text_exit_soft_retry_then_submit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_history_keeps_what_the_provider_needs_back():
+    raw = [[{"type": "thinking", "signature": str(turn)}] for turn in range(3)]
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="3")
+    llm = _ScriptedLLM(
+        [
+            ChatResponse(tool_calls=[ToolCall(name="nope", id="1")], provider_content=raw[0]),
+            ChatResponse(content="prose, no tool call", provider_content=raw[1]),
+            ChatResponse(tool_calls=[submit], provider_content=raw[2]),
+        ]
+    )
+    result = await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=5,
+    )
+    answers = [m.provider_content for m in result.transcript if m.role == "assistant"]
+    assert answers == raw
+
+
+@pytest.mark.asyncio
 async def test_submit_mode_text_exit_soft_retry_disabled(monkeypatch):
     monkeypatch.setenv("WARDEN_REACT_SUBMIT_TEXT_RETRIES", "0")
     llm = _ScriptedLLM([ChatResponse(content='{"summary": "nope"}')])
@@ -184,8 +142,7 @@ async def test_submit_mode_text_exit_soft_retry_disabled(monkeypatch):
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[],
-            allowed_tool_names=[],
+            gateway=gateway_for(),
             max_turns=5,
         )
     details = exc_info.value.error_details or {}
@@ -206,8 +163,7 @@ async def test_submit_mode_text_exit_soft_retry_on_final_turn(monkeypatch):
     ok = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=1,
     )
     assert ok.submit_payload == {"n": 1}
@@ -225,8 +181,7 @@ async def test_submit_mode_text_exit_soft_retry_on_final_turn(monkeypatch):
     result = await run_react_loop(
         llm=llm2,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=1,
     )
     assert result.submit_payload == {"n": 2}
@@ -265,8 +220,7 @@ async def test_submit_mode_mixed_batch_runs_tools_and_defers_submit():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["sandbox_write"],
+        gateway=gateway_for(mock_tool),
         max_turns=5,
     )
     assert result.submit_payload == {"summary": "after review"}
@@ -313,8 +267,7 @@ async def test_submit_mode_mixed_batch_submit_first_still_runs_other_tools():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["sandbox_write"],
+        gateway=gateway_for(mock_tool),
         max_turns=5,
     )
     assert result.submit_payload == {"summary": "ok"}
@@ -339,8 +292,7 @@ async def test_submit_mode_model_text_exit_ignores_plain_text_tool_success(monke
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["sandbox_write"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
         )
     details = exc_info.value.error_details or {}
@@ -371,8 +323,7 @@ async def test_submit_mode_tool_failure_raises_before_no_submit():
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["sandbox_write"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
         )
     details = exc_info.value.error_details or {}
@@ -419,8 +370,7 @@ async def test_submit_mode_recoverable_edit_mismatch_feeds_back_then_submit():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["search_replace_sandbox"],
+        gateway=gateway_for(mock_tool),
         max_turns=5,
     )
     assert result.submit_payload == {"ok": True}
@@ -463,8 +413,7 @@ async def test_submit_mode_invoke_exception_directory_softens_then_submit():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["read_file_sandbox"],
+        gateway=gateway_for(mock_tool),
         max_turns=5,
     )
     assert result.submit_payload == {"ok": True}
@@ -487,8 +436,7 @@ async def test_submit_mode_invoke_infrastructure_exception_raises():
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["read_file_sandbox"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
         )
     assert (exc_info.value.error_details or {}).get("code") == "TOOL_INVOKE_FAILED"
@@ -507,8 +455,7 @@ async def test_submit_mode_cancelled_error_propagates():
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["echo"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
         )
 
@@ -519,25 +466,10 @@ async def test_submit_mode_empty_submit_payload():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=5,
     )
     assert result.submit_payload == {}
-
-
-@pytest.mark.asyncio
-async def test_submit_mode_disallowed_tool_raises():
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="bad_tool", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await run_react_loop(
-            llm=llm,
-            initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[],
-            allowed_tool_names=["allowed_only"],
-            max_turns=5,
-        )
-    assert exc_info.value.tool == "bad_tool"
 
 
 @pytest.mark.asyncio
@@ -551,8 +483,7 @@ async def test_submit_mode_tool_failure_raises():
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["some_tool"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
         )
 
@@ -574,157 +505,12 @@ async def test_mcp_tool_round_trip_then_submit():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["lookup"],
+        gateway=gateway_for(mock_tool),
         max_turns=10,
     )
     assert result.submit_payload == {"summary": "done"}
     assert result.tool_results == [{"tool": "lookup", "result": '{"ok": true}'}]
     mock_tool.ainvoke.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_react_loop_coerces_stringified_array_args_before_ainvoke():
-    """ReAct loop normalizes sloppy LLM tool args against MCP inputSchema before invoke."""
-    mcp_tool = McpTool(
-        name="sandbox_exec",
-        description="Run commands",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "commands": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["commands"],
-        },
-    )
-    mock_session = MagicMock()
-    mock_session.call_tool = AsyncMock(
-        return_value=MagicMock(content=[MagicMock(type="text", text="ok")]),
-    )
-    tool = _convert_mcp_to_langchain(mcp_tool, mock_session, step_spec=None)
-
-    llm = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="sandbox_exec",
-                        args={"commands": '["ok"]'},
-                        id="1",
-                    )
-                ]
-            ),
-            ChatResponse(
-                tool_calls=[ToolCall(name="_submit", args={"result": {"summary": "done"}}, id="2")]
-            ),
-        ]
-    )
-    result = await run_react_loop(
-        llm=llm,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[tool],
-        allowed_tool_names=["sandbox_exec"],
-        max_turns=10,
-    )
-    assert result.submit_payload == {"summary": "done"}
-    mock_session.call_tool.assert_called_once_with(
-        "sandbox_exec",
-        arguments={"commands": ["ok"]},
-    )
-
-
-@pytest.mark.asyncio
-async def test_react_loop_merge_tool_args_overlays_bound_container_id():
-    """Saga-wins merge_tool_args pins container_id before MCP invoke."""
-
-    mcp_tool = McpTool(
-        name="sandbox_exec",
-        description="Run",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "container_id": {"type": "string"},
-                "command": {"type": "string"},
-            },
-            "required": ["container_id", "command"],
-        },
-    )
-    mock_session = MagicMock()
-    mock_session.call_tool = AsyncMock(
-        return_value=MagicMock(content=[MagicMock(type="text", text="ok")]),
-    )
-    tool = _convert_mcp_to_langchain(
-        mcp_tool,
-        mock_session,
-        step_spec=None,
-        omit_arg_keys=["container_id"],
-    )
-
-    llm = _ScriptedLLM(
-        [
-            ChatResponse(
-                tool_calls=[
-                    ToolCall(
-                        name="sandbox_exec",
-                        args={"container_id": "llm-junk", "command": "ls"},
-                        id="1",
-                    )
-                ]
-            ),
-            ChatResponse(
-                tool_calls=[ToolCall(name="_submit", args={"result": {"summary": "done"}}, id="2")]
-            ),
-        ]
-    )
-    await run_react_loop(
-        llm=llm,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[tool],
-        allowed_tool_names=["sandbox_exec"],
-        max_turns=10,
-        merge_context={"container_id": "saga-real-id"},
-        merge_tool_args=overlay_bound_tool_arguments,
-    )
-    mock_session.call_tool.assert_called_once_with(
-        "sandbox_exec",
-        arguments={"container_id": "saga-real-id", "command": "ls"},
-    )
-
-
-@pytest.mark.asyncio
-async def test_react_loop_sanitized_llm_name_records_original_mcp_in_tool_results():
-    """LLM calls sanitized name; call_tool and facts tool_results use original MCP id."""
-    mcp_tool = McpTool(
-        name="calendar.list_events",
-        description="List",
-        inputSchema={"type": "object", "properties": {}, "required": []},
-    )
-    mock_session = MagicMock()
-    mock_session.call_tool = AsyncMock(
-        return_value=MagicMock(content=[MagicMock(type="text", text='{"ok": true}')]),
-    )
-    tool = _convert_mcp_to_langchain(mcp_tool, mock_session, step_spec=None)
-    assert tool.name == "calendar_list_events"
-
-    llm = _ScriptedLLM(
-        [
-            ChatResponse(tool_calls=[ToolCall(name="calendar_list_events", args={}, id="1")]),
-            ChatResponse(
-                tool_calls=[ToolCall(name="_submit", args={"result": {"summary": "done"}}, id="2")]
-            ),
-        ]
-    )
-    result = await run_react_loop(
-        llm=llm,
-        initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[tool],
-        allowed_tool_names=["calendar_list_events"],
-        max_turns=10,
-    )
-    assert result.tool_results == [
-        {"tool": "calendar.list_events", "result": '{"ok": true}'},
-    ]
-    mock_session.call_tool.assert_called_once_with("calendar.list_events", arguments={})
 
 
 @pytest.mark.asyncio
@@ -745,8 +531,7 @@ async def test_tool_results_store_full_payload_without_truncation():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[mock_tool],
-        allowed_tool_names=["lookup"],
+        gateway=gateway_for(mock_tool),
         max_turns=10,
     )
     assert result.tool_results is not None
@@ -775,8 +560,7 @@ async def test_zero_max_turns_raises_no_submit():
         await run_react_loop(
             llm=llm,
             initial_messages=initial_messages,
-            mcp_tools=[],
-            allowed_tool_names=[],
+            gateway=gateway_for(),
             max_turns=0,
         )
     details = exc_info.value.error_details or {}
@@ -816,8 +600,7 @@ async def test_submit_mode_raises_when_step_token_budget_exceeded():
         await run_react_loop(
             llm=llm,
             initial_messages=[ChatMessage(role="human", content="go")],
-            mcp_tools=[mock_tool],
-            allowed_tool_names=["sandbox_write"],
+            gateway=gateway_for(mock_tool),
             max_turns=5,
             usage_acc=usage_acc,
             max_step_tokens=60,
@@ -855,11 +638,167 @@ async def test_unlimited_token_budget_when_max_step_tokens_none():
     result = await run_react_loop(
         llm=llm,
         initial_messages=[ChatMessage(role="human", content="go")],
-        mcp_tools=[],
-        allowed_tool_names=[],
+        gateway=gateway_for(),
         max_turns=5,
         usage_acc=usage_acc,
         max_step_tokens=None,
     )
     assert result.submit_payload == {"summary": "done"}
     assert usage_acc.total_tokens == 550
+
+
+def _call(name: str, **args: object) -> ChatResponse:
+    return ChatResponse(tool_calls=[ToolCall(name=name, args=args, id=name)])
+
+
+@pytest.mark.asyncio
+async def test_rejected_arguments_are_recoverable_and_do_not_hide_facts(monkeypatch):
+    """The model reads the rejection and continues; facts still come from the call that ran."""
+    schema = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+    server = FakeMcpServer([FakeTool("crm.lookup", schema, reply='{"name": "Ada"}')])
+    async with ToolGateway.open(
+        worker_definition=install_servers(monkeypatch, crm=server),
+        tool_specs=[{"name": "crm.lookup"}],
+    ) as gateway:
+        result = await run_react_loop(
+            llm=_ScriptedLLM(
+                [
+                    _call("crm_lookup", id="1"),
+                    _call("crm_lookup", idd="1"),
+                    _call("_submit", result={"summary": "done"}),
+                ]
+            ),
+            initial_messages=[ChatMessage(role="human", content="go")],
+            gateway=gateway,
+            max_turns=5,
+        )
+    assert result.submit_payload == {"summary": "done"}
+    assert len(server.calls) == 1
+    ran, rejected = result.tool_results or []
+    assert ran == {"tool": "crm.lookup", "result": '{"name": "Ada"}'}
+    assert rejected["rejected"] is True
+    assert "unknown argument(s): idd" in rejected["result"]
+    facts = extract_step_facts(
+        result.tool_results,
+        [{"tool": "crm.lookup", "into": "customer", "fields": {"name": "$.name"}}],
+    )
+    assert "Ada" in str(facts)
+
+
+@pytest.mark.asyncio
+async def test_disallowed_tool_is_refused_and_the_model_told_so():
+    allowed = MagicMock(ainvoke=AsyncMock(return_value="ok"))
+    allowed.name = "write"
+    batch = ChatResponse(
+        tool_calls=[
+            ToolCall(name="drop_tables", args={}, id="1"),
+            ToolCall(name="write", args={}, id="2"),
+        ]
+    )
+    result = await run_react_loop(
+        llm=_ScriptedLLM([batch, _call("_submit", result={"summary": "done"})]),
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(allowed),
+        max_turns=5,
+    )
+    refused, ran = result.tool_results or []
+    assert refused["rejected"] is True
+    assert "'drop_tables' not in allowlist. Allowed: write." in refused["result"]
+    assert ran == {"tool": "write", "result": "ok"}
+    assert result.submit_payload == {"summary": "done"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "reason"),
+    [
+        ("read_resource", {"uri": "file:///etc/passwd"}, "not in the step allowlist"),
+        ("read_resource", {"uri": "file:///cases/c-2.md"}, "mismatch"),
+        ("read_resource", {"uri": "file:///cases/..%2fc-1.md"}, "traversal"),
+        ("load_skill", {"name": "other"}, "skills.allow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refused_resource_or_skill_is_told_to_the_model(monkeypatch, tool, arguments, reason):
+    server = FakeMcpServer(resources={"file:///cases/c-1.md": "case one"})
+    call = ChatResponse(tool_calls=[ToolCall(name=tool, args=arguments, id="1")])
+    async with ToolGateway.open(
+        worker_definition=install_servers(monkeypatch, docs=server),
+        tool_specs=[],
+        resource_specs=[{"uri": "file:///cases/{case_id}.md"}],
+        skill_specs=[{"name": "triage"}],
+        context={
+            "saga_vars": {"case_id": "c-1"},
+            "skills_definition": [{"name": "triage", "body": "Steps."}],
+        },
+    ) as gateway:
+        result = await run_react_loop(
+            llm=_ScriptedLLM([call, _call("_submit", result={"ok": "yes"})]),
+            initial_messages=[ChatMessage(role="human", content="go")],
+            gateway=gateway,
+            max_turns=5,
+        )
+    (refused,) = result.tool_results or []
+    assert refused["rejected"] is True
+    assert reason in refused["result"]
+    assert result.submit_payload == {"ok": "yes"}
+    assert server.reads == []
+
+
+@pytest.mark.parametrize(
+    ("finish", "code"), [("truncated", "MODEL_OUTPUT_TRUNCATED"), ("refused", "MODEL_REFUSED")]
+)
+async def test_unfinished_turn_does_not_act_on_its_tool_calls(finish, code):
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="1")
+    llm = _ScriptedLLM([ChatResponse(tool_calls=[submit], finish=finish)])
+    with pytest.raises(ExecutionStepError) as exc_info:
+        await run_react_loop(
+            llm=llm,
+            initial_messages=[ChatMessage(role="human", content="go")],
+            gateway=gateway_for(),
+            max_turns=5,
+        )
+    assert (exc_info.value.error_details or {})["code"] == code
+
+
+async def test_unreadable_submit_arguments_go_back_to_the_model():
+    broken = ToolCall(name="_submit", id="1", args_error="arguments are not valid JSON")
+    fixed = ToolCall(name="_submit", args={"result": {"ok": True}}, id="2")
+    llm = _ScriptedLLM([ChatResponse(tool_calls=[broken]), ChatResponse(tool_calls=[fixed])])
+    result = await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=5,
+    )
+    assert result.submit_payload == {"ok": True}
+    feedback = next(msg for msg in result.transcript if msg.role == "tool")
+    assert "not valid JSON" in feedback.content
+    assert feedback.tool_call_id == "1"
+
+
+async def test_transcript_only_grows_across_turns():
+    """Prompt caching needs each request to start with the whole previous one."""
+
+    class _RecordingLLM(_ScriptedLLM):
+        requests: list[list[ChatMessage]] = []
+
+        async def ainvoke(self, messages: list[ChatMessage]) -> ChatResponse:
+            self.requests.append(list(messages))
+            return await super().ainvoke(messages)
+
+    turns = 12
+    unreadable = [
+        ChatResponse(tool_calls=[ToolCall(name="_submit", id=str(n), args_error="bad JSON")])
+        for n in range(turns - 1)
+    ]
+    submit = ToolCall(name="_submit", args={"result": {"ok": True}}, id="done")
+    llm = _RecordingLLM([*unreadable, ChatResponse(tool_calls=[submit])])
+    await run_react_loop(
+        llm=llm,
+        initial_messages=[ChatMessage(role="human", content="go")],
+        gateway=gateway_for(),
+        max_turns=turns,
+    )
+    assert len(llm.requests) == turns
+    for before, after in zip(llm.requests, llm.requests[1:], strict=False):
+        assert after[: len(before)] == before

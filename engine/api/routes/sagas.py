@@ -5,6 +5,7 @@ from typing import Annotated
 
 from common.catalog_errors import CatalogError
 from common.models import SagaStatus
+from common.storable_json import storable_json
 from fastapi import APIRouter, HTTPException, Query
 
 from engine.api import read_queries
@@ -281,6 +282,15 @@ async def get_saga_step_detail(
     return saga_step_instance_detail_from_row(row)
 
 
+def _reject_unstorable_start(body: StartSagaRequest) -> None:
+    for field, value in body.model_dump().items():
+        if storable_json(value) != value:
+            raise ValueError(
+                f"{field} contains a value that cannot be stored: a NUL character, "
+                "a lone surrogate, NaN, or an infinity"
+            )
+
+
 @router.post("/start", response_model=StartSagaResponse, status_code=202)
 async def post_sagas_start(body: StartSagaRequest) -> StartSagaResponse:
     """Start a saga from a registered definition; returns 202 with trace_id.
@@ -299,6 +309,7 @@ async def post_sagas_start(body: StartSagaRequest) -> StartSagaResponse:
             ``CATALOG_DEFINITION_NOT_FOUND``); 400 on other ValueError.
     """
     try:
+        _reject_unstorable_start(body)
         result = await start_saga(
             namespace=body.namespace,
             name=body.name,
