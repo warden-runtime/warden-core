@@ -192,6 +192,10 @@ Complexity limits (xenon) apply to `common/`, `engine/`, `workers/`, and `cli.py
 
 Dead code: `make vulture` scans the same kernel packages (see `[tool.vulture]` in `pyproject.toml`). Protocol hook stubs are excluded; clear unused imports when it fails.
 
+Docker images: `make smoke-images` builds both, starts `docker-compose.example.yml` on an empty database, and runs the mock saga on them. It uses its own ports and volumes, so your dev stack can stay up.
+
+Dependencies: `make audit-deps` checks the packages users install for known vulnerabilities. It also runs weekly on GitHub.
+
 We enforce strict architectural boundaries to keep the core kernel lightweight. If `make check` reports an import-boundary failure, a kernel package is probably importing an extension module directly instead of going through the plugin registry. See [Architecture → Plugin architecture](architecture.md#plugin-architecture) for how to extend without crossing that line.
 
 ## Updating API reference docs

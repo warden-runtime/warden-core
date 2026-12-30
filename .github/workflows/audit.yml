@@ -1,0 +1,39 @@
+name: Dependency audit
+
+# Not part of CI: an advisory can appear any day, and should not fail an unrelated pull request.
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'pyproject.toml'
+      - 'mcp/pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: make sync-dev
+
+      - name: Audit the packages users install
+        run: make audit-deps
