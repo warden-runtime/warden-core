@@ -229,7 +229,6 @@ class EngineTimingAccumulator:
     policy_ms: int = 0
     dispatch_to_ingest_ms: int = 0
     _marks: dict[str, float] = field(default_factory=dict)
-    _dispatch_anchor: float | None = None
 
     def start(self, label: str) -> None:
         self._marks[label] = time.perf_counter()
@@ -256,9 +255,6 @@ class EngineTimingAccumulator:
             ms=getattr(self, bucket),
         )
 
-    def set_dispatch_anchor(self, anchor: float | None = None) -> None:
-        self._dispatch_anchor = time.perf_counter() if anchor is None else anchor
-
     def record_dispatch_to_ingest(
         self,
         *,
@@ -271,7 +267,7 @@ class EngineTimingAccumulator:
         timestamp and call again.
         """
         ms = compute_dispatch_to_ingest_ms(
-            anchor=dispatch_anchor_from_pending(pending) or self._dispatch_anchor,
+            anchor=dispatch_anchor_from_pending(pending),
             outbox_created_at=outbox_created_at,
         )
         if ms is None:
@@ -285,6 +281,3 @@ class EngineTimingAccumulator:
             for key in ENGINE_BUCKETS
             if getattr(self, key) > 0
         }
-
-    def to_pending(self) -> dict[str, Any]:
-        return pending_engine_payload(self.to_dict(), dispatch_anchor=self._dispatch_anchor)

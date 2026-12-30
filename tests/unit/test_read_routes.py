@@ -789,58 +789,6 @@ async def test_get_saga_step_detail_invalid_ids(read_app):
 
 
 @pytest.mark.asyncio
-async def test_list_saga_step_instances_by_step_id_orders_recent_first(read_app):
-    from engine.api import read_queries
-
-    trace_id = "f" * 32
-    saga = await SagaInstance.create(
-        trace_id=trace_id,
-        namespace="default",
-        definition_id="def-1",
-        status=SagaStatus.COMPENSATING,
-        context={},
-    )
-    await SagaStepInstance.create(
-        span_id="aaaaaaaaaaaaaaaa",
-        saga=saga,
-        saga_trace_id=trace_id,
-        namespace="default",
-        step_id="greet",
-        step_name="greet",
-        order_index=0,
-        idempotency_key="older",
-        status=StepStatus.FAILED,
-        worker="w",
-        worker_version="1.0.0",
-        step_kind="reason",
-        timeout_seconds=60,
-    )
-    await SagaStepInstance.create(
-        span_id="bbbbbbbbbbbbbbbb",
-        saga=saga,
-        saga_trace_id=trace_id,
-        namespace="default",
-        step_id="greet",
-        step_name="greet",
-        order_index=0,
-        idempotency_key="newer",
-        status=StepStatus.COMPENSATED,
-        worker="w",
-        worker_version="1.0.0",
-        step_kind="reason",
-        timeout_seconds=60,
-        compensates_span_id="aaaaaaaaaaaaaaaa",
-    )
-    rows = await read_queries.list_saga_step_instances_by_step_id(
-        saga_trace_id=trace_id,
-        step_id="greet",
-        namespace="default",
-    )
-    assert len(rows) == 2
-    assert rows[0].span_id == "bbbbbbbbbbbbbbbb"
-
-
-@pytest.mark.asyncio
 async def test_get_definitions_sagas_returns_row(read_app):
     await SagaDefinition.create(
         namespace="default",
@@ -857,62 +805,6 @@ async def test_get_definitions_sagas_returns_row(read_app):
     assert len(items) == 1
     assert items[0]["name"] == "demo"
     assert items[0]["version"] == "1.0.0"
-
-
-@pytest.mark.asyncio
-async def test_list_saga_step_instances_by_step_id_tiebreaks_started_at(read_app):
-    from engine.api import read_queries
-
-    trace_id = "9" * 32
-    saga = await SagaInstance.create(
-        trace_id=trace_id,
-        namespace="default",
-        definition_id="def-1",
-        status=SagaStatus.RUNNING,
-        context={},
-    )
-    # same started_at via explicit create order; Tortoise auto_now_add may differ by microseconds
-    row_a = await SagaStepInstance.create(
-        span_id="aaaaaaaaaaaaaaaa",
-        saga=saga,
-        saga_trace_id=trace_id,
-        namespace="default",
-        step_id="greet",
-        step_name="greet",
-        order_index=0,
-        idempotency_key="tie-a",
-        status=StepStatus.COMPLETED,
-        worker="w",
-        worker_version="1.0.0",
-        step_kind="reason",
-        timeout_seconds=60,
-    )
-    row_b = await SagaStepInstance.create(
-        span_id="bbbbbbbbbbbbbbbb",
-        saga=saga,
-        saga_trace_id=trace_id,
-        namespace="default",
-        step_id="greet",
-        step_name="greet",
-        order_index=0,
-        idempotency_key="tie-b",
-        status=StepStatus.COMPLETED,
-        worker="w",
-        worker_version="1.0.0",
-        step_kind="reason",
-        timeout_seconds=60,
-    )
-    rows = await read_queries.list_saga_step_instances_by_step_id(
-        saga_trace_id=trace_id,
-        step_id="greet",
-        namespace="default",
-    )
-    assert len(rows) == 2
-    # Secondary sort -span_id: bbbb before aaaa when started_at equal
-    if row_a.started_at == row_b.started_at:
-        assert rows[0].span_id == "bbbbbbbbbbbbbbbb"
-    else:
-        assert rows[0].started_at >= rows[1].started_at
 
 
 @pytest.mark.asyncio

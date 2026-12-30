@@ -10,7 +10,7 @@ from common.contracts import (
     HumanRejectedOutboxPayload,
     HumanRetryOutboxPayload,
 )
-from common.hitl_retry import HitlRetryLimitError, assert_hitl_retry_allowed
+from common.hitl_retry import assert_hitl_retry_allowed
 from common.models import EventType, OutboxEvent, OutboxStatus, SagaStepInstance, StepStatus
 from common.outbox import emit_saga_event
 from common.outbox_timestamps import utc_now
@@ -33,10 +33,6 @@ class HumanDecisionConflictError(Exception):
     def __init__(self, *, status: str) -> None:
         self.status = status
         super().__init__(f"Step is not awaiting human review (status={status}).")
-
-
-class HumanRetryLimitError(HitlRetryLimitError):
-    """Manual HITL retry limit exhausted for this step."""
 
 
 class InvalidHumanDecisionError(Exception):

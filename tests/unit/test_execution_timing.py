@@ -42,15 +42,6 @@ def test_worker_timing_accumulator_buckets():
     assert acc.to_wire() == {"worker": acc.to_dict()}
 
 
-def test_engine_timing_accumulator_pending_shape():
-    acc = EngineTimingAccumulator()
-    acc.add_ms("schedule_ms", 22)
-    acc.set_dispatch_anchor(1.0)
-    pending = acc.to_pending()
-    assert pending["engine"]["schedule_ms"] == 22
-    assert pending[DISPATCH_PERF_ANCHOR_KEY] == 1.0
-
-
 def test_merge_execution_timing_worker_and_engine():
     merged = merge_execution_timing(
         worker={"worker_init_ms": 8, "setup_ms": 12},

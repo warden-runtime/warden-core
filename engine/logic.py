@@ -118,15 +118,6 @@ if TYPE_CHECKING:
     from common.resource_specs import ResourceSpec
 
 
-async def _forward_step_count(*, saga_trace_id: str, db_conn: BaseDBAsyncClient) -> int:
-    """Number of forward (non-compensation) step rows for this saga."""
-    return await (
-        SagaStepInstance.filter(saga_trace_id=saga_trace_id, compensates_span_id__isnull=True)
-        .using_db(db_conn)
-        .count()
-    )
-
-
 _WHEN_SKIP_FIELDS = ("status", "end_time", "execution_timing")
 
 

@@ -108,28 +108,6 @@ def resolve_logging_level(level: int | str | None = None) -> int:
     return resolved
 
 
-def bind_log_context(
-    *,
-    trace_id: str | None = None,
-    span_id: str | None = None,
-    step_id: str | None = None,
-) -> None:
-    """Bind Warden ledger / manifest IDs into the current context for JSON logs."""
-    if trace_id is not None:
-        _cv_trace_id.set(str(trace_id) or None)
-    if span_id is not None:
-        _cv_span_id.set(str(span_id) or None)
-    if step_id is not None:
-        _cv_step_id.set(str(step_id) or None)
-
-
-def clear_log_context() -> None:
-    """Clear bound Warden log context (call from ``finally`` after a handler)."""
-    _cv_trace_id.set(None)
-    _cv_span_id.set(None)
-    _cv_step_id.set(None)
-
-
 @contextlib.contextmanager
 def log_context(
     *,
