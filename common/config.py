@@ -169,7 +169,7 @@ class Settings(BaseSettings):
         ),
     )
     outbox_wake_enabled: bool = Field(
-        default=False,
+        default=True,
         validation_alias="OUTBOX_WAKE_ENABLED",
         description=(
             "When true, Postgres outbox consumers LISTEN for topic-scoped NOTIFY wakes "

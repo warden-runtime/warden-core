@@ -40,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- ``OUTBOX_WAKE_ENABLED`` is now on by default, so engine and worker start new work at once instead of polling once a second. It uses one extra database connection per process; polling remains as the fallback.
+- The repo's ``docker-compose.yml`` runs up to 4 steps at once in the worker (``WORKER_MAX_IN_FLIGHT``). The setting's own default stays ``1``.
 - Dependencies upgraded, which clears every known vulnerability in the packages the engine and worker install. ``python-multipart`` and ``opentelemetry-instrumentation-httpx`` are no longer installed, and only the gRPC half of the OTLP exporter is (the half Warden uses). The worker now needs ``mcp`` 2.4 or newer.
 - Models see each tool's full schema: argument descriptions, enums, and array item types were being lost.
 - A ReAct tool call that was rejected before running no longer hides an earlier successful result from ``facts`` extraction.

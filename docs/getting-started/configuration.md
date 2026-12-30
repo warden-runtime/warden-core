@@ -239,7 +239,7 @@ Adjust these for your workload and model context window. Large MCP tool returns 
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore) |
+| `WORKER_MAX_IN_FLIGHT` | `1` | Max concurrent step commands handled by **one worker process** (outbox consumer semaphore). The repo's `docker-compose.yml` sets `4` |
 | `WARDEN_GATEWAY_URL` | unset | Address at which [external agents](../guides/external-agents.md) reach this worker process. Unset: no port is opened |
 | `WARDEN_GATEWAY_HOST` | `0.0.0.0` | Interface the worker listens on for external agents |
 | `WARDEN_GATEWAY_PORT` | `8090` | Port the worker listens on for external agents |
@@ -314,7 +314,7 @@ Background loops in the worker and engine processes recover from worker crashes 
 | `OUTBOX_REAP_INTERVAL_SECONDS` | `60` | engine, worker | Outbox reap tick interval |
 | `OUTBOX_REAP_BATCH_SIZE` | `20` | engine, worker | Max rows reaped per tick per topic |
 | `OUTBOX_POLL_INTERVAL_S` | `1.0` | engine, worker | Idle wait / safety-poll interval for the Postgres outbox consumer |
-| `OUTBOX_WAKE_ENABLED` | `false` | engine, worker | When `true`, wake on topic-scoped `LISTEN/NOTIFY` after empty polls (payload still in `outbox_events`) |
+| `OUTBOX_WAKE_ENABLED` | `true` | engine, worker | Wake on topic-scoped `LISTEN/NOTIFY` after empty polls (payload still in `outbox_events`). Uses one extra database connection per process. When `false`, or when that connection fails, work is found by polling only |
 
 A worker that loses its claim (or cannot renew it before the window ends) cancels the step, logs `claim_superseded`, and reports nothing. Frequent supersession means workers are stalling or losing the database for longer than the window; raise it. Keep worker clocks in sync: staleness compares timestamps written by different hosts.
 
