@@ -2575,13 +2575,14 @@ async def _build_commit_worker_command(
     return cmd, CommandType.DO_COMMIT.value
 
 
-async def _require_frozen_prompt_definition(step: SagaStepInstance) -> None:
+async def _require_frozen_prompt_definition(step: SagaStepInstance) -> str:
     if not step.prompt_ref:
         raise ValueError(
             f"Step {step.span_id} has no prompt_ref; "
             "file-based prompts are required for reason steps."
         )
     await load_prompt_template(step)
+    return step.prompt_ref
 
 
 def _skill_ids_from_specs(skill_specs: list[dict[str, Any]]) -> list[str]:
@@ -2632,7 +2633,7 @@ async def _build_reason_worker_command(
     resource_specs: list[Any],
     skill_specs: list[dict[str, Any]],
 ) -> tuple[DoStepCommand, str]:
-    await _require_frozen_prompt_definition(step)
+    prompt_ref = await _require_frozen_prompt_definition(step)
     await _require_frozen_skills_definition(step, skill_specs)
     cmd = DoStepCommand(
         type=CommandType.DO_STEP,
@@ -2642,7 +2643,7 @@ async def _build_reason_worker_command(
         worker_name=step.worker,
         worker_version=step.worker_version,
         idempotency_key=step.idempotency_key,
-        prompt_ref=step.prompt_ref,
+        prompt_ref=prompt_ref,
         arguments=step.resolved_arguments or {},
         tool_specs=slim_tool_specs(tool_specs),
         resource_specs=resource_specs,

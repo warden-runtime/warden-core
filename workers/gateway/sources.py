@@ -288,7 +288,7 @@ async def _tracked_stdio_client(params: StdioServerParameters):
     """Stdio MCP transport with an exposed process handle for forced teardown."""
     read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
     write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
-    command = _get_executable_command(params.command)
+    command = await _get_executable_command(params.command)
     process = cast(
         "Any",
         await _create_platform_compatible_process(

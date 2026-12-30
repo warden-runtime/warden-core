@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Dependencies upgraded, which clears every known vulnerability in the packages the engine and worker install. ``python-multipart`` and ``opentelemetry-instrumentation-httpx`` are no longer installed, and only the gRPC half of the OTLP exporter is (the half Warden uses). The worker now needs ``mcp`` 2.4 or newer.
 - Models see each tool's full schema: argument descriptions, enums, and array item types were being lost.
 - A ReAct tool call that was rejected before running no longer hides an earlier successful result from ``facts`` extraction.
 - ``agent-adapter: simple`` uses the provider's native structured output for schemas it can express (closed objects); other schemas go straight to JSON in the prompt. Before, the schema sent to OpenAI was not valid for strict mode.

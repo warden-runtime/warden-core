@@ -1,5 +1,6 @@
 import uuid
 from enum import StrEnum
+from typing import Any
 
 from tortoise import fields, models
 
@@ -196,22 +197,22 @@ class SagaStepInstance(models.Model):
     worker = fields.CharField(max_length=255)
     worker_version = fields.CharField(max_length=50)
     step_kind = fields.CharField(max_length=32)
-    tools_allow = fields.JSONField(
+    tools_allow = fields.JSONField[list[dict[str, Any]]](
         default=list,
         description="List of tool spec dicts from saga YAML tools.allow (name, optional schemas).",
     )
-    tools_bind = fields.JSONField(
+    tools_bind = fields.JSONField[list[str]](
         default=list,
         description=("Reason/react: list of ``with`` keys pinned onto MCP tool args (tools.bind)."),
     )
-    resources_allow = fields.JSONField(
+    resources_allow = fields.JSONField[list[Any]](
         default=list,
         description=(
             "List of resource spec dicts from saga YAML resources.allow "
             "(uri, optional description)."
         ),
     )
-    skills_allow = fields.JSONField(
+    skills_allow = fields.JSONField[list[dict[str, Any]]](
         default=list,
         description=(
             "List of skill spec dicts from saga YAML skills.allow "
@@ -222,11 +223,11 @@ class SagaStepInstance(models.Model):
         null=True,
         description="Catalog skill artifact IDs pinned at materialize (same order as skills.allow).",
     )
-    parameters_spec = fields.JSONField(
+    parameters_spec = fields.JSONField[dict[str, Any]](
         default=dict,
         description="Step ``with`` map: argument name → {from: JSONPath} or {value: literal}.",
     )
-    resolved_arguments = fields.JSONField(
+    resolved_arguments = fields.JSONField[dict[str, Any]](
         default=dict,
         description="Evaluated arguments passed to the worker after JSONPath resolution.",
     )
@@ -303,7 +304,7 @@ class SagaStepInstance(models.Model):
         null=True,
         description="Optional CEL schedule gate from saga manifest when.cel; evaluated before scheduling.",
     )
-    facts_extractors = fields.JSONField(
+    facts_extractors = fields.JSONField[list[dict[str, Any]]](
         default=list,
         description="Tool-facts extractor specs from saga manifest facts block (reason steps).",
     )
@@ -346,7 +347,7 @@ class SagaInstance(models.Model):
     )
     status = fields.CharEnumField(SagaStatus, default=SagaStatus.PENDING, max_length=50)
 
-    context = fields.JSONField(default=dict)
+    context = fields.JSONField[dict[str, Any]](default=dict)
     frozen_steps = fields.JSONField(
         null=True,
         description="Saga steps snapshot at start (delay-tail materialization source of truth).",

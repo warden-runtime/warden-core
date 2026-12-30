@@ -1,5 +1,6 @@
 """MCP source transports: headers, environment, connections, pagination."""
 
+import sys
 from contextlib import AsyncExitStack
 from unittest.mock import AsyncMock, MagicMock
 
@@ -166,6 +167,25 @@ async def test_connect_to_source_stdio_passes_cwd_and_env_to_StdioServerParamete
     assert params["cwd"] == "/app/workspace"
     assert params["env"]["WORKSPACE_CLIENT_ID"] == "test-id"
     terminate_spy.assert_awaited_once_with(mock_process)
+
+
+@pytest.mark.asyncio
+async def test_connect_to_source_starts_and_stops_a_real_stdio_server():
+    """No mocks: the transport uses private MCP SDK functions that can change under us."""
+    async with AsyncExitStack() as stack:
+        session = await connect_to_source(
+            {
+                "name": "mock",
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": ["-m", "workers.fixtures.mock_mcp_server"],
+                "env": {"PYTHONPATH": "."},
+            },
+            stack,
+        )
+        assert session is not None
+        result = await session.call_tool("echo", arguments={"message": "hello"})
+    assert [block.text for block in result.content if block.type == "text"] == ["echo: hello"]
 
 
 @pytest.mark.asyncio
