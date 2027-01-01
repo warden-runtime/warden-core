@@ -124,6 +124,14 @@ def _enforce_commit_force_gating(
         )
 
 
+def _enforce_sent_commit_gating(step: SagaStepInstance, *, allow_destructive: bool) -> None:
+    if step.step_kind == "commit" and step.call_sent_at is not None and not allow_destructive:
+        raise RecoveryConflictError(
+            "retry-step on a commit step that already sent its tool call requires "
+            "allow_destructive=true (risk of duplicate side effects)."
+        )
+
+
 async def _result_on_its_way(step: SagaStepInstance, *, conn: BaseDBAsyncClient) -> bool:
     """True when the worker reported a result that the engine has yet to ingest."""
     return (
@@ -539,6 +547,7 @@ async def _execute_step_retry(
             "worker_command_key": prior_key,
             "recovery_token": token,
         }
+    _enforce_sent_commit_gating(step, allow_destructive=allow_destructive)
     requeued = not finished and await _requeue_worker_outbox(
         namespace=namespace,
         idempotency_key=prior_key,
@@ -550,6 +559,7 @@ async def _execute_step_retry(
         step.error_code = None
         step.error_details = None
         step.pending_review_payload = None
+        step.call_sent_key = None  # the operator wants the call sent, again if need be
         clear_step_timing_fields(step)
         await save_fields(
             step,
@@ -559,6 +569,7 @@ async def _execute_step_retry(
                 "error_code",
                 "error_details",
                 "pending_review_payload",
+                "call_sent_key",
                 "execution_timing",
                 "pending_engine_timing",
                 "execution_usage",
@@ -713,8 +724,11 @@ async def _execute_compensation_retry(
     comp_step.error_code = None
     comp_step.error_details = None
     comp_step.end_time = None
+    comp_step.call_sent_key = None  # the operator wants the undo sent, again if need be
     await save_fields(
-        comp_step, conn=conn, fields=["status", "error_code", "error_details", "end_time"]
+        comp_step,
+        conn=conn,
+        fields=["status", "error_code", "error_details", "end_time", "call_sent_key"],
     )
     await _clear_compensation_ingest_dedup(trace_id, step_span_id, namespace=namespace, conn=conn)
     requeued = await _requeue_worker_outbox(
@@ -810,13 +824,48 @@ async def _undo_rows_exist(
     return await rows.using_db(conn).exists()
 
 
+async def _failed_undo(
+    saga: SagaInstance, forward: SagaStepInstance, *, conn: BaseDBAsyncClient
+) -> SagaStepInstance | None:
+    """The undo of ``forward`` whose failure ended the rollback, if that is what happened."""
+    if saga.status != SagaStatus.FAILED:
+        return None
+    return (
+        await SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            compensates_span_id=forward.span_id,
+            status=StepStatus.FAILED,
+        )
+        .using_db(conn)
+        .select_for_update()
+        .first()
+    )
+
+
+async def _settle_failed_undo(
+    undo: SagaStepInstance, *, force: bool, conn: BaseDBAsyncClient
+) -> None:
+    """Mark the undo ``SKIPPED``. Its error stays on the row, as the reason for it."""
+    try:
+        await _command_finished(undo, force=force, conn=conn)
+    except RecoveryClaimActiveError as exc:
+        raise RecoveryConflictError("A worker is still running this undo.") from exc
+    await _forget_finished_undo_command(undo, conn=conn)
+    undo.status = StepStatus.SKIPPED
+    await save_fields(undo, conn=conn, fields=["status"])
+
+
 async def _skip_undo(
-    saga: SagaInstance, step: SagaStepInstance, *, conn: BaseDBAsyncClient
+    saga: SagaInstance, step: SagaStepInstance, *, force: bool, conn: BaseDBAsyncClient
 ) -> None:
     """Record that an operator took care of ``step``, so the walk passes it over."""
+    if step.step_kind != "spawn_sagas" and (undo := await _failed_undo(saga, step, conn=conn)):
+        await _settle_failed_undo(undo, force=force, conn=conn)
+        return
     if saga.status != SagaStatus.AWAITING_RECOVERY:
         raise RecoveryConflictError(
-            f"Saga status is {saga.status}; expected AWAITING_RECOVERY for skip_undo."
+            f"Saga status is {saga.status}; skip_undo needs AWAITING_RECOVERY, or FAILED with a "
+            "failed undo of this step."
         )
     if step.compensates_span_id is not None:
         raise RecoveryConflictError("skip_undo applies to forward steps only.")
@@ -1024,7 +1073,7 @@ async def _execute_start_compensation(
     )
     recovery_kind = _SKIP_UNDO if skip_undo else _START_COMPENSATION
     if skip_undo:
-        await _skip_undo(saga, step, conn=conn)
+        await _skip_undo(saga, step, force=force, conn=conn)
         start_seq = await _last_forward_seq(saga, conn=conn)
     else:
         if saga.status == SagaStatus.AWAITING_RECOVERY:
@@ -1093,7 +1142,7 @@ async def enqueue_start_compensation(
     skip_undo: bool = False,
     reason: str | None = None,
 ) -> dict[str, str]:
-    """Start compensation from a hold at AWAITING_RECOVERY."""
+    """Start compensation from AWAITING_RECOVERY, or go on after a failed undo (``skip_undo``)."""
     token = recovery_token or uuid.uuid4().hex
 
     async def apply(conn: BaseDBAsyncClient) -> dict[str, str]:

@@ -46,7 +46,7 @@ Path segments `{trace_id}` and `{step_span_id}` identify the saga and step (see 
 By default, if an active worker process still holds a valid, **non-stale** claim on a step, the engine returns **202 Accepted** with `"status": "claim_active"`. This guardrail prevents accidentally double-delivering tasks while the original worker is still trying to finish. Wait for automatic reap or resend with `"force": true`.
 
 :::warning[Commit steps and `allow_destructive`]
-A **commit** step executes real MCP side effects. `"force": true` without `"allow_destructive": true` on a commit step returns **409**. Only set both when you accept the risk of the external action running twice.
+A **commit** step executes real MCP side effects. Without `"allow_destructive": true`, a commit step that already sent its tool call, or any commit step with `"force": true`, returns **409**. Only set it when you accept the risk of the external action running twice.
 :::
 
 Minimal retry (empty body):
@@ -118,7 +118,7 @@ For a saga at **`AWAITING_RECOVERY`**, `POST .../retry-forward` runs the failed 
 | Endpoint | Field | Meaning |
 |----------|-------|---------|
 | `retry-forward` | `allow_destructive` | Required if the step already sent a tool call (`call_sent_at` is set). |
-| `start-compensation` | `skip_undo` | Do not undo this step: you settled it by hand. The rollback goes on with the steps before it. |
+| `start-compensation` | `skip_undo` | Do not undo this step: you settled it by hand. The rollback goes on with the steps before it. Also works on a **`FAILED`** saga when the undo of this step failed. |
 
 `retry-forward` returns **409** once any step of the saga has been undone. When to use which: [Saga recovery (CLI)](../cli/saga-recovery.md#continue-a-held-saga).
 

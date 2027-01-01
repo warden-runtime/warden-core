@@ -258,6 +258,14 @@ class SagaStepInstance(models.Model):
             "call leaves and never cleared: null means that no tool was ever called."
         ),
     )
+    call_sent_key = fields.CharField(
+        max_length=128,
+        null=True,
+        description=(
+            "idempotency_key of the command that sent that call. A commit or undo call is not "
+            "sent again under the same key until an operator retries the step."
+        ),
+    )
     compensation_definition = fields.JSONField(
         null=True,
         description=(

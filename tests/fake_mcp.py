@@ -42,6 +42,7 @@ class FakeTool:
     is_error: bool = False
     result: mcp_types.CallToolResult | None = None  # instead of ``reply``
     description: str = "A fake tool."
+    annotations: mcp_types.ToolAnnotations | None = None
 
 
 @dataclass
@@ -54,7 +55,12 @@ class FakeMcpServer:
     async def _list_tools(self, _ctx: Any, _params: Any) -> mcp_types.ListToolsResult:
         return mcp_types.ListToolsResult(
             tools=[
-                mcp_types.Tool(name=t.name, description=t.description, input_schema=t.schema)
+                mcp_types.Tool(
+                    name=t.name,
+                    description=t.description,
+                    input_schema=t.schema,
+                    annotations=t.annotations,
+                )
                 for t in self.tools
             ]
         )

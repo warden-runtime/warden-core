@@ -38,6 +38,7 @@ from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
 from engine.api.saga_start import start_saga
 from engine.logic import process_saga_event
 from engine.recovery import enqueue_compensation_retry, enqueue_step_retry
+from engine.recovery_errors import RecoveryConflictError
 from workers.logic import handle_worker_command
 
 INTEGRATION_WORKER = "integration-worker"
@@ -318,7 +319,7 @@ def patch_successful_run_step(mocker, *, outputs: list[dict] | None = None) -> M
     call_n = {"n": 0}
 
     async def _run_step(**kwargs: Any) -> MagicMock:
-        await kwargs["context"]["claim"].permit_call()
+        await kwargs["context"]["claim"].permit_call(may_repeat=True)
         idx = min(call_n["n"], len(payloads) - 1)
         call_n["n"] += 1
         out = MagicMock()
@@ -1221,7 +1222,10 @@ async def test_retry_compensation_runs_a_failed_undo_until_it_works(
         undo = await SagaStepInstance.get(span_id=span_id)
         assert undo.status == StepStatus.FAILED
         assert (await SagaInstance.get(trace_id=trace_id)).status == SagaStatus.FAILED
+        # As if its call had left: the operator's retry must be allowed to send it again.
+        await SagaStepInstance.filter(span_id=span_id).update(call_sent_key=undo.idempotency_key)
         assert await _retry_undo(trace_id, span_id) == "scheduled"
+        assert (await SagaStepInstance.get(span_id=span_id)).call_sent_key is None
         await _run_worker()
         await _run_engine()
         assert undo_call.await_count == attempts
@@ -1276,3 +1280,28 @@ async def test_retry_step_after_a_reported_failure_uses_a_new_command(
     assert adapter.run_step.await_count == 2
     await _run_engine()
     assert (await SagaStepInstance.get(span_id=step0.span_id)).status == StepStatus.COMPLETED
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_retry_step_repeats_a_sent_commit_only_when_told_to(
+    compensating_two_step_saga_definition: None,
+) -> None:
+    trace_id, (step0, _) = await bootstrap_running_saga(
+        namespace="default",
+        name=INTEGRATION_COMP_SAGA_NAME,
+        version=INTEGRATION_COMP_SAGA_VERSION,
+    )
+    step = SagaStepInstance.filter(span_id=step0.span_id)
+    key = (await step.get()).idempotency_key
+    await step.update(step_kind="commit", call_sent_at=datetime.now(UTC), call_sent_key=key)
+    await OutboxEvent.filter(event_type="DO_STEP").update(status=OutboxStatus.FAILED)
+    retry = {"namespace": "default", "trace_id": trace_id, "step_span_id": step0.span_id}
+
+    with pytest.raises(RecoveryConflictError, match="allow_destructive"):
+        await enqueue_step_retry(**retry)
+    assert (await step.get()).call_sent_key == key
+
+    assert (await enqueue_step_retry(**retry, allow_destructive=True))["status"] == "requeued"
+    row = await step.get()
+    assert (row.idempotency_key, row.call_sent_key) == (key, None)

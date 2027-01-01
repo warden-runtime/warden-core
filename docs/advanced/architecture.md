@@ -184,7 +184,7 @@ Delivery is **at-least-once**. The same command may arrive more than once; three
 
 **Terminal notifications.** When a saga reaches `COMPLETED`, `FAILED`, or `COMPENSATED`, the engine writes a `SAGA_COMPLETED` / `SAGA_FAILED` / `SAGA_COMPENSATED` row to `engine-events` in the same transaction, so plugins and other outbox readers can observe the outcome (the `on_saga_transition` hook fires at the transition itself). The engine consumes these rows too, but the outcome they announce is already committed, so ingesting them is free: no `processed_ingest_events` entry, no saga row lock, no writes. Ingest never changes a saga on their account: a `SAGA_COMPLETED` row for a saga that is not `COMPLETED` did not come from the engine and is rejected (logged at ERROR, outbox row marked `FAILED`) — only the engine's own scheduling completes a saga.
 
-If a worker drops offline mid-step, claim reap may redeliver. Commit steps and MCP tools should tolerate retry at the application boundary — see [MCP and tools → Designing for at-least-once delivery](../guides/manifests/mcp-and-tools.md#designing-for-at-least-once-delivery).
+If a worker drops offline mid-step, claim reap may redeliver. A reason step then starts over; a commit or undo call that already left is not sent again unless its tool says that is safe — see [MCP and tools → Designing for at-least-once delivery](../guides/manifests/mcp-and-tools.md#designing-for-at-least-once-delivery).
 
 ## What's next
 

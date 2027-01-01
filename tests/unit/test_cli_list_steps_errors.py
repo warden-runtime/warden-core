@@ -136,3 +136,12 @@ def test_list_steps_drops_the_notice_once_the_undo_is_settled(monkeypatch):
     assert result.exit_code == 0
     assert "COMPLETED*" not in result.stdout
     assert "undo not sent" not in result.stdout
+
+
+def test_list_steps_errors_offers_both_ways_on_after_a_failed_undo(monkeypatch):
+    items = _failed_step_items()
+    items["items"][0] |= {"step_span_id": "2" * 16, "compensates_span_id": "1" * 16}
+    monkeypatch.setattr("cli._fetch_engine_get_json", lambda path, *, params=None: items)
+    result = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"])
+    assert f"start-compensation {_TRACE} {'1' * 16} --skip-undo" in result.stdout
+    assert f"retry-compensation {_TRACE} {'2' * 16}" in result.stdout

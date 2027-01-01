@@ -132,7 +132,8 @@ def register(mcp: FastMCP) -> None:
         """Start compensation from AWAITING_RECOVERY (POST .../start-compensation).
 
         ``skip_undo``: do not undo this step because an operator has taken care of it; the
-        rollback goes on with the steps before it.
+        rollback goes on with the steps before it. Also works on a FAILED saga whose rollback
+        ended because the undo of this step failed.
         """
         if err := validate_trace_id(trace_id):
             return err

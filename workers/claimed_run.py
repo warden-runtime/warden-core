@@ -13,6 +13,7 @@ from common.config import get_settings
 from common.error_codes import ErrorCode
 from common.messaging.protocols import DeliveryLostError
 from common.processed_command_claim import (
+    call_already_sent,
     claim_still_owned,
     record_call_sent,
     release_unfinished_claim,
@@ -63,20 +64,34 @@ class HeldClaim:
             idempotency_key=self.idempotency_key, claim_token=self.claim_token
         )
 
-    async def permit_call(self) -> None:
+    async def permit_call(self, *, may_repeat: bool) -> None:
         """Return only if a tool call may be sent, with that recorded on the step.
 
-        Otherwise it signals why and waits: ``run_while_claimed`` cancels the caller.
+        If the step is closed or the claim is gone, it signals that and waits:
+        ``run_while_claimed`` cancels the caller.
+
+        Raises:
+            ExecutionStepError: The call must not be repeated, and a worker that had this
+                command before may have sent it already (``CALL_OUTCOME_UNKNOWN``).
         """
         if await record_call_sent(
             step_span_id=self.step_span_id,
             idempotency_key=self.idempotency_key,
             claim_token=self.claim_token,
+            may_repeat=may_repeat,
         ):
             return
         if await claim_still_owned(
             idempotency_key=self.idempotency_key, claim_token=self.claim_token
         ):
+            if not may_repeat and await call_already_sent(
+                step_span_id=self.step_span_id, idempotency_key=self.idempotency_key
+            ):
+                raise ExecutionStepError(
+                    "The tool may have run, and was not called again: the worker that sent this "
+                    "call stopped before it reported the result.",
+                    code=ErrorCode.CALL_OUTCOME_UNKNOWN,
+                )
             self.step_closed.set()
         self.lost.set()
         await asyncio.Event().wait()

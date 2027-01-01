@@ -59,7 +59,7 @@ Use this table during incidents — do not conflate path suffixes or step status
 | Forward recovery | `POST .../retry-step` | `warden saga retry-step` | `IN_PROGRESS` (stuck) | `RUNNING` | Worker/claim/outbox stall after automatic reap window; JSON body `{"force": true}` if a non-stale claim still blocks redelivery |
 | Compensation recovery | `POST .../retry-compensation` | `warden saga retry-compensation` | failed/stuck comp | `COMPENSATING` | Undo step failed or stalled |
 | Post-failure retry | `POST .../retry-forward` | `warden saga retry-forward` | `FAILED` | `AWAITING_RECOVERY` | Re-run the failed forward step after `on_failure: await_operator`; needs `allow_destructive` if the step already sent a tool call |
-| Post-failure compensate | `POST .../start-compensation` | `warden saga start-compensation` | `FAILED` | `AWAITING_RECOVERY` | Begin LIFO undo from the held failure instead of retrying forward. `skip_undo` passes over a step you settled by hand |
+| Post-failure compensate | `POST .../start-compensation` | `warden saga start-compensation` | `FAILED` | `AWAITING_RECOVERY` | Begin LIFO undo from the held failure instead of retrying forward. `skip_undo` passes over a step you settled by hand, also on a `FAILED` saga whose undo of that step failed |
 
 `{trace_id}` and `{step_span_id}` are literal path segments — substitute ids from saga start and step list responses (`trace_id` is 32 lowercase hex chars; `step_span_id` is 16). Example forward recovery:
 
