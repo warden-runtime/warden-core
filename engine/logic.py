@@ -112,7 +112,7 @@ from engine.execution_usage import (
 )
 from engine.saga_rows import lock_saga, set_saga_step_entry
 from engine.step_writes import flush_staged, save_fields, save_many, stage_fields
-from engine.utils import resolve_parameters_spec
+from engine.utils import resolve_parameters_spec, resolve_undo_arguments
 
 if TYPE_CHECKING:
     from common.resource_specs import ResourceSpec
@@ -3184,8 +3184,7 @@ async def _schedule_compensation_for_forward(
         undo_span_id=new_span,
         idempotency_key=cmd_idempotency_key,
     )
-    missing: dict[str, str] = {}
-    resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx, missing_from=missing)
+    resolved_comp_input, missing = resolve_undo_arguments(comp_def, resolve_ctx)
     if missing:
         await _hold_for_missing_undo_values(
             saga, forward, missing, db_conn=db_conn, trace_context=trace_context

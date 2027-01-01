@@ -21,7 +21,11 @@ from common.plugins.noop import NoOpEngineLifecycleHooks
 from common.processed_command_claim import record_call_sent
 from common.topics import TOPIC_WORKER_COMMANDS
 from engine.logic import process_saga_event
-from engine.recovery import enqueue_retry_forward, enqueue_start_compensation
+from engine.recovery import (
+    _build_compensation_command_for_step,
+    enqueue_retry_forward,
+    enqueue_start_compensation,
+)
 from engine.recovery_errors import RecoveryConflictError
 from tests.factories import TEST_COMPENSATION_DEF, create_saga_with_steps
 from tests.unit.test_compensation_skip import (
@@ -434,8 +438,30 @@ async def test_operator_skips_one_undo_and_the_walk_goes_on():
     assert saga.status == SagaStatus.COMPENSATED
 
 
-async def test_a_completed_step_further_back_can_be_skipped_too():
-    """The walk can stop at any step, not only at the one that failed."""
+async def test_an_optional_undo_value_is_left_out_also_on_retry():
+    saga, steps = await _saga(_done(1), compensated={0}, sent={0})
+    steps[0].compensation_definition = {
+        **TEST_COMPENSATION_DEF,
+        "with": {"note": {"from": "$.input.note"}},
+        "inputs": {"note": {"required": False}},
+    }
+    await steps[0].save(update_fields=["compensation_definition"])
+    await process_saga_event(_failed(saga, steps[1]))
+
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATING
+    [undo] = await _undo_rows(saga)
+    assert undo.resolved_arguments == {}
+    assert (await _undo_command(saga, undo))["original_input"] == {}
+
+    await steps[0].refresh_from_db()
+    retried = await _build_compensation_command_for_step(
+        saga=saga, comp_step=undo, forward=steps[0]
+    )
+    assert retried.original_input == {}
+
+
+async def _held_at_a_completed_step():
     saga, steps = await _saga(_done(2), compensated={0, 1}, sent={0, 1})
     steps[1].compensation_definition = {
         **TEST_COMPENSATION_DEF,
@@ -445,6 +471,25 @@ async def test_a_completed_step_further_back_can_be_skipped_too():
     await process_saga_event(_failed(saga, steps[2]))
     await saga.refresh_from_db()
     assert saga.status == SagaStatus.AWAITING_RECOVERY
+    return saga, steps
+
+
+async def test_going_forward_again_clears_the_held_undo():
+    saga, steps = await _held_at_a_completed_step()
+    await steps[1].refresh_from_db()
+    assert "undo_values_missing" in steps[1].error_details
+
+    await enqueue_retry_forward(
+        namespace=saga.namespace, trace_id=saga.trace_id, step_span_id=steps[2].span_id
+    )
+    await steps[1].refresh_from_db()
+    assert steps[1].error_details is None
+    assert steps[1].status == StepStatus.COMPLETED
+
+
+async def test_a_completed_step_further_back_can_be_skipped_too():
+    """The walk can stop at any step, not only at the one that failed."""
+    saga, steps = await _held_at_a_completed_step()
     ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
 
     with pytest.raises(RecoveryConflictError, match="no undo left"):  # it never sent a call

@@ -133,6 +133,22 @@ def resolve_parameters_spec(
     return resolved
 
 
+def resolve_undo_arguments(
+    undo_spec: dict[str, Any], context: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Resolve an undo's ``with`` values; also return the required ones that do not exist.
+
+    An optional input without a value is left out of the arguments, never sent as null.
+    """
+    missing: dict[str, str] = {}
+    arguments = resolve_parameters_spec(undo_spec.get("with") or {}, context, missing_from=missing)
+    inputs = undo_spec.get("inputs") or {}
+    required = {
+        key: path for key, path in missing.items() if (inputs.get(key) or {}).get("required", True)
+    }
+    return {key: value for key, value in arguments.items() if key not in missing}, required
+
+
 def validate_reason_step_prompt_at_rest(
     *,
     prompts_root: str | None,

@@ -432,24 +432,38 @@ def _print_saga_instance_rows(items: list[dict[str, Any]]) -> None:
         )
 
 
-def _step_status_for_display(status: str) -> str:
-    return f"{status}*" if status == "FAILED" else status
+def _steps_with_held_undo(items: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Steps whose undo stopped the rollback: span id to the values it lacks (input: path)."""
+    settled = {it.get("compensates_span_id") for it in items}
+    held: dict[str, dict[str, str]] = {}
+    for it in items:
+        missing = (it.get("error_details") or {}).get("undo_values_missing")
+        if missing and it.get("step_span_id") not in settled:
+            held[str(it.get("step_span_id"))] = missing
+    return held
 
 
-def _print_saga_step_error_briefs(items: list[dict[str, Any]]) -> None:
-    failed = [it for it in items if it.get("status") == "FAILED"]
-    if not failed:
-        return
-    for it in sorted(failed, key=lambda row: row.get("forward_seq", row.get("order_index", 0))):
-        step_id = str(it.get("step_id", ""))
-        seq = it.get("forward_seq", it.get("order_index", ""))
-        brief = format_step_error_brief(it.get("error_code"), it.get("error_details"))
-        print(f"  {step_id} (seq {seq}): {brief}")
+def _print_saga_step_error_briefs(
+    items: list[dict[str, Any]], held: dict[str, dict[str, str]], *, trace_id: str | None
+) -> None:
+    for it in sorted(items, key=lambda row: row.get("forward_seq", row.get("order_index", 0))):
+        label = f"{it.get('step_id', '')} (seq {it.get('forward_seq', it.get('order_index', ''))})"
+        if it.get("status") == "FAILED":
+            brief = format_step_error_brief(it.get("error_code"), it.get("error_details"))
+            print(f"  {label}: {brief}")
+        span_id = str(it.get("step_span_id"))
+        if span_id in held:
+            values = ", ".join(f"{key} ({path})" for key, path in held[span_id].items())
+            print(f"  {label}: undo not sent, missing {values}")
+            print("    Undo this step by hand, then continue the rollback:")
+            print(
+                f"    warden saga start-compensation {trace_id or '<trace_id>'} {span_id} --skip-undo"
+            )
 
 
 def _print_saga_step_error_footer(*, trace_id: str | None = None) -> None:
     trace_hint = f" --trace-id {trace_id}" if trace_id else " --trace-id <id>"
-    print("* Failed step(s) have error details. Run:")
+    print("* Step(s) with error details. Run:")
     print(f"  warden list steps{trace_hint} --errors")
     print("  warden show step <trace_id> --step-id <step_id>")
 
@@ -471,9 +485,13 @@ def _print_saga_step_list(
         f"{'seq':<5} {'order':<6} {'step_id':<18} {'status':<16} {'kind':<8} "
         f"{'loop':<16} {'iter':<5} {'step_span_id':<18} {'worker':<18} {'compensates'}"
     )
+    held = _steps_with_held_undo(items)
+    flagged = {
+        str(it.get("step_span_id")) for it in items if it.get("status") == "FAILED"
+    } | held.keys()
     for it in items:
-        status = str(it.get("status", ""))
-        display_status = _step_status_for_display(status)
+        marker = "*" if str(it.get("step_span_id")) in flagged else ""
+        display_status = f"{it.get('status', '')}{marker}"
         iteration = it.get("iteration")
         iter_col = "" if iteration is None else str(iteration)
         print(
@@ -485,8 +503,8 @@ def _print_saga_step_list(
             f"{it.get('compensates_span_id') or ''}"
         )
     if show_errors:
-        _print_saga_step_error_briefs(items)
-    elif any(it.get("status") == "FAILED" for it in items):
+        _print_saga_step_error_briefs(items, held, trace_id=trace_id)
+    elif flagged:
         _print_saga_step_error_footer(trace_id=trace_id)
 
 

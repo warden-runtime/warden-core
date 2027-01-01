@@ -38,7 +38,7 @@ from common.processed_command_reap import (
 )
 from common.schemas.engine_events import AuditEngineEventType
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
-from common.utils import status_value
+from common.utils import coerce_dict, status_value
 from common.worker_ref import resolve_worker_from_compensation
 from pydantic import ValidationError
 
@@ -64,7 +64,7 @@ from engine.recovery_idempotency import with_operator_recovery_idempotency
 from engine.saga_rows import lock_saga
 from engine.step_writes import flush_staged, save_fields
 from engine.undo_rows import create_engine_undo_row
-from engine.utils import resolve_parameters_spec
+from engine.utils import resolve_undo_arguments
 
 logger = logging.getLogger(__name__)
 
@@ -372,14 +372,14 @@ async def _build_compensation_command_for_step(
         comp_def = undo_spec_from_forward(forward)
     else:
         comp_def = undo_spec_from_forward(forward)
-        with_spec = comp_def.get("with") or {}
         resolve_ctx = compensation_parameter_context(
             saga,
             forward,
             undo_span_id=comp_step.span_id,
             idempotency_key=comp_step.idempotency_key,
         )
-        resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx)
+        # Nothing required can be missing: the undo would not have been scheduled.
+        resolved_comp_input, _ = resolve_undo_arguments(comp_def, resolve_ctx)
     comp_worker, comp_worker_version = resolve_worker_from_compensation(
         comp_def,
         forward_worker=forward.worker,
@@ -845,6 +845,20 @@ async def _last_forward_seq(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> i
     return int(cast("int", last))
 
 
+async def _clear_held_undo(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> None:
+    """The saga moves forward again, so no undo is waiting for an operator any more."""
+    rows = (
+        await SagaStepInstance.filter(saga_trace_id=saga.trace_id, error_details__isnull=False)
+        .using_db(conn)
+        .all()
+    )
+    for row in rows:
+        details = coerce_dict(row.error_details)
+        if details.pop("undo_values_missing", None) is not None:
+            row.error_details = details or None
+            await save_fields(row, conn=conn, fields=["error_details"])
+
+
 async def _execute_retry_forward(
     conn: BaseDBAsyncClient,
     *,
@@ -888,6 +902,7 @@ async def _execute_retry_forward(
             "recovery_token": token,
         }
     step_from_status = step.status
+    await _clear_held_undo(saga, conn=conn)
     await _reset_step_for_worker_retry(saga, step, saga.trace_id, db_conn=conn)
     prior_saga_status = saga.status
     saga.status = SagaStatus.RUNNING

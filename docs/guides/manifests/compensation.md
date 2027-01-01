@@ -120,7 +120,9 @@ Right before Warden figures out the arguments for your cleanup step, it injects 
 
 ### When a value is missing
 
-A failed step has no output, so an undo that reads `$.steps.<id>.output` of its own step has nothing to work with. Warden does not guess: it sends no undo, holds the saga at `AWAITING_RECOVERY`, and lists the missing values under `undo_values_missing` in the step's `error_details`. Settle that step by hand, then continue the rollback without it:
+A failed step has no output, so an undo that reads `$.steps.<id>.output` of its own step has nothing to work with. Warden does not guess: it sends no undo, holds the saga at `AWAITING_RECOVERY`, and lists the missing values under `undo_values_missing` in the step's `error_details`. Only inputs the undo step requires count: an input declared with `required: false` is left out of the call when it has no value.
+
+`warden list steps --trace-id TRACE_ID --errors` names the step. Settle it by hand, then continue the rollback without it:
 
 ```bash
 warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo

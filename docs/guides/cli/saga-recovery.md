@@ -98,7 +98,7 @@ A saga at **`AWAITING_RECOVERY`** waits for your decision. It gets there when a 
 | `warden saga start-compensation TRACE_ID STEP_SPAN_ID` | Roll back, starting with the failed step. |
 | `warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo` | Roll back, but leave this step alone because you settled it by hand. Its undo is recorded as `SKIPPED`. |
 
-Find the step that stopped a rollback with `warden list steps --trace-id TRACE_ID --json`: its `error_details` has `undo_values_missing`, and `call_sent_at` says when it last sent a call.
+Find the step that stopped a rollback with `warden list steps --trace-id TRACE_ID --errors`. With `--json`, its `error_details` has `undo_values_missing`, and `call_sent_at` says when it last sent a call.
 
 ## Not the same as HITL retry
 

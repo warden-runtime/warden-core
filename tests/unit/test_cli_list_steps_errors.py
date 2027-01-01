@@ -93,3 +93,46 @@ def test_list_steps_errors_rejects_json():
     )
     assert result.exit_code == 1
     assert "--errors" in result.stderr
+
+
+def _held_rollback(*, settled: bool) -> dict:
+    base = {"loop_id": None, "iteration": None, "step_kind": "reason", "worker": "w"}
+    greet = {
+        **base,
+        "forward_seq": 0,
+        "step_id": "greet",
+        "status": "COMPLETED",
+        "step_span_id": "1" * 16,
+        "compensates_span_id": None,
+        "error_details": {"undo_values_missing": {"id": "$.steps.greet.output.data.id"}},
+    }
+    undo = {
+        **greet,
+        "status": "SKIPPED",
+        "step_span_id": "2" * 16,
+        "compensates_span_id": "1" * 16,
+        "error_details": None,
+    }
+    return {"items": [greet, undo] if settled else [greet]}
+
+
+def test_list_steps_names_the_step_that_stopped_a_rollback(monkeypatch):
+    monkeypatch.setattr(
+        "cli._fetch_engine_get_json", lambda path, *, params=None: _held_rollback(settled=False)
+    )
+    listed = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE])
+    assert "COMPLETED*" in listed.stdout
+    assert "--errors" in listed.stdout
+    errors = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"])
+    assert "undo not sent, missing id ($.steps.greet.output.data.id)" in errors.stdout
+    assert f"start-compensation {_TRACE} {'1' * 16} --skip-undo" in errors.stdout
+
+
+def test_list_steps_drops_the_notice_once_the_undo_is_settled(monkeypatch):
+    monkeypatch.setattr(
+        "cli._fetch_engine_get_json", lambda path, *, params=None: _held_rollback(settled=True)
+    )
+    result = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"])
+    assert result.exit_code == 0
+    assert "COMPLETED*" not in result.stdout
+    assert "undo not sent" not in result.stdout
