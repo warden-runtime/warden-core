@@ -88,6 +88,18 @@ warden saga retry-compensation TRACE_ID COMPENSATION_STEP_SPAN_ID
 
 For LIFO unwind behavior and failure modes, see the [Compensation guide](../manifests/compensation.md).
 
+## Continue a held saga
+
+A saga at **`AWAITING_RECOVERY`** waits for your decision. It gets there when a step with `on_failure: await_operator` fails, or when an [undo lacks a value](../manifests/compensation.md#when-a-value-is-missing).
+
+| Command | Effect |
+|---------|--------|
+| `warden saga retry-forward TRACE_ID STEP_SPAN_ID` | Run the failed step again. Needs `--allow-destructive` if the step already sent a tool call, and is refused once any step has been undone. |
+| `warden saga start-compensation TRACE_ID STEP_SPAN_ID` | Roll back, starting with the failed step. |
+| `warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo` | Roll back, but leave this step alone because you settled it by hand. Its undo is recorded as `SKIPPED`. |
+
+Find the step that stopped a rollback with `warden list steps --trace-id TRACE_ID --json`: its `error_details` has `undo_values_missing`, and `call_sent_at` says when it last sent a call.
+
 ## Not the same as HITL retry
 
 See the full [operator retry matrix](overview.md#operator-retry-matrix) — this page covers forward and compensation recovery only.

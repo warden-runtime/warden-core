@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from common.agent_adapter import ExecutionStepError
+from common.error_codes import ErrorCode
 from workers.tool_refusal import ToolCallRefused
 
 if TYPE_CHECKING:
@@ -40,8 +41,8 @@ class ResourceAllowlist:
         if len(matches) > 1:
             raise ExecutionStepError(
                 f"Resource URI {uri!r} matches multiple allowlist templates: {matches}",
+                code=ErrorCode.RESOURCE_URI_AMBIGUOUS,
                 error_details={
-                    "code": "RESOURCE_URI_AMBIGUOUS",
                     "resource_uri": uri,
                     "matched_templates": matches,
                 },
@@ -53,8 +54,8 @@ class ResourceAllowlist:
         if matched is None:
             raise ToolCallRefused(
                 f"Resource URI {uri!r} is not in the step allowlist.",
+                code=ErrorCode.RESOURCE_NOT_ALLOWED,
                 error_details={
-                    "code": "RESOURCE_NOT_ALLOWED",
                     "resource_uri": uri,
                     "allowed_templates": self.templates,
                 },
@@ -99,7 +100,8 @@ def _normalized_uri_path(uri: str) -> str:
     if _CONTROL_CHAR_RE.search(path):
         raise ToolCallRefused(
             "Resource URI path contains control characters.",
-            error_details={"code": "RESOURCE_URI_CONTROL_CHARS", "resource_uri": uri},
+            code=ErrorCode.RESOURCE_URI_CONTROL_CHARS,
+            error_details={"resource_uri": uri},
         )
     path = re.sub(r"/{2,}", "/", path)
     segments: list[str] = []
@@ -109,7 +111,8 @@ def _normalized_uri_path(uri: str) -> str:
         if segment == "..":
             raise ToolCallRefused(
                 "Resource URI path traversal detected.",
-                error_details={"code": "RESOURCE_URI_TRAVERSAL", "resource_uri": uri},
+                code=ErrorCode.RESOURCE_URI_TRAVERSAL,
+                error_details={"resource_uri": uri},
             )
         segments.append(segment)
     normalized_path = "/" + "/".join(segments)
@@ -128,8 +131,8 @@ def _validate_bound_variables(
         if name not in saga_vars:
             raise ExecutionStepError(
                 f"Resource URI variable {name!r} missing from saga vars.",
+                code=ErrorCode.RESOURCE_URI_VAR_MISSING,
                 error_details={
-                    "code": "RESOURCE_URI_VAR_MISSING",
                     "resource_uri": runtime_uri,
                     "template_uri": template_uri,
                     "variable": name,
@@ -139,8 +142,8 @@ def _validate_bound_variables(
         if bound_value != expected:
             raise ToolCallRefused(
                 f"Resource URI variable {name!r} mismatch.",
+                code=ErrorCode.RESOURCE_URI_VAR_MISMATCH,
                 error_details={
-                    "code": "RESOURCE_URI_VAR_MISMATCH",
                     "resource_uri": runtime_uri,
                     "template_uri": template_uri,
                     "variable": name,
@@ -161,8 +164,8 @@ def validate_and_bind_resource_uri(
     if _contains_traversal_tokens(runtime_uri):
         raise ToolCallRefused(
             "Resource URI traversal/smuggling token detected.",
+            code=ErrorCode.RESOURCE_URI_TRAVERSAL,
             error_details={
-                "code": "RESOURCE_URI_TRAVERSAL",
                 "resource_uri": runtime_uri,
                 "template_uri": template_uri,
             },
@@ -182,8 +185,8 @@ def validate_and_bind_resource_uri(
     if match is None:
         raise ToolCallRefused(
             "Resource URI does not satisfy allowlist template variables.",
+            code=ErrorCode.RESOURCE_URI_TEMPLATE_BINDING_FAILED,
             error_details={
-                "code": "RESOURCE_URI_TEMPLATE_BINDING_FAILED",
                 "resource_uri": runtime_uri,
                 "template_uri": template_uri,
             },
@@ -211,7 +214,8 @@ def compile_resource_allowlist(
         if not uri:
             raise ExecutionStepError(
                 f"resource_specs[{index}] requires a non-empty uri",
-                error_details={"code": "RESOURCE_SPEC_INVALID", "index": index},
+                code=ErrorCode.RESOURCE_SPEC_INVALID,
+                error_details={"index": index},
             )
         patterns.append(_compile_uri_pattern(uri))
     return ResourceAllowlist(patterns=tuple(patterns))

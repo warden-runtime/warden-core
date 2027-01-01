@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from common.error_codes import ErrorCode
+
 CatalogKind = Literal["saga", "step", "worker"]
 
 
 class CatalogError(Exception):
     """Base catalog identity error with a stable machine-readable code."""
 
-    code: str = "CATALOG_ERROR"
+    code: ErrorCode = ErrorCode.CATALOG_ERROR
 
     def __init__(
         self,
@@ -43,7 +45,7 @@ class CatalogError(Exception):
 class CatalogDefinitionNotFoundError(CatalogError):
     """Definition pin does not exist (HTTP 404)."""
 
-    code = "CATALOG_DEFINITION_NOT_FOUND"
+    code = ErrorCode.CATALOG_DEFINITION_NOT_FOUND
 
     def __init__(
         self,
@@ -70,7 +72,7 @@ class CatalogDefinitionNotFoundError(CatalogError):
 class InactiveCatalogDefinitionError(CatalogError):
     """Definition exists but is soft-disabled (HTTP 409)."""
 
-    code = "INACTIVE_CATALOG_DEFINITION"
+    code = ErrorCode.INACTIVE_CATALOG_DEFINITION
 
     def __init__(
         self,

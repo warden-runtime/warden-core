@@ -8,13 +8,17 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from common.command_specs import slim_tool_specs
-from common.compensation import compensation_tool_resource_specs, undo_spec_from_forward
+from common.compensation import (
+    compensation_tool_resource_specs,
+    forward_needs_undo,
+    undo_spec_from_forward,
+)
 from common.compensation_context import (
     compensation_parameter_context,
-    is_dirty_forward_step,
+    failure_summary,
     worker_snapshot_for_compensation,
 )
-from common.contracts import CommandType, DoCompensationCommand, EventType, StepFailedEvent
+from common.contracts import CommandType, DoCompensationCommand, EventType
 from common.models import (
     OutboxEvent,
     OutboxStatus,
@@ -45,8 +49,9 @@ if TYPE_CHECKING:
 from engine.execution_timing import clear_step_timing_fields
 from engine.logic import (
     _clear_worker_result_ingest_dedup,
-    _fail_saga_no_compensation_window,
     _reset_step_for_worker_retry,
+    fail_saga_at_first_step,
+    nothing_to_unwind,
     trigger_compensation,
     trigger_step,
 )
@@ -58,6 +63,7 @@ from engine.recovery_errors import (
 from engine.recovery_idempotency import with_operator_recovery_idempotency
 from engine.saga_rows import lock_saga
 from engine.step_writes import flush_staged, save_fields
+from engine.undo_rows import create_engine_undo_row
 from engine.utils import resolve_parameters_spec
 
 logger = logging.getLogger(__name__)
@@ -391,7 +397,7 @@ async def _build_compensation_command_for_step(
         idempotency_key=comp_step.idempotency_key,
         forward_step_span_id=forward.span_id,
         original_input=resolved_comp_input,
-        failure_reason=forward.error_details,
+        failure_reason=failure_summary(forward),
         tool_specs=slim_tool_specs(comp_tool_specs),
         resource_specs=cast("list[ResourceSpec]", comp_resource_specs),
         worker_snapshot=worker_snapshot_for_compensation(comp_worker_version),
@@ -541,6 +547,7 @@ async def _execute_step_retry(
     )
     if requeued:
         step.output_payload = None
+        step.error_code = None
         step.error_details = None
         step.pending_review_payload = None
         clear_step_timing_fields(step)
@@ -549,6 +556,7 @@ async def _execute_step_retry(
             conn=conn,
             fields=[
                 "output_payload",
+                "error_code",
                 "error_details",
                 "pending_review_payload",
                 "execution_timing",
@@ -702,9 +710,12 @@ async def _execute_compensation_retry(
         saga.status = SagaStatus.COMPENSATING
         await save_fields(saga, conn=conn, fields=["status"])
     comp_step.status = StepStatus.COMPENSATING
+    comp_step.error_code = None
     comp_step.error_details = None
     comp_step.end_time = None
-    await save_fields(comp_step, conn=conn, fields=["status", "error_details", "end_time"])
+    await save_fields(
+        comp_step, conn=conn, fields=["status", "error_code", "error_details", "end_time"]
+    )
     await _clear_compensation_ingest_dedup(trace_id, step_span_id, namespace=namespace, conn=conn)
     requeued = await _requeue_worker_outbox(
         namespace=namespace,
@@ -783,10 +794,55 @@ def _assert_awaiting_recovery_forward(
         )
     if step.compensates_span_id is not None:
         raise RecoveryConflictError(f"{recovery_kind} applies to forward steps only.")
-    if step.status not in (StepStatus.FAILED, StepStatus.TIMED_OUT):
+    if step.status != StepStatus.FAILED:
         raise RecoveryConflictError(
-            f"Step status is {step.status}; expected FAILED or TIMED_OUT for {recovery_kind}."
+            f"Step status is {step.status}; expected FAILED for {recovery_kind}."
         )
+
+
+async def _undo_rows_exist(
+    saga: SagaInstance, *, conn: BaseDBAsyncClient, forward: SagaStepInstance | None = None
+) -> bool:
+    """Whether the rollback has dealt with ``forward``, or with any step when that is None."""
+    rows = SagaStepInstance.filter(saga_trace_id=saga.trace_id, compensates_span_id__isnull=False)
+    if forward is not None:
+        rows = rows.filter(compensates_span_id=forward.span_id)
+    return await rows.using_db(conn).exists()
+
+
+async def _skip_undo(
+    saga: SagaInstance, step: SagaStepInstance, *, conn: BaseDBAsyncClient
+) -> None:
+    """Record that an operator took care of ``step``, so the walk passes it over."""
+    if saga.status != SagaStatus.AWAITING_RECOVERY:
+        raise RecoveryConflictError(
+            f"Saga status is {saga.status}; expected AWAITING_RECOVERY for skip_undo."
+        )
+    if step.compensates_span_id is not None:
+        raise RecoveryConflictError("skip_undo applies to forward steps only.")
+    if step.step_kind == "spawn_sagas":
+        raise RecoveryConflictError("skip_undo does not apply to spawn_sagas.")
+    if not forward_needs_undo(step) or await _undo_rows_exist(saga, conn=conn, forward=step):
+        raise RecoveryConflictError("This step has no undo left to skip.")
+    await create_engine_undo_row(
+        saga,
+        step,
+        status=StepStatus.SKIPPED,
+        idempotency_key=f"{step.idempotency_key}:undo-skipped",
+        output=None,
+        db_conn=conn,
+    )
+
+
+async def _last_forward_seq(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> int:
+    last = (
+        await SagaStepInstance.filter(saga_trace_id=saga.trace_id, compensates_span_id__isnull=True)
+        .using_db(conn)
+        .order_by("-forward_seq")
+        .first()
+        .values_list("forward_seq", flat=True)
+    )
+    return int(cast("int", last))
 
 
 async def _execute_retry_forward(
@@ -807,9 +863,13 @@ async def _execute_retry_forward(
         conn=conn,
     )
     _assert_awaiting_recovery_forward(saga, step, recovery_kind="retry-forward")
-    if is_dirty_forward_step(step) and not allow_destructive:
+    if await _undo_rows_exist(saga, conn=conn):
         raise RecoveryConflictError(
-            "retry-forward on a dirty failure (timeout/SYSTEM_CRASH/RESULT_NOT_SAVED) requires "
+            "retry-forward is no longer possible: earlier steps of this saga have been undone."
+        )
+    if step.call_sent_at is not None and not allow_destructive:
+        raise RecoveryConflictError(
+            "retry-forward on a step that already sent a tool call requires "
             "allow_destructive=true (risk of duplicate side effects)."
         )
     _enforce_commit_force_gating(
@@ -907,6 +967,10 @@ async def enqueue_retry_forward(
     )
 
 
+_START_COMPENSATION = "start-compensation"
+_SKIP_UNDO = "skip-undo"
+
+
 async def _execute_start_compensation(
     conn: BaseDBAsyncClient,
     *,
@@ -915,6 +979,7 @@ async def _execute_start_compensation(
     step_span_id: str,
     token: str,
     force: bool,
+    skip_undo: bool,
     reason: str | None,
 ) -> dict[str, str]:
     saga, step = await _load_saga_step_locked(
@@ -923,32 +988,20 @@ async def _execute_start_compensation(
         step_span_id=step_span_id,
         conn=conn,
     )
-    _assert_awaiting_recovery_forward(saga, step, recovery_kind="start-compensation")
+    recovery_kind = _SKIP_UNDO if skip_undo else _START_COMPENSATION
+    if skip_undo:
+        await _skip_undo(saga, step, conn=conn)
+        start_seq = await _last_forward_seq(saga, conn=conn)
+    else:
+        _assert_awaiting_recovery_forward(saga, step, recovery_kind=recovery_kind)
+        start_seq = step.forward_seq
 
-    start_compensation_seq = (
-        step.forward_seq if is_dirty_forward_step(step) else step.forward_seq - 1
-    )
-    if start_compensation_seq < 0:
-        raw_payload = step.error_details if isinstance(step.error_details, dict) else {}
-        synthetic = StepFailedEvent(
-            saga_trace_id=saga.trace_id,
-            namespace=saga.namespace,
-            event_type=EventType.STEP_FAILED.value,
-            step_span_id=step.span_id,
-            error_details=raw_payload,
-        )
-        await _fail_saga_no_compensation_window(
-            saga,
-            step,
-            synthetic,
-            conn,
-            trace_ctx={},
-            raw_payload=raw_payload,
-        )
+    if not skip_undo and nothing_to_unwind(step):
+        await fail_saga_at_first_step(saga, step, conn, trace_ctx={})
         await get_registry().engine.on_operator_recovery_requested(
             saga=saga,
             step=step,
-            recovery_kind="start-compensation",
+            recovery_kind=recovery_kind,
             conn=conn,
             force=force,
             recovery_token=token,
@@ -974,13 +1027,13 @@ async def _execute_start_compensation(
     )
     await trigger_compensation(
         saga,
-        forward_seq=start_compensation_seq,
+        forward_seq=start_seq,
         db_conn=conn,
     )
     await get_registry().engine.on_operator_recovery_requested(
         saga=saga,
         step=step,
-        recovery_kind="start-compensation",
+        recovery_kind=recovery_kind,
         conn=conn,
         force=force,
         recovery_token=token,
@@ -1001,6 +1054,7 @@ async def enqueue_start_compensation(
     step_span_id: str,
     recovery_token: str | None = None,
     force: bool = False,
+    skip_undo: bool = False,
     reason: str | None = None,
 ) -> dict[str, str]:
     """Start compensation from a hold at AWAITING_RECOVERY."""
@@ -1014,13 +1068,14 @@ async def enqueue_start_compensation(
             step_span_id=step_span_id,
             token=token,
             force=force,
+            skip_undo=skip_undo,
             reason=reason,
         )
 
     return await with_operator_recovery_idempotency(
         recovery_token=recovery_token,
         namespace=namespace,
-        recovery_kind="start-compensation",
+        recovery_kind=_SKIP_UNDO if skip_undo else _START_COMPENSATION,
         trace_id=trace_id,
         step_span_id=step_span_id,
         force=force,

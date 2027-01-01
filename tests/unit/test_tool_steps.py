@@ -48,8 +48,8 @@ async def test_commit_returns_tool_json_and_sends_the_stable_key(monkeypatch):
     [
         ({}, {"id": "x", "extra": 1}, "TOOL_ARGUMENTS_INVALID", 0),
         ({}, {}, "TOOL_ARGUMENTS_INVALID", 0),
-        ({"reply": "[1]"}, {"id": "x"}, "commit_output_not_object", 1),
-        ({"reply": "plain"}, {"id": "x"}, "commit_output_not_object", 1),
+        ({"reply": "[1]"}, {"id": "x"}, "COMMIT_OUTPUT_NOT_OBJECT", 1),
+        ({"reply": "plain"}, {"id": "x"}, "COMMIT_OUTPUT_NOT_OBJECT", 1),
         ({"reply": "denied", "is_error": True}, {"id": "x"}, "TOOL_OUTPUT_ERROR", 1),
     ],
 )
@@ -62,7 +62,7 @@ async def test_commit_failures(monkeypatch, tool, arguments, code, calls):
             tool_specs=SPECS,
             context={"execution_scope": SCOPE},
         )
-    assert exc.value.error_details["code"] == code
+    assert exc.value.code == code
     assert len(server.calls) == calls
 
 
@@ -75,7 +75,7 @@ async def test_commit_enforces_step_output_schema(monkeypatch):
             tool_specs=SPECS,
             output_schema={"type": "object", "required": ["row_id"]},
         )
-    assert exc.value.error_details["validation"] == "output_schema"
+    assert exc.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
 
 
 @pytest.mark.asyncio
@@ -105,5 +105,5 @@ async def test_exactly_one_tool_is_required(monkeypatch, specs):
         await run_compensation_step(
             worker_definition=worker, arguments={}, tool_specs=specs, idempotency_key="k"
         )
-    assert commit.value.error_details["code"] == "commit_tool_count"
-    assert undo.value.error_details["code"] == "compensation_tool_count"
+    assert commit.value.code == "COMMIT_TOOL_COUNT"
+    assert undo.value.code == "COMPENSATION_TOOL_COUNT"

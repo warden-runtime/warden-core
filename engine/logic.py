@@ -17,16 +17,15 @@ from common.command_specs import slim_tool_specs
 from common.compensation import (
     compensation_candidate_q,
     compensation_tool_resource_specs,
-    forward_eligible_for_compensation,
-    forward_step_has_compensation,
+    forward_needs_undo,
     undo_catalog_pin,
     undo_max_turns,
     undo_spec_from_forward,
     undo_timeout_seconds,
 )
 from common.compensation_context import (
-    DIRTY_FAILURE_CODES,
     compensation_parameter_context,
+    failure_summary,
     step_output_for_saga_context,
     worker_snapshot_for_compensation,
 )
@@ -47,6 +46,7 @@ from common.contracts import (
     StepFailedEvent,
     coerce_saga_ingest_dict,
 )
+from common.error_codes import ErrorCode
 from common.exceptions import UnrecoverableError
 from common.execution_timing import EngineTimingAccumulator, elapsed_ms, merge_pending_engine
 from common.hitl_retry import (
@@ -327,10 +327,8 @@ async def _fail_step_on_when_error(
         namespace=saga.namespace,
         event_type=EventType.STEP_FAILED.value,
         step_span_id=step.span_id,
-        error_details={
-            "code": "WHEN_EVALUATION_FAILED",
-            "message": str(error),
-        },
+        error_code=ErrorCode.WHEN_EVALUATION_FAILED,
+        error_details={"message": str(error)},
     )
     if when_ms > 0:
         from common.execution_timing import merge_execution_timing
@@ -630,37 +628,6 @@ def _mark_ingest_skipped_span(*, dedup_reason: str) -> None:
     if span.is_recording():
         span.set_attribute("ingest.skipped", True)
         span.set_attribute("ingest.skip_reason", dedup_reason)
-
-
-_TIMEOUT_ERROR_CODES = frozenset({"TIMEOUT", "TIMEOUT_ERROR", "DEADLINE_EXCEEDED", "408"})
-
-
-def _error_code_indicates_timeout(code: Any) -> bool:
-    if code is None:
-        return False
-    code_upper = str(code).strip().upper()
-    return code_upper in _TIMEOUT_ERROR_CODES or "TIMEOUT" in code_upper or "DEADLINE" in code_upper
-
-
-def _error_text_indicates_timeout(text: Any) -> bool:
-    if not isinstance(text, str):
-        return False
-    lower = text.lower()
-    return "timeout" in lower or "deadline" in lower
-
-
-def _payload_indicates_timeout(raw_payload: dict[str, Any] | Any) -> bool:
-    """Return True when structured error fields indicate a timeout (not full-payload scan)."""
-    if not isinstance(raw_payload, dict):
-        return False
-    if _error_code_indicates_timeout(raw_payload.get("code")):
-        return True
-    reason = raw_payload.get("reason")
-    if isinstance(reason, str) and reason.strip().lower() == "execution_timeout":
-        return True
-    return _error_text_indicates_timeout(
-        raw_payload.get("message")
-    ) or _error_text_indicates_timeout(raw_payload.get("error"))
 
 
 def _first_tool_name(tool_specs: list[dict[str, Any]] | None) -> str:
@@ -992,6 +959,7 @@ async def _reset_step_for_worker_retry(
     _rotate_step_idempotency_key_for_retry(step, saga_trace_id)
     step.pending_review_payload = None
     step.output_payload = None
+    step.error_code = None
     step.error_details = None
     step.end_time = None
     clear_step_timing_fields(step)
@@ -1000,6 +968,7 @@ async def _reset_step_for_worker_retry(
         "idempotency_key",
         "pending_review_payload",
         "output_payload",
+        "error_code",
         "error_details",
         "end_time",
         *_STEP_TIMING_USAGE_FIELDS,
@@ -1031,6 +1000,7 @@ def _reset_step_for_hitl_retry(step: SagaStepInstance, saga_trace_id: str) -> st
     _rotate_step_idempotency_key_for_retry(step, saga_trace_id)
     step.pending_review_payload = None
     step.output_payload = None
+    step.error_code = None
     step.error_details = None
     step.end_time = None
     step.hitl_review_started_at = None
@@ -1040,6 +1010,7 @@ def _reset_step_for_hitl_retry(step: SagaStepInstance, saga_trace_id: str) -> st
         "idempotency_key",
         "pending_review_payload",
         "output_payload",
+        "error_code",
         "error_details",
         "end_time",
         "hitl_review_started_at",
@@ -1204,22 +1175,22 @@ async def _fail_reason_on_policy(
     step: SagaStepInstance,
     event: Any,
     db_conn: BaseDBAsyncClient,
-    error_code: str,
+    error_code: ErrorCode,
     error_message: str,
 ) -> None:
-    step.error_details = {"code": error_code, "message": error_message}
     synthetic = StepFailedEvent(
         saga_trace_id=event.saga_trace_id,
         namespace=event.namespace,
         event_type=EventType.STEP_FAILED.value,
         step_span_id=event.step_span_id,
-        error_details=step.error_details,
+        error_code=error_code,
+        error_details={"message": error_message},
         output=event.output,
         timing=event.timing,
         usage=event.usage,
     )
     # Written by the failure transition's single step UPDATE.
-    stage_fields(step, "execution_timing", "execution_usage", "error_details")
+    stage_fields(step, "execution_timing", "execution_usage")
     await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
 
 
@@ -1255,7 +1226,7 @@ async def _maybe_stop_reason_on_policy(
             arguments=step.resolved_arguments or {},
             output=event.output,
         ),
-        denial_code="POLICY_REASON_DENIED",
+        denial_code=ErrorCode.POLICY_REASON_DENIED.value,
         namespace=event.namespace,
         saga_trace_id=saga.trace_id,
         step_span_id=step.span_id,
@@ -1275,7 +1246,7 @@ async def _maybe_stop_reason_on_policy(
             step=step,
             event=event,
             db_conn=db_conn,
-            error_code=gate.error_code or "POLICY_EVALUATION_FAILED",
+            error_code=ErrorCode.POLICY_EVALUATION_FAILED,
             error_message=gate.error_message or "policy evaluation failed",
         )
         return True
@@ -1285,7 +1256,7 @@ async def _maybe_stop_reason_on_policy(
             step=step,
             event=event,
             db_conn=db_conn,
-            error_code="POLICY_REASON_DENIED",
+            error_code=ErrorCode.POLICY_REASON_DENIED,
             error_message="policy cel returned false; reason output not allowed",
         )
         return True
@@ -1356,7 +1327,8 @@ async def _fail_step_completed_on_output_schema(
             namespace=event.namespace,
             event_type=EventType.STEP_FAILED.value,
             step_span_id=event.step_span_id,
-            error_details={"code": "OUTPUT_SCHEMA_VALIDATION_FAILED", "message": str(e)},
+            error_code=ErrorCode.OUTPUT_SCHEMA_VALIDATION_FAILED,
+            error_details={"message": str(e)},
             output=event.output,
             timing=event.timing,
             usage=event.usage,
@@ -1515,10 +1487,8 @@ async def handle_hitl_approved(
                 namespace=event.namespace,
                 event_type=EventType.STEP_FAILED.value,
                 step_span_id=event.step_span_id,
-                error_details={
-                    "code": "VALIDATION_ERROR",
-                    "message": "Commit step must have exactly one tool in tools_allow",
-                },
+                error_code=ErrorCode.VALIDATION_ERROR,
+                error_details={"message": "Commit step must have exactly one tool in tools_allow"},
             )
             await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
             return
@@ -1627,7 +1597,8 @@ async def handle_hitl_approved(
                 namespace=event.namespace,
                 event_type=EventType.STEP_FAILED.value,
                 step_span_id=event.step_span_id,
-                error_details={"code": "OUTPUT_SCHEMA_VALIDATION_FAILED", "message": str(e)},
+                error_code=ErrorCode.OUTPUT_SCHEMA_VALIDATION_FAILED,
+                error_details={"message": str(e)},
                 output=output,
             )
             await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
@@ -1690,10 +1661,7 @@ async def handle_human_rejected(
         )
         return
 
-    details = event.error_details or {"code": "HUMAN_REJECTED"}
-    if not isinstance(details, dict):
-        details = {"code": "HUMAN_REJECTED"}
-    error_code = str(details.get("code") or "HUMAN_REJECTED")
+    details = event.error_details or {}
     rejection_message = details.get("message")
     rejection_reason = str(rejection_message) if rejection_message is not None else None
     await get_registry().engine.on_hitl_rejected(
@@ -1704,7 +1672,7 @@ async def handle_human_rejected(
         namespace=event.namespace,
         saga_trace_id=saga.trace_id,
         step_span_id=step.span_id,
-        error_code=error_code,
+        error_code=ErrorCode.HUMAN_REJECTED.value,
         rejection_reason=rejection_reason,
     )
     synthetic = StepFailedEvent(
@@ -1712,6 +1680,7 @@ async def handle_human_rejected(
         namespace=event.namespace,
         event_type=EventType.STEP_FAILED.value,
         step_span_id=event.step_span_id,
+        error_code=ErrorCode.HUMAN_REJECTED,
         error_details=details,
         output=step.pending_review_payload,
     )
@@ -1828,25 +1797,19 @@ async def handle_human_retry(
     await flush_staged(saga, conn=db_conn)
 
 
-def _step_failure_payload(event: StepFailedEvent) -> dict[str, Any]:
-    """Normalize failure details from a STEP_FAILED-shaped event."""
-    if isinstance(event.error_details, dict):
-        return event.error_details
-    if isinstance(event.output, dict):
-        return event.output
-    return {}
+def nothing_to_unwind(step: SagaStepInstance) -> bool:
+    """True when the saga's first step failed and left nothing of its own to undo."""
+    return step.forward_seq == 0 and not forward_needs_undo(step)
 
 
-async def _fail_saga_no_compensation_window(
+async def fail_saga_at_first_step(
     saga: SagaInstance,
     step: SagaStepInstance,
-    event: StepFailedEvent,
     db_conn: BaseDBAsyncClient,
     *,
     trace_ctx: dict[str, Any],
-    raw_payload: dict[str, Any],
 ) -> None:
-    """Mark saga FAILED when there is nothing in the undo window to compensate."""
+    """Mark saga FAILED when there is ``nothing_to_unwind``."""
     logger.info(
         "Saga %s failed at step %s (forward_seq=%s); nothing to compensate",
         saga.trace_id,
@@ -1879,10 +1842,11 @@ async def _fail_saga_no_compensation_window(
         status="SAGA_FAILED",
         output={
             "reason": "step_failed_at_start",
-            "step_span_id": event.step_span_id,
+            "step_span_id": step.span_id,
             "step_order": step.order_index,
             "forward_seq": step.forward_seq,
-            "error_details": raw_payload,
+            "error_code": step.error_code,
+            "error_details": step.error_details,
             "failed_at": str(datetime.now(UTC)),
         },
     )
@@ -1909,11 +1873,9 @@ async def _apply_step_failure_lifecycle(
 
     Caller must already hold ``step`` under ``select_for_update`` in ``db_conn``.
     """
-    raw_payload = _step_failure_payload(event)
     trace_ctx = trace_context if trace_context is not None else _ingest_trace_context(event)
     await merge_step_timing_if_needed(step, worker_timing=event.timing, conn=db_conn)
     await merge_step_usage_if_needed(step, worker_usage=event.usage, conn=db_conn)
-    reaper_pre_timed_out = step.status == StepStatus.TIMED_OUT
 
     logger.warning(
         "Step %s (forward_seq=%s) of saga %s failed",
@@ -1923,20 +1885,13 @@ async def _apply_step_failure_lifecycle(
         extra={
             "step_span_id": step.span_id,
             "forward_seq": step.forward_seq,
-            "error_code": raw_payload.get("code"),
+            "error_code": event.error_code,
         },
     )
-    from_status = StepStatus.IN_PROGRESS if reaper_pre_timed_out else status_value(step.status)
-
-    is_payload_timeout = _payload_indicates_timeout(raw_payload)
-    if not reaper_pre_timed_out:
-        if is_payload_timeout:
-            step.status = StepStatus.TIMED_OUT
-        else:
-            step.status = StepStatus.FAILED
-
-    if not step.error_details:
-        step.error_details = raw_payload
+    from_status = status_value(step.status)
+    step.status = StepStatus.FAILED
+    step.error_code = event.error_code
+    step.error_details = event.error_details or {}
     if step.end_time is None:
         step.end_time = datetime.now(UTC)
     # Also writes anything staged earlier in this transition (e.g. dispatch fields when
@@ -1946,18 +1901,13 @@ async def _apply_step_failure_lifecycle(
         conn=db_conn,
         fields=[
             "status",
+            "error_code",
             "error_details",
             "end_time",
             "execution_timing",
             "pending_engine_timing",
             "execution_usage",
         ],
-    )
-    code = raw_payload.get("code")
-    step_event_type = (
-        AuditEngineEventType.STEP_TIMED_OUT
-        if step.status == StepStatus.TIMED_OUT
-        else AuditEngineEventType.STEP_FAILED
     )
     await get_registry().engine.on_step_transition(
         saga=saga,
@@ -1966,8 +1916,12 @@ async def _apply_step_failure_lifecycle(
         to_status=status_value(step.status),
         conn=db_conn,
         trace_context=trace_ctx,
-        event_type=step_event_type,
-        error_code=str(code) if code is not None else None,
+        event_type=(
+            AuditEngineEventType.STEP_TIMED_OUT
+            if event.error_code == ErrorCode.STEP_TIMEOUT
+            else AuditEngineEventType.STEP_FAILED
+        ),
+        error_code=str(event.error_code),
     )
 
     if step.on_failure_strategy == "await_operator":
@@ -1991,25 +1945,15 @@ async def _apply_step_failure_lifecycle(
         )
         return
 
-    is_dirty_failure = step.status == StepStatus.TIMED_OUT or code in DIRTY_FAILURE_CODES
-    start_compensation_seq = step.forward_seq if is_dirty_failure else step.forward_seq - 1
-
-    if start_compensation_seq < 0:
-        await _fail_saga_no_compensation_window(
-            saga,
-            step,
-            event,
-            db_conn,
-            trace_ctx=trace_ctx,
-            raw_payload=raw_payload,
-        )
+    if nothing_to_unwind(step):
+        await fail_saga_at_first_step(saga, step, db_conn, trace_ctx=trace_ctx)
         return
 
     logger.info(
         "Saga %s compensating from forward_seq=%s",
         saga.trace_id,
-        start_compensation_seq,
-        extra={"saga_status": "COMPENSATING", "forward_seq": start_compensation_seq},
+        step.forward_seq,
+        extra={"saga_status": "COMPENSATING", "forward_seq": step.forward_seq},
     )
     prior_saga_status = saga.status
     saga.status = SagaStatus.COMPENSATING
@@ -2026,7 +1970,7 @@ async def _apply_step_failure_lifecycle(
     )
     await trigger_compensation(
         saga,
-        forward_seq=start_compensation_seq,
+        forward_seq=step.forward_seq,
         db_conn=db_conn,
         trace_context=trace_ctx,
     )
@@ -2039,13 +1983,12 @@ async def handle_step_failed(
 ):
     """Handle STEP_FAILED ingest: lock step, dedupe, then run failure lifecycle.
 
-    Sets step status (FAILED or TIMED_OUT from payload), then triggers
-    compensation from current step (dirty/timeout) or previous (clean failure).
-    If step order is 0, marks saga FAILED and emits SAGA_FAILED.
+    Marks the step FAILED, then walks back from it, undoing what may have acted. If it is the
+    first step and never acted, marks saga FAILED and emits SAGA_FAILED.
 
     Args:
         saga: Locked saga instance.
-        event: Step failure event (step_span_id, error_details, output).
+        event: Step failure event (step_span_id, error_code, error_details, output).
         db_conn: Transaction connection.
 
     Returns:
@@ -2102,20 +2045,6 @@ async def handle_step_failed(
         await _notify_skipped_ingest(
             event,
             dedup_reason="terminal_step_state",
-            conn=db_conn,
-        )
-        return
-
-    if step.status == StepStatus.TIMED_OUT and saga.status in (
-        SagaStatus.COMPENSATING,
-        SagaStatus.COMPENSATED,
-        SagaStatus.FAILED,
-        SagaStatus.AWAITING_RECOVERY,
-    ):
-        logger.info("Ignored duplicate timeout STEP_FAILED for step %s", step.span_id)
-        await _notify_skipped_ingest(
-            event,
-            dedup_reason="duplicate_timeout_ingest",
             conn=db_conn,
         )
         return
@@ -2292,13 +2221,15 @@ async def handle_compensation_failed(
         from_status = status_value(step.status)
         step.status = StepStatus.FAILED
         step.end_time = datetime.now(UTC)
-        step.error_details = event.error_details or event.output
+        step.error_code = event.error_code
+        step.error_details = event.error_details or {}
         await save_fields(
             step,
             conn=db_conn,
             fields=[
                 "status",
                 "end_time",
+                "error_code",
                 "error_details",
                 "execution_timing",
                 "pending_engine_timing",
@@ -2313,6 +2244,7 @@ async def handle_compensation_failed(
             conn=db_conn,
             trace_context=trace_ctx,
             event_type=AuditEngineEventType.STEP_FAILED,
+            error_code=str(event.error_code),
             reason="compensation_failed",
         )
 
@@ -2329,7 +2261,8 @@ async def handle_compensation_failed(
         trace_context=trace_ctx,
         reason="compensation_failed",
         step_span_id=event.step_span_id,
-        error_details=event.error_details or event.output,
+        error_code=event.error_code,
+        error_details=event.error_details or {},
     )
 
 
@@ -2413,7 +2346,7 @@ async def _fail_commit_on_policy(
     step: SagaStepInstance,
     db_conn: BaseDBAsyncClient,
     schedule_acc: EngineTimingAccumulator | None,
-    error_code: str,
+    error_code: ErrorCode,
     error_message: str,
 ) -> bool:
     if schedule_acc is not None and apply_schedule_engine_timing_on_policy_denial(
@@ -2425,7 +2358,8 @@ async def _fail_commit_on_policy(
         namespace=saga.namespace,
         event_type=EventType.STEP_FAILED.value,
         step_span_id=step.span_id,
-        error_details={"code": error_code, "message": error_message},
+        error_code=error_code,
+        error_details={"message": error_message},
     )
     await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
     return True
@@ -2458,7 +2392,7 @@ async def _commit_policy_stopped_step(
             arguments=worker_args,
             tool_specs=tool_specs,
         ),
-        denial_code="POLICY_COMMIT_DENIED",
+        denial_code=ErrorCode.POLICY_COMMIT_DENIED.value,
         namespace=saga.namespace,
         saga_trace_id=saga.trace_id,
         step_span_id=step.span_id,
@@ -2474,7 +2408,7 @@ async def _commit_policy_stopped_step(
             step=step,
             db_conn=db_conn,
             schedule_acc=schedule_acc,
-            error_code=gate.error_code or "POLICY_EVALUATION_FAILED",
+            error_code=ErrorCode.POLICY_EVALUATION_FAILED,
             error_message=gate.error_message or "policy evaluation failed",
         )
     if gate.outcome == PolicyGateOutcome.DENIED:
@@ -2483,7 +2417,7 @@ async def _commit_policy_stopped_step(
             step=step,
             db_conn=db_conn,
             schedule_acc=schedule_acc,
-            error_code="POLICY_COMMIT_DENIED",
+            error_code=ErrorCode.POLICY_COMMIT_DENIED,
             error_message="policy cel returned false; commit not allowed",
         )
     return False
@@ -2942,7 +2876,8 @@ async def _dispatch_forward_step(
             namespace=saga.namespace,
             event_type=EventType.STEP_FAILED.value,
             step_span_id=step.span_id,
-            error_details={"code": "VALIDATION_ERROR", "message": str(e)},
+            error_code=ErrorCode.VALIDATION_ERROR,
+            error_details={"message": str(e)},
         )
         await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
         return
@@ -3084,6 +3019,7 @@ async def _emit_saga_failed_from_compensation(
     trace_context: dict[str, Any] | None,
     reason: str,
     step_span_id: str | None = None,
+    error_code: str | None = None,
     error_details: dict[str, Any] | None = None,
 ) -> None:
     prior_saga_status = saga.status
@@ -3111,6 +3047,8 @@ async def _emit_saga_failed_from_compensation(
     }
     if step_span_id is not None:
         output["step_span_id"] = step_span_id
+    if error_code is not None:
+        output["error_code"] = error_code
     if error_details is not None:
         output["error_details"] = error_details
 
@@ -3140,8 +3078,8 @@ async def _lock_next_compensation_candidate(
     """Lock the highest forward row ``<= at_or_below_seq`` that needs undo work (one row).
 
     Rows without declared compensation or outside the undo window are filtered in SQL
-    (``compensation_candidate_q``), and so are rows whose undo already succeeded (an undo row
-    ``COMPENSATED``), so they are neither transferred nor locked: with
+    (``compensation_candidate_q``), and so are rows whose undo is settled (an undo row
+    ``COMPENSATED``, or ``SKIPPED`` by an operator), so they are neither transferred nor locked: with
     ``ORDER BY forward_seq DESC LIMIT 1 FOR UPDATE`` Postgres locks only the returned row.
     Served by ``idx_saga_step_instances_forward_seq (saga_trace_id, forward_seq)``; the undo
     probes by ``idx_saga_step_instances_compensates_span_id``.
@@ -3157,7 +3095,7 @@ async def _lock_next_compensation_candidate(
             forward_seq__lte=at_or_below_seq,
         )
         .annotate(
-            undo_done=_undo_row_exists(StepStatus.COMPENSATED),
+            undo_done=_undo_row_exists(StepStatus.COMPENSATED, StepStatus.SKIPPED),
             undo_in_flight=_undo_row_exists(StepStatus.COMPENSATING),
         )
         .filter(undo_done=False)
@@ -3171,17 +3109,57 @@ async def _lock_next_compensation_candidate(
 _STEP_TABLE = SagaStepInstance._meta.db_table
 
 
-def _undo_row_exists(status: StepStatus) -> RawSQL:
-    """``EXISTS`` an undo row in ``status`` for the outer forward row (same saga).
+def _undo_row_exists(*statuses: StepStatus) -> RawSQL:
+    """``EXISTS`` an undo row in one of ``statuses`` for the outer forward row (same saga).
 
-    ``status`` is an enum member, never user input. The outer query is the unaliased step
+    ``statuses`` are enum members, never user input. The outer query is the unaliased step
     table; the probe aliases it ``undo``.
     """
+    accepted = ", ".join(f"'{status.value}'" for status in statuses)
     return RawSQL(
         f'EXISTS (SELECT 1 FROM "{_STEP_TABLE}" "undo" '
         f'WHERE "undo"."saga_trace_id" = "{_STEP_TABLE}"."saga_trace_id" '
         f'AND "undo"."compensates_span_id" = "{_STEP_TABLE}"."span_id" '
-        f'AND "undo"."status" = \'{status.value}\')'
+        f'AND "undo"."status" IN ({accepted}))'
+    )
+
+
+async def _hold_for_missing_undo_values(
+    saga: SagaInstance,
+    forward: SagaStepInstance,
+    missing: dict[str, str],
+    *,
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> None:
+    """Stop the walk: the undo needs a value that the step never saved, and guessing is unsafe.
+
+    An operator settles this step by hand and continues the walk (``start-compensation`` with
+    ``skip_undo``).
+    """
+    logger.warning(
+        "Saga %s held for an operator: the undo of step %s needs values that were never saved: %s",
+        saga.trace_id,
+        forward.span_id,
+        missing,
+        extra={"saga_status": "AWAITING_RECOVERY", "step_span_id": forward.span_id},
+    )
+    forward.error_details = {
+        **coerce_dict(forward.error_details),
+        "undo_values_missing": missing,
+    }
+    await save_fields(forward, conn=db_conn, fields=["error_details"])
+    prior_saga_status = saga.status
+    saga.status = SagaStatus.AWAITING_RECOVERY
+    await save_fields(saga, conn=db_conn, fields=["status"])
+    await get_registry().engine.on_saga_transition(
+        saga=saga,
+        from_status=status_value(prior_saga_status),
+        to_status=status_value(SagaStatus.AWAITING_RECOVERY),
+        conn=db_conn,
+        trace_context=trace_context,
+        event_type=AuditEngineEventType.SAGA_AWAITING_RECOVERY,
+        reason="undo_values_missing",
     )
 
 
@@ -3206,7 +3184,13 @@ async def _schedule_compensation_for_forward(
         undo_span_id=new_span,
         idempotency_key=cmd_idempotency_key,
     )
-    resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx)
+    missing: dict[str, str] = {}
+    resolved_comp_input = resolve_parameters_spec(with_spec, resolve_ctx, missing_from=missing)
+    if missing:
+        await _hold_for_missing_undo_values(
+            saga, forward, missing, db_conn=db_conn, trace_context=trace_context
+        )
+        return
     comp_worker, comp_worker_version = resolve_worker_from_compensation(
         comp_def,
         forward_worker=forward.worker,
@@ -3229,7 +3213,7 @@ async def _schedule_compensation_for_forward(
             idempotency_key=cmd_idempotency_key,
             forward_step_span_id=forward.span_id,
             original_input=resolved_comp_input,
-            failure_reason=forward.error_details,
+            failure_reason=failure_summary(forward),
             tool_specs=slim_tool_specs(comp_tool_specs),
             resource_specs=cast("list[ResourceSpec]", comp_resource_specs),
             worker_snapshot=worker_snapshot_for_compensation(comp_worker_version),
@@ -3244,8 +3228,9 @@ async def _schedule_compensation_for_forward(
         )
         forward_from_status = status_value(forward.status)
         forward.status = StepStatus.FAILED
-        forward.error_details = {"code": "COMPENSATION_BUILD_ERROR", "msg": str(exc)}
-        await save_fields(forward, conn=db_conn, fields=["status", "error_details"])
+        forward.error_code = ErrorCode.COMPENSATION_BUILD_ERROR
+        forward.error_details = {"message": str(exc)}
+        await save_fields(forward, conn=db_conn, fields=["status", "error_code", "error_details"])
         await get_registry().engine.on_step_transition(
             saga=saga,
             step=forward,
@@ -3254,7 +3239,7 @@ async def _schedule_compensation_for_forward(
             conn=db_conn,
             trace_context=trace_context,
             event_type=AuditEngineEventType.STEP_FAILED,
-            error_code="COMPENSATION_BUILD_ERROR",
+            error_code=ErrorCode.COMPENSATION_BUILD_ERROR.value,
             reason="compensation_build_error",
         )
         await _emit_saga_failed_from_compensation(
@@ -3263,6 +3248,7 @@ async def _schedule_compensation_for_forward(
             trace_context=trace_context,
             reason="compensation_failed",
             step_span_id=forward.span_id,
+            error_code=forward.error_code,
             error_details=forward.error_details,
         )
         return
@@ -3354,7 +3340,7 @@ def _log_compensation_skip(saga: SagaInstance, *, lowest_seq: int, highest_seq: 
         return
     logger.info(
         "Saga %s compensation walk skipped forward_seq %s..%s "
-        "(no compensation declared, status not eligible, or already compensated).",
+        "(no compensation declared, no call was sent, or already undone).",
         saga.trace_id,
         lowest_seq,
         highest_seq,
@@ -3413,9 +3399,7 @@ async def _advance_lifo_compensation(
 
         # Defensive parity with the Python predicates (e.g. a JSON ``null`` compensation
         # block is NOT NULL in SQL but ``None`` once loaded).
-        if not (
-            forward_step_has_compensation(forward) and forward_eligible_for_compensation(forward)
-        ):
+        if not forward_needs_undo(forward):
             logger.info(
                 "Saga %s skipping compensation for forward_seq %s (not compensatable).",
                 saga.trace_id,

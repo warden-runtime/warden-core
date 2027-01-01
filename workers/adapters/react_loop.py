@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from workers.gateway import ToolGateway
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import elapsed_ms
 from common.execution_usage import enforce_step_token_budget
 from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolCall
@@ -191,13 +191,7 @@ def _tool_invoke_exception_result(
     logger.exception("Tool %s failed: %s", tool_call.name, exc)
     if tool_invoke_exception_is_infrastructure(exc):
         raise ExecutionStepError(
-            detail,
-            tool=tool_call.name,
-            error_details=build_step_error_details(
-                code="TOOL_INVOKE_FAILED",
-                message=detail,
-                tool=tool_call.name,
-            ),
+            detail, code=ErrorCode.TOOL_INVOKE_FAILED, tool=tool_call.name
         ) from exc
     return format_tool_invoke_exception(exc)
 
@@ -210,17 +204,7 @@ def _check_tool_error(content: str, *, tool_name: str) -> None:
         logger.warning("Tool error fed back to the model (%s): %s", tool_name, content[:500])
         return
     logger.error("Tool error fails the step (%s): %s", tool_name, content[:500])
-    message = content[:1000]
-    raise ExecutionStepError(
-        message,
-        tool=tool_name,
-        error_details=build_step_error_details(
-            code="TOOL_OUTPUT_ERROR",
-            message=message,
-            tool=tool_name,
-            error=content[:2000],
-        ),
-    )
+    raise ExecutionStepError(content[:2000], code=ErrorCode.TOOL_OUTPUT_ERROR, tool=tool_name)
 
 
 def _assistant_message(
@@ -361,7 +345,6 @@ def _raise_no_submit(
         "reason": reason,
         "turns_used": turns_used,
         "max_turns": max_turns,
-        "error": "no_submit_call",
     }
     if reason == "model_text_exit" and isinstance(assistant_content, str):
         stripped = assistant_content.strip()
@@ -372,11 +355,8 @@ def _raise_no_submit(
         extra["last_tool_errors"] = last_tool_errors
     raise ExecutionStepError(
         message,
-        error_details=build_step_error_details(
-            code="no_submit_call",
-            message=message,
-            **extra,
-        ),
+        code=ErrorCode.NO_SUBMIT_CALL,
+        error_details=extra,
     )
 
 

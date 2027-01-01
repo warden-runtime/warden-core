@@ -126,15 +126,20 @@ def register(mcp: FastMCP) -> None:
         namespace: str = "default",
         recovery_token: str | None = None,
         force: bool = False,
+        skip_undo: bool = False,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        """Start compensation from AWAITING_RECOVERY (POST .../start-compensation)."""
+        """Start compensation from AWAITING_RECOVERY (POST .../start-compensation).
+
+        ``skip_undo``: do not undo this step because an operator has taken care of it; the
+        rollback goes on with the steps before it.
+        """
         if err := validate_trace_id(trace_id):
             return err
         if err := validate_step_span_id(step_span_id):
             return err
 
-        body: dict[str, Any] = {"force": force}
+        body: dict[str, Any] = {"force": force, "skip_undo": skip_undo}
         if recovery_token is not None:
             body["recovery_token"] = recovery_token
         if reason is not None:

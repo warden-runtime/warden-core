@@ -35,8 +35,9 @@ def _slim_steps(items: list[Any]) -> list[dict[str, Any]]:
             "step_kind": raw.get("step_kind"),
             "order_index": raw.get("order_index"),
         }
-        if raw.get("error_details") is not None:
-            entry["error_details"] = raw["error_details"]
+        for key in ("error_code", "error_details"):
+            if raw.get(key) is not None:
+                entry[key] = raw[key]
         slim.append(entry)
     return slim
 

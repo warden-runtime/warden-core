@@ -22,8 +22,8 @@ def test_resolve_skills_fail_fast_missing():
             skills_definition=[],
         )
     assert ei.value.error_details is not None
-    assert ei.value.error_details.get("code") == "SKILL_NOT_FOUND"
-    assert ei.value.error_details.get("code") != "worker_config_load_failed"
+    assert ei.value.code == "SKILL_NOT_FOUND"
+    assert ei.value.code != "worker_config_load_failed"
 
 
 def test_resolve_skills_union_and_index():

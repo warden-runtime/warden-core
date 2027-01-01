@@ -53,7 +53,7 @@ def open_refund(monkeypatch, server: FakeMcpServer, **kwargs: Any):
 
 
 def code_of(exc: pytest.ExceptionInfo[ExecutionStepError]) -> str | None:
-    return exc.value.error_details.get("code")
+    return exc.value.code
 
 
 # --- what the agent sees ---
@@ -444,7 +444,7 @@ async def test_reserved_names_are_refused(monkeypatch, name):
     with pytest.raises(ExecutionStepError) as exc:
         async with ToolGateway.open(worker_definition=worker, tool_specs=[{"name": name}]):
             pass
-    assert code_of(exc) == "reserved_tool_name"
+    assert code_of(exc) == "RESERVED_TOOL_NAME"
 
 
 # --- resources and skills ---
@@ -555,3 +555,20 @@ async def test_slow_tool_over_http_is_waited_for_and_a_goodbye_is_not(monkeypatc
         assert time.monotonic() - closing < 2
     assert reply.text == "done"
     assert goodbyes
+
+
+@pytest.mark.parametrize(("amount", "permits"), [(5, 1), (0, 0)])
+async def test_a_permit_is_taken_only_for_a_call_that_will_be_sent(monkeypatch, amount, permits):
+    """Rejected arguments must not make the step look as if it had acted."""
+    server = refund_server()
+    sent_before: list[int] = []
+
+    async def permit_call() -> None:
+        sent_before.append(len(server.calls))
+
+    claim = SimpleNamespace(permit_call=permit_call)
+    async with open_refund(monkeypatch, server, context={"claim": claim}) as gateway:
+        with contextlib.suppress(ToolArgumentsRejected):
+            await gateway.call("refund", {"account": "a", "amount": amount})
+    assert sent_before == [0] * permits
+    assert len(server.calls) == permits

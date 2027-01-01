@@ -7,6 +7,8 @@ so an accidental O(N)-per-event regression fails CI.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from common.models import OutboxEvent, SagaInstance, SagaStatus, SagaStepInstance, StepStatus
 from engine.logic import process_saga_event
@@ -203,7 +205,8 @@ async def test_forward_and_compensation_updates_never_rewrite_frozen_columns(sql
         step_status=lambda i: StepStatus.IN_PROGRESS if i == 0 else StepStatus.PENDING,
     )
     steps[0].compensation_definition = TEST_COMPENSATION_DEF
-    await steps[0].save(update_fields=["compensation_definition"])
+    steps[0].call_sent_at = datetime.now(UTC)
+    await steps[0].save(update_fields=["compensation_definition", "call_sent_at"])
 
     async with sql_recorder.recording():
         await process_saga_event(_step_completed(saga, steps[0]))  # step 0 done, step 1 dispatched
@@ -213,7 +216,7 @@ async def test_forward_and_compensation_updates_never_rewrite_frozen_columns(sql
                 "saga_trace_id": saga.trace_id,
                 "namespace": saga.namespace,
                 "step_span_id": steps[1].span_id,
-                "error_details": {"code": "TOOL_ERROR"},
+                "error_code": "TOOL_ERROR",
             }
         )
         undo = await SagaStepInstance.get(
@@ -316,7 +319,8 @@ async def test_compensation_ingest_with_dispatch_anchor_reads_no_outbox_row(sql_
 
     saga, steps = await _dispatched_saga(4)
     steps[0].compensation_definition = TEST_COMPENSATION_DEF
-    await steps[0].save(update_fields=["compensation_definition"])
+    steps[0].call_sent_at = datetime.now(UTC)
+    await steps[0].save(update_fields=["compensation_definition", "call_sent_at"])
     await process_saga_event(_step_completed(saga, steps[0]))
     await process_saga_event(
         {
@@ -324,7 +328,7 @@ async def test_compensation_ingest_with_dispatch_anchor_reads_no_outbox_row(sql_
             "saga_trace_id": saga.trace_id,
             "namespace": saga.namespace,
             "step_span_id": steps[1].span_id,
-            "error_details": {"code": "TOOL_ERROR"},
+            "error_code": "TOOL_ERROR",
         }
     )
     undo = await SagaStepInstance.get(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 
 if TYPE_CHECKING:
     from common.llm import ChatResponse
@@ -22,15 +22,13 @@ def ensure_complete(response: ChatResponse) -> None:
     if response.finish == "complete":
         return
     if response.finish == "truncated":
-        code = "MODEL_OUTPUT_TRUNCATED"
+        code = ErrorCode.MODEL_OUTPUT_TRUNCATED
         message = (
             "The model hit its output or context limit before finishing. "
             "Raise max_completion_tokens or shorten the step."
         )
     else:
-        code = "MODEL_REFUSED"
+        code = ErrorCode.MODEL_REFUSED
         message = "The model provider declined to answer this step."
-    extra = {"response_preview": response.content[:_PREVIEW_LEN]} if response.content else {}
-    raise ExecutionStepError(
-        message, error_details=build_step_error_details(code=code, message=message, **extra)
-    )
+    preview = {"response_preview": response.content[:_PREVIEW_LEN]} if response.content else {}
+    raise ExecutionStepError(message, code=code, error_details=preview)

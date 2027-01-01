@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from common.agent_adapter import ExecutionStepError
 from common.compensation_context import WARDEN_TOOL_IDEMPOTENCY_KEY
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.plugins.registry import get_registry
 from common.skills import LOAD_SKILL_TOOL_NAME
 from common.utils import unwrap_execution_step_error
@@ -15,6 +15,7 @@ from workers.gateway.arguments import admit_exact_arguments, admit_model_argumen
 from workers.gateway.discovery import discover_routes
 from workers.gateway.hooks import HookContext
 from workers.gateway.routes import (
+    CallPermit,
     ToolResult,
     ToolRoute,
     VirtualRoute,
@@ -43,15 +44,14 @@ class ToolNotAllowed(ToolCallRefused):
         message = f"Tool {name!r} not in allowlist. Allowed: {', '.join(names) or '(none)'}."
         super().__init__(
             message,
+            code=ErrorCode.TOOL_NOT_ALLOWED,
             tool=name,
-            error_details=build_step_error_details(
-                code="TOOL_NOT_ALLOWED",
-                message=message,
-                tool=name,
-                disallowed_tools=[name],
-                allowed_tools=names,
-            ),
+            error_details={"disallowed_tools": [name], "allowed_tools": names},
         )
+
+
+async def _allow_call() -> None:
+    """Permit for a gateway that runs outside a claimed command."""
 
 
 @asynccontextmanager
@@ -72,7 +72,8 @@ def _reject_reserved_names(tool_specs: Sequence[dict[str, Any]]) -> None:
         if spec.get("name") in _RESERVED_NAMES:
             raise ExecutionStepError(
                 f"MCP tool name {spec['name']!r} is reserved; rename the tool in tools.allow.",
-                error_details={"code": "reserved_tool_name", "tool": spec["name"]},
+                code=ErrorCode.RESERVED_TOOL_NAME,
+                tool=spec["name"],
             )
 
 
@@ -80,8 +81,9 @@ class ToolGateway:
     """Everything a step may call, and the only way to call it.
 
     Every call goes through the same checks whoever makes it: allowlist, saga-bound
-    arguments, the tool's own schema, hooks, idempotency key, output schema. Nothing is
-    called once another worker owns the step.
+    arguments, the tool's own schema, hooks, idempotency key, output schema. A call leaves
+    only after it is recorded on the step, which fails once the step is closed or another
+    worker owns it.
     """
 
     def __init__(
@@ -97,7 +99,7 @@ class ToolGateway:
         self._bound = dict(bound_arguments or {})
         self.skills = skills or []
         self._hooks = hooks or HookContext()
-        self._claim = claim
+        self._permit: CallPermit = claim.permit_call if claim is not None else _allow_call
 
     @classmethod
     @asynccontextmanager
@@ -184,7 +186,7 @@ class ToolGateway:
         admitted, problem = admit_model_arguments(
             arguments, tool=route.tool_id, input_schema=route.input_schema, bound=self._bound
         )
-        return await route.run(admitted, problem=problem, idempotency_key=None)
+        return await route.run(admitted, problem=problem, idempotency_key=None, permit=self._permit)
 
     async def call_exact(
         self, name: str, arguments: dict[str, Any], *, idempotency_key: str | None
@@ -201,7 +203,7 @@ class ToolGateway:
             tool=route.tool_id,
             input_schema=route.input_schema,
         )
-        return await route.run(admitted, problem=problem, idempotency_key=key)
+        return await route.run(admitted, problem=problem, idempotency_key=key, permit=self._permit)
 
     async def _admit(self, name: str, arguments: dict[str, Any]) -> ToolRoute:
         route = self._routes.get(name)
@@ -209,8 +211,6 @@ class ToolGateway:
             refusal = ToolNotAllowed(name, self._routes)
             await self._report_refusal(name, arguments, refusal)
             raise refusal
-        if self._claim is not None:
-            await self._claim.ensure_held()
         return route
 
     async def _report_refusal(

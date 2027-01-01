@@ -167,7 +167,7 @@ async def test_until_evaluation_failed_persists_loop_exhausted_status() -> None:
     assert saga.context["loops"]["refine"]["iteration"] == 1
     attempt = await SagaStepInstance.get(span_id=attempt.span_id)
     assert attempt.error_details is not None
-    assert attempt.error_details.get("code") == "UNTIL_EVALUATION_FAILED"
+    assert attempt.error_code == "UNTIL_EVALUATION_FAILED"
 
 
 @pytest.mark.asyncio
@@ -244,4 +244,4 @@ async def test_loop_exhausted_when_until_stays_false() -> None:
     assert saga.context["loops"]["refine"]["status"] == LOOP_STATUS_EXHAUSTED
     attempt = await SagaStepInstance.get(span_id=attempt.span_id)
     assert attempt.error_details is not None
-    assert attempt.error_details.get("code") == "LOOP_EXHAUSTED"
+    assert attempt.error_code == "LOOP_EXHAUSTED"

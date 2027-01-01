@@ -91,16 +91,20 @@ Related mock policy smokes: `config/saga.mock-policy-allow.yaml` completes after
 
 ## Which steps get undone
 
-When a forward step fails, Warden walks completed steps in reverse (last first). Where that walk **starts** depends on how the step failed:
+When a forward step fails, Warden walks back from that step to the first one and undoes each step that meets both conditions:
 
-- **Known failure** (policy deny, tool error, validation, HITL reject, …): undo starts at the last *completed* step **before** the one that failed.
-- **Uncertain failure** (`TIMED_OUT` or worker crash): undo **includes the failing step** — Warden can't be sure what ran or what side effects landed.
+1. It declares `compensation:`.
+2. It **sent at least one tool call**. Warden records this on the step (`call_sent_at`) just before the first call leaves, and sends no call it could not record.
+
+How a step ended plays no part. A failed step that sent a call is undone too, whether the tool answered with an error, the connection dropped, or the step ran out of time: in each case the call may have taken effect. A step that never sent one has nothing to undo.
+
+So your undo tool must cope with **nothing to undo**, for example when the forward tool refused the call.
 
 Steps **without** a `compensation:` field are **skipped** during the walk — no undo child row, no worker call. Warden won't guess an undo path from the forward worker; you must declare compensation on each step that needs one.
 
-If nothing is in scope to undo (usually a failure on the first step with nothing behind it), the saga goes straight to `FAILED` without entering `COMPENSATING`. If every in-scope step is skipped because none declare compensation, the saga can still enter `COMPENSATING` and finish as `COMPENSATED` in the same transaction. While `COMPENSATING`, the saga stays there until all scheduled undos succeed (`COMPENSATED`) or any undo fails (`FAILED`). See [Lifecycle → Compensation](../../concepts/lifecycle.md#compensation) for the state map.
+If the first step fails and needs no undo, the saga goes straight to `FAILED` without entering `COMPENSATING`. If every in-scope step is skipped because none declare compensation, the saga can still enter `COMPENSATING` and finish as `COMPENSATED` in the same transaction. While `COMPENSATING`, the saga stays there until all scheduled undos succeed (`COMPENSATED`) or any undo fails (`FAILED`). See [Lifecycle → Compensation](../../concepts/lifecycle.md#compensation) for the state map.
 
-Forward steps that are still `IN_PROGRESS` with declared compensation stay eligible for undo (partial-effect safety after a crash or stale claim). `PENDING` or `SKIPPED` forward steps are skipped even when compensation is declared.
+The record covers calls made through Warden's tool gateway. That includes the built-in agent, external agents, and commit steps.
 
 ## Execution metadata (`_compensation`)
 
@@ -108,13 +112,21 @@ Right before Warden figures out the arguments for your cleanup step, it injects 
 
 | Field | Meaning |
 |-------|---------|
-| `blind_cleanup` | Forward step has no usable output (timeout or crash before output was written). |
-| `dirty_failure` | Forward step is `TIMED_OUT`, `SYSTEM_CRASH`, or `RESULT_NOT_SAVED`. |
+| `blind_cleanup` | Forward step has no usable output (it failed before output was written). |
+| `forward_idempotency_key` | The key a forward commit call carried (`fwd-{trace}-{span}`). Use it to look up what the call did. |
 | `has_forward_output` | Structured output exists for JSONPath. |
 | `idempotency_key` | Command key (`comp-{trace}-{undo_span}`). |
 | `undo_span_id` / `forward_span_id` | Child and forward span IDs. |
 
-Missing JSONPath targets resolve to `null` — they won't crash the engine. When forward output might be missing (timeout or crash), design `with` bindings around `$.input`, literals, or optional fields.
+### When a value is missing
+
+A failed step has no output, so an undo that reads `$.steps.<id>.output` of its own step has nothing to work with. Warden does not guess: it sends no undo, holds the saga at `AWAITING_RECOVERY`, and lists the missing values under `undo_values_missing` in the step's `error_details`. Settle that step by hand, then continue the rollback without it:
+
+```bash
+warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo
+```
+
+To avoid the stop, bind undo values to what exists however the step ends: `$.input`, outputs of earlier steps, literals, or `$._compensation.forward_idempotency_key`.
 
 ## Tool idempotency
 
@@ -145,6 +157,7 @@ Warden freezes the worker **version** on the compensation command when it schedu
 | `STEP_COMPENSATED` | LIFO continues: previous step compensation, or `SAGA_COMPENSATED` if done. |
 | `COMPENSATION_FAILED` | `SAGA_FAILED` — hard stop. |
 | Reaper `COMPENSATION_TIMEOUT` | Same as `COMPENSATION_FAILED` (enterprise governance worker). |
+| The undo needs a value the step never saved | `AWAITING_RECOVERY`: an operator [continues the rollback](#when-a-value-is-missing). |
 | Compensation schedule/build error | `SAGA_FAILED` — saga does not remain stuck in `COMPENSATING` without an outbox command. |
 
 ## Stuck `COMPENSATING`

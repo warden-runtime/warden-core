@@ -12,7 +12,15 @@ if TYPE_CHECKING:
 
     from tortoise.backends.base.client import BaseDBAsyncClient
 
-from common.models import OutboxEvent, OutboxStatus, ProcessedCommand
+from tortoise.expressions import Subquery
+
+from common.models import (
+    OutboxEvent,
+    OutboxStatus,
+    ProcessedCommand,
+    SagaStepInstance,
+    StepStatus,
+)
 from common.outbox_timestamps import utc_now
 from common.topics import TOPIC_WORKER_COMMANDS
 
@@ -70,6 +78,26 @@ async def claim_still_owned(
         result_emitted=False,
     )
     return await (query.using_db(conn) if conn is not None else query).first()
+
+
+async def record_call_sent(*, step_span_id: str, idempotency_key: str, claim_token: UUID) -> bool:
+    """Record on the step that a tool call is about to leave. False: it must not.
+
+    The one statement checks that the step is still open for this command and that this worker
+    still holds the claim. The engine locks the same row to close a step, so either it sees the
+    record, or the call is never sent.
+    """
+    held_command = ProcessedCommand.filter(
+        idempotency_key=idempotency_key,
+        claim_token=claim_token,
+        result_emitted=False,
+    ).values("idempotency_key")
+    recorded = await SagaStepInstance.filter(
+        span_id=step_span_id,
+        idempotency_key__in=Subquery(held_command),
+        status__in=[StepStatus.IN_PROGRESS, StepStatus.COMPENSATING],
+    ).update(call_sent_at=utc_now())
+    return bool(recorded)
 
 
 async def renew_claim(*, idempotency_key: str, claim_token: UUID, namespace: str) -> bool:

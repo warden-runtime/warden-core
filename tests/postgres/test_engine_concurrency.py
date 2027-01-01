@@ -95,9 +95,7 @@ async def test_conflicting_results_for_one_step_are_applied_once():
             process_saga_event(
                 _event(saga, "STEP_COMPLETED", steps[0], output={"data": {"ok": True}})
             ),
-            process_saga_event(
-                _event(saga, "STEP_FAILED", steps[0], error_details={"code": "TOOL_ERROR"})
-            ),
+            process_saga_event(_event(saga, "STEP_FAILED", steps[0], error_code="TOOL_ERROR")),
             return_exceptions=True,
         )
         assert [r for r in results if isinstance(r, BaseException)] == []
@@ -173,9 +171,7 @@ async def test_late_step_failed_after_completion_is_ignored():
     await process_saga_event(
         _event(saga, "STEP_COMPLETED", steps[0], output={"data": {"ok": True}})
     )
-    await process_saga_event(
-        _event(saga, "STEP_FAILED", steps[0], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_event(saga, "STEP_FAILED", steps[0], error_code="TOOL_ERROR"))
 
     assert (await SagaStepInstance.get(span_id=steps[0].span_id)).status == StepStatus.COMPLETED
     assert (await SagaStepInstance.get(span_id=steps[1].span_id)).status == StepStatus.IN_PROGRESS

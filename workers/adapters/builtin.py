@@ -11,9 +11,10 @@ from common.agent_adapter import (
     AgentAdapterMode,
     AgentAdapterPort,
     ExecutionStepError,
+    OutputSchemaError,
     StepResult,
 )
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import WorkerUsageAccumulator
 from common.llm import ChatMessage, ChatModelPort, ToolDefinition
@@ -27,7 +28,6 @@ from workers.adapters.react_loop import (
     run_react_loop,
 )
 from workers.adapters.reason_result import (
-    OUTPUT_SCHEMA_VALIDATION_FAILED,
     admit_step_output,
     finalize_reason_step,
     validate_structured_payload,
@@ -124,18 +124,14 @@ def _validate_submit_payload(
     if payload is None:
         raise ExecutionStepError(
             "Agent did not call _submit with a result. Step output must be submitted via _submit.",
-            error_details={"error": "no_submit_call"},
+            code=ErrorCode.NO_SUBMIT_CALL,
         )
     if payload == {}:
         raise ExecutionStepError(
             "Agent called _submit with empty result. Step output must include the required structure (e.g. summary, events).",
-            error_details={"error": "empty_submit_result"},
+            code=ErrorCode.EMPTY_STRUCTURED_RESULT,
         )
     return admit_step_output(payload, output_schema, label="step output (_submit)")
-
-
-def _is_output_schema_validation_error(exc: ExecutionStepError) -> bool:
-    return exc.error_details.get("code") == OUTPUT_SCHEMA_VALIDATION_FAILED
 
 
 def _reject_simple_settings(
@@ -147,17 +143,19 @@ def _reject_simple_settings(
 ) -> None:
     """``simple`` is one model call, so it has nothing to do with tools."""
     if tool_bind_keys:
-        code, message = "agent_adapter_invalid", "simple agent-adapter does not support tools.bind"
+        code = ErrorCode.AGENT_ADAPTER_INVALID
+        message = "simple agent-adapter does not support tools.bind"
     elif skill_specs:
-        code, message = "SKILL_INVALID", "simple agent-adapter does not support skills.allow"
+        code, message = (
+            ErrorCode.SKILL_INVALID,
+            "simple agent-adapter does not support skills.allow",
+        )
     elif tool_specs or resource_specs:
-        code = "simple_adapter_tool_conflict"
+        code = ErrorCode.SIMPLE_ADAPTER_TOOL_CONFLICT
         message = "simple agent-adapter cannot run with MCP tools or resources"
     else:
         return
-    raise ExecutionStepError(
-        message, error_details=build_step_error_details(code=code, message=message)
-    )
+    raise ExecutionStepError(message, code=code)
 
 
 def _last_submit_tool_call_id(transcript: list[ChatMessage]) -> str | None:
@@ -386,8 +384,8 @@ class BuiltinAdapter(AgentAdapterPort):
             try:
                 _validate_submit_payload(result.submit_payload, output_schema=output_schema)
                 return result
-            except ExecutionStepError as exc:
-                if attempts_left <= 0 or not _is_output_schema_validation_error(exc):
+            except OutputSchemaError as exc:
+                if attempts_left <= 0:
                     return result
                 logger.info(
                     "ReAct _submit schema validation failed; resuming (%d attempt(s) left)",

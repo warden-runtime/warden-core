@@ -7,6 +7,8 @@ earlier spawn is the parked one and a later spawn has already finished compensat
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from common.models import (
     OutboxEvent,
@@ -64,7 +66,7 @@ async def _start_parent(steps: list[dict], *, compensated: tuple[str, ...] = ())
     parent = (await start_saga(namespace="default", name="p", version="1.0.0", input={})).trace_id
     for step_id in compensated:
         await SagaStepInstance.filter(saga_trace_id=parent, step_id=step_id).update(
-            compensation_definition=TEST_COMPENSATION_DEF
+            compensation_definition=TEST_COMPENSATION_DEF, call_sent_at=datetime.now(UTC)
         )
     worker = FakeWorker(lambda _span: {"data": {"ok": True, "items": [{"id": "i0"}]}})
     for _ in range(20):
@@ -88,7 +90,7 @@ async def _fail_last(parent: str) -> None:
             "saga_trace_id": parent,
             "namespace": "default",
             "step_span_id": last.span_id,
-            "error_details": {"code": "TOOL_ERROR"},
+            "error_code": "TOOL_ERROR",
         }
     )
 
@@ -211,7 +213,7 @@ async def test_worker_results_cannot_complete_a_spawn_wait(event_type):
 
     result = {"output": {"data": {}}}
     if event_type == "COMPENSATION_FAILED":
-        result = {"error_details": {"code": "UNDO_ERROR"}}
+        result = {"error_code": "UNDO_ERROR"}
     await process_saga_event(
         {
             "event_type": event_type,

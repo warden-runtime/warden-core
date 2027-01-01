@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from common.agent_adapter import ExecutionStepError, StepResult
+from common.error_codes import ErrorCode
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import WorkerUsageAccumulator
 from common.llm import TokenUsage
@@ -82,7 +83,7 @@ async def test_run_forward_command_emits_usage_on_token_budget_failure():
     timing_acc = WorkerTimingAccumulator()
     usage_acc = WorkerUsageAccumulator()
     emitted_usage: dict | None = None
-    emitted_output: dict | None = None
+    emitted_code: str | None = None
 
     async def _run() -> StepResult:
         usage_acc.add(
@@ -95,8 +96,8 @@ async def test_run_forward_command_emits_usage_on_token_budget_failure():
         )
         raise ExecutionStepError(
             "Step token budget of 50 exceeded (consumed 100).",
+            code=ErrorCode.STEP_TOKEN_LIMIT_EXCEEDED,
             error_details={
-                "code": "STEP_TOKEN_LIMIT_EXCEEDED",
                 "message": "Step consumed 100 tokens, exceeding budget of 50.",
                 "tokens_used": 100,
                 "max_step_tokens": 50,
@@ -106,9 +107,9 @@ async def test_run_forward_command_emits_usage_on_token_budget_failure():
         )
 
     async def _fake_finalize_failure(**kwargs) -> None:
-        nonlocal emitted_usage, emitted_output
+        nonlocal emitted_usage, emitted_code
         emitted_usage = kwargs.get("usage")
-        emitted_output = kwargs.get("output")
+        emitted_code = kwargs.get("error_code")
 
     with patch(
         "workers.logic._finalize_failure",
@@ -136,5 +137,4 @@ async def test_run_forward_command_emits_usage_on_token_budget_failure():
     assert usage_worker.get("total_tokens") == 100
     assert usage_worker.get("prompt_tokens") == 80
     assert usage_worker.get("completion_tokens") == 20
-    assert emitted_output is not None
-    assert emitted_output.get("code") == "STEP_TOKEN_LIMIT_EXCEEDED"
+    assert emitted_code == "STEP_TOKEN_LIMIT_EXCEEDED"

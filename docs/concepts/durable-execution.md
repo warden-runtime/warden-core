@@ -59,7 +59,7 @@ If a policy evaluates to `false` or hits a validation failure, the engine fails 
 
 ## Failure and LIFO compensation
 
-When a saga fails, you need to undo what already ran—in the right order. Warden tracks completed forward steps and reverses them last-in-first-out. The engine dispatches `EXECUTE_COMPENSATION` for each step that needs unwinding.
+When a saga fails, you need to undo what already ran—in the right order. Warden records which steps sent a tool call and reverses them last-in-first-out. The engine dispatches `EXECUTE_COMPENSATION` for each step that needs unwinding.
 
 This is compensation, not a database rollback. Compensation is explicit logic you define for steps that touched external systems. Warden runs that logic reliably and in order.
 
@@ -80,7 +80,7 @@ graph TD
     end
 ```
 
-On forward failure, Warden enters `COMPENSATING` and unwinds completed steps in LIFO order using their defined `compensation:` blocks. If a step times out or a worker crashes mid-execution, Warden treats that active step's output as uncertain and includes it in the undo window to clear any partial side effects. If no steps are in scope to unwind, the saga transitions directly to `FAILED`.
+On forward failure, Warden enters `COMPENSATING` and unwinds the steps that sent a tool call, in LIFO order, using their defined `compensation:` blocks. That includes the failed step itself: once a call has left, it may have taken effect, whatever came back. If the first step fails without having sent one, the saga transitions directly to `FAILED`.
 
 Because Warden guarantees the execution of the compensation command—not the state of the external API—you should author idempotent undo tools and apply `compensation:` blocks to any step that mutates an outside system. See [Compensation](../guides/manifests/compensation.md).
 

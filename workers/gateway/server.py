@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import uvicorn
 from common.agent_adapter import ExecutionStepError
+from common.error_codes import ErrorCode
 from common.execution_timing import elapsed_ms
 from common.llm import ChatMessage, ToolCall
 from common.tool_failure import (
@@ -134,7 +135,7 @@ class AgentAttempt:
             text, is_error = result.text, result.is_error
         except ExecutionStepError as exc:
             refused = True
-            text, is_error = _error_text(str(exc.error_details.get("code")), str(exc)), True
+            text, is_error = _error_text(exc.code, str(exc)), True
         except Exception as exc:
             logger.exception("Tool %s failed for attempt %s", name, self.id)
             text, is_error = _failed_call_text(exc), True
@@ -166,7 +167,7 @@ def _failed_call_text(exc: Exception) -> str:
     detail = format_tool_invoke_exception(exc)
     if not tool_invoke_exception_is_infrastructure(exc):
         return detail
-    return _error_text("TOOL_INVOKE_FAILED", detail.removeprefix("Error: "))
+    return _error_text(ErrorCode.TOOL_INVOKE_FAILED, detail.removeprefix("Error: "))
 
 
 def _tool_reply(text: str, is_error: bool) -> mcp_types.CallToolResult:
@@ -223,9 +224,7 @@ class AgentGateway:
         """Give an agent access to ``gateway`` for the duration of the block."""
         if self._base_url is None:
             message = "External agents need WARDEN_GATEWAY_URL to be set on the worker"
-            raise ExecutionStepError(
-                message, error_details={"code": "GATEWAY_NOT_CONFIGURED", "message": message}
-            )
+            raise ExecutionStepError(message, code=ErrorCode.GATEWAY_NOT_CONFIGURED)
         attempt = AgentAttempt(gateway, base_url=self._base_url, timing=timing)
         async with attempt.serving():
             self._attempts[attempt.id] = attempt

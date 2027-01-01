@@ -8,19 +8,29 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from common.agent_adapter import ExecutionStepError, StepResult
-from common.messaging.postgres import PostgresQueueConsumer
 from common.messaging.protocols import DeliveryLostError
-from common.models import OutboxEvent, OutboxStatus, ProcessedCommand
+from common.models import (
+    OutboxEvent,
+    OutboxStatus,
+    ProcessedCommand,
+    SagaStepInstance,
+    StepStatus,
+)
 from common.processed_command_claim import renew_claim
 from common.processed_command_reap import reap_stale_processed_commands
 from common.topics import TOPIC_ORCHESTRATOR_EVENTS, TOPIC_WORKER_COMMANDS
-from engine.logic import _payload_indicates_timeout
 from tests.factories import worker_definition_body
 from tests.worker_hydration_helpers import seed_forward_step
 from workers import claimed_run
-from workers.claimed_run import ClaimLostError, HeldClaim, run_while_claimed
+from workers.claimed_run import (
+    ClaimLostError,
+    HeldClaim,
+    StepClosedError,
+    run_while_claimed,
+)
 
 KEY = "claimed-run"
+SPAN = "d" * 16
 LONG_AGO = timedelta(hours=2)
 
 
@@ -31,7 +41,23 @@ def fast_heartbeat(monkeypatch) -> None:
 
 async def _claim() -> HeldClaim:
     row = await ProcessedCommand.create(idempotency_key=KEY, namespace="default")
-    return HeldClaim(idempotency_key=KEY, claim_token=row.claim_token, namespace="default")
+    return HeldClaim(
+        step_span_id=SPAN, idempotency_key=KEY, claim_token=row.claim_token, namespace="default"
+    )
+
+
+async def _running_step() -> SagaStepInstance:
+    await seed_forward_step(
+        saga_trace_id="c" * 32,
+        step_span_id=SPAN,
+        worker="w",
+        worker_version="1.0.0",
+        prompt_ref="p.j2",
+    )
+    await SagaStepInstance.filter(span_id=SPAN).update(
+        idempotency_key=KEY, status=StepStatus.IN_PROGRESS
+    )
+    return await SagaStepInstance.get(span_id=SPAN)
 
 
 class _Work:
@@ -68,8 +94,8 @@ async def test_timeout_cancels_the_work_and_reads_as_a_timeout_to_the_engine() -
     with pytest.raises(ExecutionStepError) as caught:
         await run_while_claimed(work, claim=await _claim(), timeout_s=0.05)
     assert work.cancelled
-    assert caught.value.error_details["code"] == "STEP_TIMEOUT"
-    assert _payload_indicates_timeout(caught.value.error_details)
+    assert caught.value.code == "STEP_TIMEOUT"
+    assert caught.value.error_details["timeout_seconds"] == 0.05
 
 
 async def test_work_that_ignores_cancellation_is_left_behind(monkeypatch) -> None:
@@ -155,10 +181,10 @@ async def test_renewal_refreshes_only_the_running_command() -> None:
 
 
 async def _handle_step(mocker, *, timeout_seconds: int, run_step) -> list[OutboxEvent]:
-    from common.models import ProviderSecret, SagaStepInstance, WorkerDefinition
+    from common.models import ProviderSecret, WorkerDefinition
     from workers.logic import handle_worker_command
 
-    trace_id, span_id = "c" * 32, "d" * 16
+    trace_id, span_id = "c" * 32, SPAN
     await seed_forward_step(
         saga_trace_id=trace_id,
         step_span_id=span_id,
@@ -166,7 +192,9 @@ async def _handle_step(mocker, *, timeout_seconds: int, run_step) -> list[Outbox
         worker_version="1.0.0",
         prompt_ref="p.j2",
     )
-    await SagaStepInstance.filter(span_id=span_id).update(timeout_seconds=timeout_seconds)
+    await SagaStepInstance.filter(span_id=span_id).update(
+        timeout_seconds=timeout_seconds, idempotency_key=KEY, status=StepStatus.IN_PROGRESS
+    )
     await WorkerDefinition.create(
         namespace="default", name="w", version="1.0.0", body=worker_definition_body(name="w")
     )
@@ -197,7 +225,7 @@ async def test_step_over_its_timeout_reports_failure_and_finishes_the_claim(mock
 
     events = await _handle_step(mocker, timeout_seconds=1, run_step=hang)
     assert [event.event_type for event in events] == ["STEP_FAILED"]
-    assert events[0].payload["output"]["code"] == "STEP_TIMEOUT"
+    assert events[0].payload["error_code"] == "STEP_TIMEOUT"
     assert (await ProcessedCommand.get(idempotency_key=KEY)).result_emitted
 
 
@@ -214,15 +242,24 @@ async def test_step_that_lost_its_claim_reports_nothing(mocker, fast_heartbeat) 
     assert (await ProcessedCommand.get(idempotency_key=KEY)).claim_token == successor
 
 
-async def test_side_effects_stop_as_soon_as_the_claim_is_gone() -> None:
+async def test_a_call_is_recorded_before_it_is_sent() -> None:
+    step = await _running_step()
+    assert step.call_sent_at is None
+    await (await _claim()).permit_call()
+    await step.refresh_from_db()
+    assert step.call_sent_at is not None
+
+
+async def test_calls_stop_as_soon_as_the_claim_is_gone() -> None:
+    await _running_step()
     claim = await _claim()
     acted = []
 
     async def act_twice() -> StepResult:
-        await claim.ensure_held()
+        await claim.permit_call()
         acted.append("while held")
         await ProcessedCommand.filter(idempotency_key=KEY).delete()
-        await claim.ensure_held()
+        await claim.permit_call()
         acted.append("after losing it")
         return StepResult(output={})
 
@@ -232,22 +269,46 @@ async def test_side_effects_stop_as_soon_as_the_claim_is_gone() -> None:
     assert acted == ["while held"]
 
 
-async def test_consumer_leaves_a_command_it_no_longer_owns_for_its_next_delivery() -> None:
-    async def lost(_payload: dict) -> None:
-        raise ClaimLostError(KEY)
+@pytest.mark.parametrize(
+    "closed_by",
+    [
+        {"status": StepStatus.FAILED},
+        {"status": StepStatus.COMPLETED},
+        {"idempotency_key": "a-newer-attempt"},
+    ],
+)
+async def test_no_call_leaves_for_a_step_the_engine_closed(closed_by) -> None:
+    step = await _running_step()
+    claim = await _claim()
+    acted = []
 
-    row = await OutboxEvent.create(
-        namespace="default",
-        saga_trace_id="a" * 32,
-        step_span_id="b" * 16,
-        event_type="DO_STEP",
-        destination_topic=TOPIC_WORKER_COMMANDS,
-        idempotency_key=KEY,
-        payload={},
-        status=OutboxStatus.IN_PROGRESS,
-    )
-    consumer = PostgresQueueConsumer(topic=TOPIC_WORKER_COMMANDS, group_id="g", handler=lost)
-    [claimed] = await OutboxEvent.filter(id=row.id).values()
-    await consumer._process_row(claimed)
-    await row.refresh_from_db()
-    assert row.status == OutboxStatus.IN_PROGRESS
+    async def act() -> StepResult:
+        await SagaStepInstance.filter(span_id=SPAN).update(**closed_by)
+        await claim.permit_call()
+        acted.append("after it was closed")
+        return StepResult(output={})
+
+    with pytest.raises(StepClosedError):
+        await asyncio.wait_for(run_while_claimed(act, claim=claim, timeout_s=60), 5)
+    assert acted == []
+    await step.refresh_from_db()
+    assert step.call_sent_at is None
+
+
+async def test_a_closed_step_finishes_its_command_without_a_result(mocker) -> None:
+    async def closed_meanwhile(**kwargs: object) -> StepResult:
+        del kwargs
+        await SagaStepInstance.filter(span_id=SPAN).update(status=StepStatus.FAILED)
+        await captured[0].permit_call()
+        raise AssertionError("unreachable")
+
+    captured: list[HeldClaim] = []
+
+    def capture(**kwargs: object) -> HeldClaim:
+        captured.append(HeldClaim(**kwargs))  # type: ignore[arg-type]
+        return captured[-1]
+
+    mocker.patch("workers.logic.HeldClaim", side_effect=capture)
+    events = await _handle_step(mocker, timeout_seconds=30, run_step=closed_meanwhile)
+    assert events == []
+    assert (await ProcessedCommand.get(idempotency_key=KEY)).result_emitted

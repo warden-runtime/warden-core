@@ -146,7 +146,7 @@ def _print_list_items(
 
 
 _TERMINAL_SAGA_STATUSES = frozenset({"COMPLETED", "FAILED", "COMPENSATED"})
-_TERMINAL_STEP_STATUSES = frozenset({"COMPLETED", "FAILED", "COMPENSATED", "SKIPPED", "TIMED_OUT"})
+_TERMINAL_STEP_STATUSES = frozenset({"COMPLETED", "FAILED", "COMPENSATED", "SKIPPED"})
 _IN_FLIGHT_EMPTY_TICKS_REQUIRED = 2
 _UNFILTERED_WATCH_MAX_S = 600.0
 
@@ -432,31 +432,18 @@ def _print_saga_instance_rows(items: list[dict[str, Any]]) -> None:
         )
 
 
-def _step_status_for_display(status: str, error_details: Any) -> str:
-    if status in ("FAILED", "TIMED_OUT") and error_details:
-        return f"{status}*"
-    return status
-
-
-def _steps_with_error_details(items: list[dict[str, Any]]) -> bool:
-    return any(
-        it.get("error_details") and str(it.get("status", "")) in ("FAILED", "TIMED_OUT")
-        for it in items
-    )
+def _step_status_for_display(status: str) -> str:
+    return f"{status}*" if status == "FAILED" else status
 
 
 def _print_saga_step_error_briefs(items: list[dict[str, Any]]) -> None:
-    failed = [
-        it
-        for it in items
-        if it.get("error_details") and str(it.get("status", "")) in ("FAILED", "TIMED_OUT")
-    ]
+    failed = [it for it in items if it.get("status") == "FAILED"]
     if not failed:
         return
     for it in sorted(failed, key=lambda row: row.get("forward_seq", row.get("order_index", 0))):
         step_id = str(it.get("step_id", ""))
         seq = it.get("forward_seq", it.get("order_index", ""))
-        brief = format_step_error_brief(it.get("error_details"))
+        brief = format_step_error_brief(it.get("error_code"), it.get("error_details"))
         print(f"  {step_id} (seq {seq}): {brief}")
 
 
@@ -486,8 +473,7 @@ def _print_saga_step_list(
     )
     for it in items:
         status = str(it.get("status", ""))
-        error_details = it.get("error_details")
-        display_status = _step_status_for_display(status, error_details)
+        display_status = _step_status_for_display(status)
         iteration = it.get("iteration")
         iter_col = "" if iteration is None else str(iteration)
         print(
@@ -500,7 +486,7 @@ def _print_saga_step_list(
         )
     if show_errors:
         _print_saga_step_error_briefs(items)
-    elif _steps_with_error_details(items):
+    elif any(it.get("status") == "FAILED" for it in items):
         _print_saga_step_error_footer(trace_id=trace_id)
 
 
@@ -562,11 +548,13 @@ def _format_payload_block(
 
 
 def _print_step_failure_section(data: dict[str, Any]) -> None:
-    status = data.get("status", "")
+    error_code = data.get("error_code")
     error_details = data.get("error_details")
-    if not (error_details or status == "FAILED"):
+    if not (error_code or error_details):
         return
-    brief = format_step_error_brief(error_details if isinstance(error_details, dict) else None)
+    brief = format_step_error_brief(
+        error_code, error_details if isinstance(error_details, dict) else None
+    )
     if brief:
         print(f"failure: {brief}")
     _format_payload_block("error_details", error_details, raw=True)
@@ -1738,7 +1726,7 @@ def saga_retry_forward_cli(
         typer.Option(
             "--allow-destructive",
             help=(
-                "Required for dirty failures (timeout/SYSTEM_CRASH/RESULT_NOT_SAVED) and with --force on commit steps."
+                "Required when the step already sent a tool call, and with --force on commit steps."
             ),
         ),
     ] = False,
@@ -1775,6 +1763,14 @@ def saga_start_compensation_cli(
         bool,
         typer.Option(help="Accepted for recovery idempotency parity; unused for this lever."),
     ] = False,
+    skip_undo: Annotated[
+        bool,
+        typer.Option(
+            "--skip-undo",
+            help="Do not undo this step: you have taken care of it yourself. "
+            "The rollback goes on with the steps before it.",
+        ),
+    ] = False,
     recovery_token: Annotated[
         str | None,
         typer.Option(help="Optional idempotency token for this recovery request."),
@@ -1786,7 +1782,7 @@ def saga_start_compensation_cli(
 ) -> None:
     """Start compensation from AWAITING_RECOVERY via POST .../start-compensation."""
     path = f"/v1/sagas/{trace_id}/steps/{step_span_id}/start-compensation"
-    body: dict[str, Any] = {"force": force}
+    body: dict[str, Any] = {"force": force, "skip_undo": skip_undo}
     if recovery_token is not None:
         body["recovery_token"] = recovery_token
     if reason is not None:

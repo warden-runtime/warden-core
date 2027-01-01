@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from common.agent_adapter import ExecutionStepError
 from common.compensation_context import WARDEN_TOOL_IDEMPOTENCY_KEY
+from common.error_codes import ErrorCode
 from common.plugins.registry import get_registry
 from common.utils import format_exception_chain
 from workers.gateway import sources
@@ -169,13 +170,14 @@ class Discovery:
         if not self.sessions:
             raise ExecutionStepError(
                 "MCP resource reads require at least one connected MCP source.",
-                error_details={"code": "MCP_SOURCES_REQUIRED", **details},
+                code=ErrorCode.MCP_SOURCES_REQUIRED,
+                error_details=details,
             )
         if not any(self.resource_coverage.values()):
             raise ExecutionStepError(
                 "No connected MCP source can satisfy required resource allowlist.",
+                code=ErrorCode.RESOURCE_REQUIRED_SOURCE_UNAVAILABLE,
                 error_details={
-                    "code": "RESOURCE_REQUIRED_SOURCE_UNAVAILABLE",
                     "source_resource_coverage": self.resource_coverage,
                     **details,
                 },
@@ -198,9 +200,8 @@ class Discovery:
         message = _missing_tools_message(missing, self.source_failures)
         raise ExecutionStepError(
             message,
+            code=ErrorCode.MCP_UNAVAILABLE,
             error_details={
-                "code": "MCP_UNAVAILABLE",
-                "message": message,
                 "missing_tools": missing,
                 "source_failures": self.source_failures,
             },

@@ -3,8 +3,8 @@
 import logging
 from typing import Any, Protocol
 
-from common.agent_adapter import ExecutionStepError, StepResult
-from common.error_details import build_step_error_details
+from common.agent_adapter import ExecutionStepError, OutputSchemaError, StepResult
+from common.error_codes import ErrorCode
 from common.governance import admit_and_validate
 from common.llm import ChatMessage
 from common.plugins.context import db_conn_from_injection, execution_scope_from_injection
@@ -14,8 +14,6 @@ from common.step_facts import StepFactsExtractionError, extract_step_facts
 from common.step_output import wrap_step_output_data
 
 logger = logging.getLogger(__name__)
-
-OUTPUT_SCHEMA_VALIDATION_FAILED = "OUTPUT_SCHEMA_VALIDATION_FAILED"
 
 
 class PayloadValidator(Protocol):
@@ -34,16 +32,7 @@ def admit_step_output(
         return admit_and_validate(payload, output_schema, label)
     except Exception as exc:
         logger.warning("Step output schema validation failed: %s", exc)
-        message = str(exc)
-        raise ExecutionStepError(
-            message,
-            error_details=build_step_error_details(
-                code=OUTPUT_SCHEMA_VALIDATION_FAILED,
-                message=message,
-                error=message,
-                validation="output_schema",
-            ),
-        ) from exc
+        raise OutputSchemaError(str(exc)) from exc
 
 
 def validate_structured_payload(
@@ -52,14 +41,9 @@ def validate_structured_payload(
     output_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
     if payload is None or payload == {}:
-        message = "Structured step output must be a non-empty JSON object."
         raise ExecutionStepError(
-            message,
-            error_details=build_step_error_details(
-                code="empty_structured_result",
-                message=message,
-                error="empty_structured_result",
-            ),
+            "Structured step output must be a non-empty JSON object.",
+            code=ErrorCode.EMPTY_STRUCTURED_RESULT,
         )
     return admit_step_output(payload, output_schema, label="step output (structured)")
 
@@ -77,18 +61,14 @@ def _reason_step_output_envelope(
     try:
         facts = extract_step_facts(tool_results, facts_extractors)
     except StepFactsExtractionError as exc:
-        details = build_step_error_details(
-            code=exc.code,
-            message=exc.message,
-            tool=exc.tool,
-            field=exc.field,
-        )
+        details: dict[str, Any] = {"field": exc.field}
         if exc.tool_result_preview:
             details["tool_result_preview"] = exc.tool_result_preview
         if exc.truncation_limit is not None:
             details["truncation_limit"] = exc.truncation_limit
         raise ExecutionStepError(
             exc.message,
+            code=exc.code,
             tool=exc.tool,
             error_details=details,
         ) from exc

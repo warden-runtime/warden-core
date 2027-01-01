@@ -9,6 +9,7 @@ from common.agent_adapter import (
     ExecutionStepError,
     StepResult,
 )
+from common.error_codes import ErrorCode
 from workers.adapter_resolver import resolve_adapter
 from workers.adapters.builtin import BuiltinAdapter
 
@@ -34,20 +35,23 @@ def test_compensation_result_output():
     assert result.output == {"rolled_back": True}
 
 
-def test_execution_step_error_carries_details():
-    """ExecutionStepError carries message, tool, and error_details for handler."""
+def test_execution_step_error_keeps_code_and_details_apart():
+    """The code is a field of its own; details hold the message and context."""
     err = ExecutionStepError(
-        "Tool failed", tool="get_weather", error_details={"error": "Timeout", "tool": "get_weather"}
+        "Tool failed",
+        code=ErrorCode.TOOL_INVOKE_FAILED,
+        tool="get_weather",
+        error_details={"attempts": 2},
     )
     assert str(err) == "Tool failed"
-    assert err.tool == "get_weather"
-    assert err.error_details == {"error": "Timeout", "tool": "get_weather"}
+    assert err.code is ErrorCode.TOOL_INVOKE_FAILED
+    assert err.error_details == {"message": "Tool failed", "attempts": 2, "tool": "get_weather"}
 
 
-def test_execution_step_error_default_error_details():
-    """ExecutionStepError builds error_details from message and tool if not provided."""
-    err = ExecutionStepError("Oops", tool="my_tool")
-    assert err.error_details == {"error": "Oops", "tool": "my_tool"}
+def test_execution_step_error_defaults():
+    err = ExecutionStepError("Oops")
+    assert err.code is ErrorCode.STEP_FAILED
+    assert err.error_details == {"message": "Oops"}
 
 
 def test_resolve_adapter_returns_builtin_adapter():

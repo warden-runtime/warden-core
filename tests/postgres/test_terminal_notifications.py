@@ -12,6 +12,7 @@ saga (the engine never emits that shape for a non-COMPLETED instance).
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from common.models import (
@@ -73,24 +74,21 @@ async def test_completed_saga_emits_saga_completed():
 
 async def test_failed_saga_emits_saga_failed():
     saga, steps = await _started(2)
-    await process_saga_event(
-        _event(saga, "STEP_FAILED", steps[0], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_event(saga, "STEP_FAILED", steps[0], error_code="TOOL_ERROR"))
 
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.FAILED
     (row,) = await _notifications(saga)
     assert row.event_type == "SAGA_FAILED"
-    assert row.payload["output"]["error_details"] == {"code": "TOOL_ERROR"}
+    assert row.payload["output"]["error_code"] == "TOOL_ERROR"
 
 
 async def test_compensated_saga_emits_saga_compensated():
     saga, steps = await _started(3)
     steps[0].compensation_definition = TEST_COMPENSATION_DEF
-    await steps[0].save(update_fields=["compensation_definition"])
+    steps[0].call_sent_at = datetime.now(UTC)
+    await steps[0].save(update_fields=["compensation_definition", "call_sent_at"])
     await process_saga_event(_event(saga, "STEP_COMPLETED", steps[0], output={"data": {}}))
-    await process_saga_event(
-        _event(saga, "STEP_FAILED", steps[1], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_event(saga, "STEP_FAILED", steps[1], error_code="TOOL_ERROR"))
     undo = await SagaStepInstance.get(compensates_span_id=steps[0].span_id)
     await process_saga_event(_event(saga, "STEP_COMPENSATED", undo, output={"data": {}}))
 

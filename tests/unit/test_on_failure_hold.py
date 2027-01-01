@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -148,11 +149,13 @@ async def test_start_compensation_conflict_when_not_on_hold():
 
 
 @pytest.mark.asyncio
-async def test_retry_forward_dirty_without_allow_destructive_raises():
+async def test_retry_forward_after_a_call_without_allow_destructive_raises():
     saga, steps = await create_saga_with_steps(step_count=1)
     step = steps[0]
-    step.status = StepStatus.TIMED_OUT
-    step.error_details = {"code": "TIMEOUT", "message": "timed out"}
+    step.status = StepStatus.FAILED
+    step.call_sent_at = datetime.now(UTC)
+    step.error_code = "STEP_TIMEOUT"
+    step.error_details = {"message": "timed out"}
     await step.save()
     saga.status = SagaStatus.AWAITING_RECOVERY
     await saga.save()
@@ -171,7 +174,8 @@ async def test_retry_forward_schedules_when_on_hold(mocker):
     saga, steps = await create_saga_with_steps(step_count=2)
     step = steps[1]
     step.status = StepStatus.FAILED
-    step.error_details = {"code": "TOOL_ERROR", "message": "boom"}
+    step.error_code = "TOOL_ERROR"
+    step.error_details = {"message": "boom"}
     step.on_failure_strategy = "await_operator"
     await step.save()
     saga.status = SagaStatus.AWAITING_RECOVERY
@@ -197,7 +201,8 @@ async def test_start_compensation_from_hold(mocker):
     saga, steps = await create_saga_with_steps(step_count=2)
     step = steps[1]
     step.status = StepStatus.FAILED
-    step.error_details = {"code": "TOOL_ERROR", "message": "boom"}
+    step.error_code = "TOOL_ERROR"
+    step.error_details = {"message": "boom"}
     await step.save()
     saga.status = SagaStatus.AWAITING_RECOVERY
     await saga.save()
@@ -215,15 +220,14 @@ async def test_start_compensation_from_hold(mocker):
     await saga.refresh_from_db()
     assert saga.status == SagaStatus.COMPENSATING
     compensate.assert_awaited_once()
-    assert compensate.await_args.kwargs["forward_seq"] == step.forward_seq - 1
+    assert compensate.await_args.kwargs["forward_seq"] == step.forward_seq
 
 
 async def _hold_at_awaiting_recovery(
     *,
     step_count: int = 1,
     fail_index: int = 0,
-    step_status: StepStatus = StepStatus.FAILED,
-    error_details: dict | None = None,
+    call_sent: bool = False,
 ):
     saga, steps = await create_saga_with_steps(step_count=step_count)
     for i, s in enumerate(steps):
@@ -231,9 +235,11 @@ async def _hold_at_awaiting_recovery(
             s.status = StepStatus.COMPLETED
             s.output_payload = {"data": {"ok": True}}
         elif i == fail_index:
-            s.status = step_status
+            s.status = StepStatus.FAILED
+            s.call_sent_at = datetime.now(UTC) if call_sent else None
             s.on_failure_strategy = "await_operator"
-            s.error_details = error_details or {"code": "TOOL_ERROR", "message": "boom"}
+            s.error_code = "TOOL_ERROR"
+            s.error_details = {"message": "boom"}
         else:
             s.status = StepStatus.PENDING
         await s.save()
@@ -285,12 +291,9 @@ async def test_retry_forward_then_step_completed_continues_forward(mocker):
 
 
 @pytest.mark.asyncio
-async def test_retry_forward_dirty_with_allow_destructive_schedules(mocker):
-    """2B. Dirty hold may retry when allow_destructive=true."""
-    saga, steps = await _hold_at_awaiting_recovery(
-        step_status=StepStatus.TIMED_OUT,
-        error_details={"code": "TIMEOUT", "message": "timed out"},
-    )
+async def test_retry_forward_after_a_call_with_allow_destructive_schedules(mocker):
+    """2B. A step that sent a call may retry when allow_destructive=true."""
+    saga, steps = await _hold_at_awaiting_recovery(call_sent=True)
     step = steps[0]
     trigger = mocker.patch("engine.recovery.trigger_step", new_callable=AsyncMock)
     result = await enqueue_retry_forward(
@@ -355,20 +358,20 @@ async def test_late_worker_results_ignored_while_awaiting_recovery():
             "saga_trace_id": saga.trace_id,
             "namespace": saga.namespace,
             "step_span_id": step.span_id,
-            "error_details": {"code": "LATE", "message": "stale failure"},
-            "output": {"code": "LATE"},
+            "error_code": "LATE",
+            "error_details": {"message": "stale failure"},
         }
     )
     await saga.refresh_from_db()
     await step.refresh_from_db()
     assert saga.status == SagaStatus.AWAITING_RECOVERY
     assert step.status == StepStatus.FAILED
-    assert step.error_details == {"code": "TOOL_ERROR", "message": "boom"}
+    assert (step.error_code, step.error_details) == ("TOOL_ERROR", {"message": "boom"})
 
 
 @pytest.mark.asyncio
-async def test_start_compensation_three_step_lifo_starts_at_prior_completed(mocker):
-    """5. After hold on step 3, start-compensation unwinds from step 2 (LIFO)."""
+async def test_start_compensation_walks_back_from_the_failed_step(mocker):
+    """5. After hold on step 3, start-compensation walks back from step 3."""
     saga, steps = await _hold_at_awaiting_recovery(step_count=3, fail_index=2)
     failed = steps[2]
     assert failed.forward_seq == 2
@@ -385,8 +388,8 @@ async def test_start_compensation_three_step_lifo_starts_at_prior_completed(mock
     assert result["status"] == "scheduled"
     await saga.refresh_from_db()
     assert saga.status == SagaStatus.COMPENSATING
-    # Clean failure: undo window starts at forward_seq-1 (step 2), then step 1.
-    assert compensate.await_args.kwargs["forward_seq"] == 1
+    # The walk itself passes over the failed step if it never sent a call.
+    assert compensate.await_args.kwargs["forward_seq"] == 2
 
 
 @pytest.mark.asyncio
@@ -407,6 +410,7 @@ async def test_consecutive_awaiting_recovery_cycles_clear_outbox_each_time(mocke
                     saga_trace_id=saga.trace_id,
                     step_span_id=step.span_id,
                     output={"error": label},
+                    error_code="TOOL_INVOKE_FAILED",
                     error_details={"error": label},
                 ),
             )
@@ -441,7 +445,8 @@ async def test_consecutive_awaiting_recovery_cycles_clear_outbox_each_time(mocke
                 "saga_trace_id": saga.trace_id,
                 "namespace": saga.namespace,
                 "step_span_id": step.span_id,
-                "error_details": {"code": "TOOL_ERROR", "message": attempt},
+                "error_code": "TOOL_ERROR",
+                "error_details": {"message": attempt},
                 "output": {"error": attempt},
             }
         )
@@ -468,6 +473,7 @@ async def test_consecutive_awaiting_recovery_cycles_clear_outbox_each_time(mocke
             saga_trace_id=saga.trace_id,
             step_span_id=step.span_id,
             output={"error": "final"},
+            error_code="TOOL_INVOKE_FAILED",
             error_details={"error": "final"},
         ),
     )

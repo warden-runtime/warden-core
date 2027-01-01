@@ -23,8 +23,8 @@ def _failed_step_items() -> dict:
                 "step_span_id": "1" * 16,
                 "worker": "github-triage",
                 "compensates_span_id": None,
+                "error_code": "NO_SUBMIT_CALL",
                 "error_details": {
-                    "code": "no_submit_call",
                     "message": "Agent did not call _submit",
                     "last_tool_errors": [
                         {"tool": "list_issues", "preview": "failed to list issues: bad repo"}
@@ -56,7 +56,7 @@ def test_list_steps_errors_prints_briefs(monkeypatch):
     result = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"])
     assert result.exit_code == 0
     assert "triage (seq 0):" in result.stdout
-    assert "no_submit_call" in result.stdout
+    assert "NO_SUBMIT_CALL" in result.stdout
     assert "failed to list issues" in result.stdout
 
 

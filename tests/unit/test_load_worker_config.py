@@ -102,8 +102,7 @@ async def test_handle_worker_command_missing_worker_emits_step_failed_and_finish
     ).first()
     assert failed is not None
     payload = failed.payload if isinstance(failed.payload, dict) else {}
-    output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
-    assert output.get("code") == "CATALOG_DEFINITION_NOT_FOUND"
+    assert payload.get("error_code") == "CATALOG_DEFINITION_NOT_FOUND"
 
 
 @pytest.mark.asyncio
@@ -149,7 +148,6 @@ async def test_handle_worker_command_inactive_worker_emits_step_failed_and_finis
     ).first()
     assert failed is not None
     payload = failed.payload if isinstance(failed.payload, dict) else {}
-    output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
-    assert output.get("code") == "INACTIVE_CATALOG_DEFINITION"
+    assert payload.get("error_code") == "INACTIVE_CATALOG_DEFINITION"
     with pytest.raises(InactiveCatalogDefinitionError):
         await load_worker_config("sleepy-worker", "default", "1.0.0")

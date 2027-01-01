@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import clamp_nonneg
 
 if TYPE_CHECKING:
@@ -78,19 +78,15 @@ def enforce_step_token_budget(
     """Abort the step when accumulated provider total_tokens exceed the budget."""
     if not max_step_tokens or usage_acc.total_tokens <= max_step_tokens:
         return
-    message = (
-        f"Step consumed {usage_acc.total_tokens} tokens, exceeding budget of {max_step_tokens}."
-    )
     raise ExecutionStepError(
         f"Step token budget of {max_step_tokens} exceeded (consumed {usage_acc.total_tokens}).",
-        error_details=build_step_error_details(
-            code="STEP_TOKEN_LIMIT_EXCEEDED",
-            message=message,
-            tokens_used=usage_acc.total_tokens,
-            max_step_tokens=max_step_tokens,
-            prompt_tokens=usage_acc.prompt_tokens,
-            completion_tokens=usage_acc.completion_tokens,
-        ),
+        code=ErrorCode.STEP_TOKEN_LIMIT_EXCEEDED,
+        error_details={
+            "tokens_used": usage_acc.total_tokens,
+            "max_step_tokens": max_step_tokens,
+            "prompt_tokens": usage_acc.prompt_tokens,
+            "completion_tokens": usage_acc.completion_tokens,
+        },
     )
 
 

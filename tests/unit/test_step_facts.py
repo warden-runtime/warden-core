@@ -8,8 +8,6 @@ import pytest
 from common.schemas.saga import StepFactsExtractor
 from common.step_facts import (
     DEFAULT_TOOL_RESULT_RECORD_LIMIT,
-    FACT_EXTRACTION_FAILED,
-    TOOL_RESULT_TRUNCATED,
     StepFactsExtractionError,
     extract_step_facts,
     validate_facts_extractors,
@@ -51,7 +49,7 @@ def test_extract_step_facts_fails_on_missing_jsonpath() -> None:
     tool_results = [{"tool": "list_issues", "result": '{"issues":[]}'}]
     with pytest.raises(StepFactsExtractionError) as exc_info:
         extract_step_facts(tool_results, [_LIST_ISSUES_SPEC])
-    assert exc_info.value.code == FACT_EXTRACTION_FAILED
+    assert exc_info.value.code == "FACT_EXTRACTION_FAILED"
     assert exc_info.value.field == "total_count"
 
 
@@ -70,7 +68,7 @@ def test_extract_step_facts_surfaces_plain_text_tool_error() -> None:
     ]
     with pytest.raises(StepFactsExtractionError) as exc_info:
         extract_step_facts(tool_results, [_LIST_ISSUES_SPEC])
-    assert exc_info.value.code == FACT_EXTRACTION_FAILED
+    assert exc_info.value.code == "FACT_EXTRACTION_FAILED"
     assert "returned an error (not JSON)" in exc_info.value.message
     assert exc_info.value.tool_result_preview is not None
     assert "Could not resolve" in exc_info.value.tool_result_preview
@@ -93,7 +91,7 @@ def test_extract_step_facts_detects_truncated_json_at_record_limit() -> None:
     tool_results = [{"tool": "list_issues", "result": truncated}]
     with pytest.raises(StepFactsExtractionError) as exc_info:
         extract_step_facts(tool_results, [_LIST_ISSUES_SPEC])
-    assert exc_info.value.code == TOOL_RESULT_TRUNCATED
+    assert exc_info.value.code == "TOOL_RESULT_TRUNCATED"
     assert exc_info.value.truncation_limit == DEFAULT_TOOL_RESULT_RECORD_LIMIT
     assert "truncated at the worker record limit" in exc_info.value.message
 

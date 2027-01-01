@@ -7,8 +7,14 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from common.agent_adapter import CompensationResult, ExecutionStepError, StepResult
+from common.agent_adapter import (
+    CompensationResult,
+    ExecutionStepError,
+    OutputSchemaError,
+    StepResult,
+)
 from common.compensation_context import forward_tool_idempotency_key
+from common.error_codes import ErrorCode
 from common.execution_timing import WorkerTimingAccumulator, elapsed_ms
 from common.governance import validate_against_schema
 from common.plugins.context import execution_scope_from_injection
@@ -23,11 +29,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _require_single_tool(tool_specs: list[dict[str, Any]], *, code: str) -> None:
+def _require_single_tool(tool_specs: list[dict[str, Any]], *, code: ErrorCode) -> None:
     if len(tool_specs) != 1:
         raise ExecutionStepError(
             f"Step requires exactly one tool; got {len(tool_specs)}",
-            error_details={"code": code, "got": len(tool_specs)},
+            code=code,
+            error_details={"got": len(tool_specs)},
         )
 
 
@@ -57,8 +64,8 @@ def _json_object(result: ToolResult) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ExecutionStepError(
             "Commit tool must return a JSON object for output.data",
+            code=ErrorCode.COMMIT_OUTPUT_NOT_OBJECT,
             tool=result.tool,
-            error_details={"code": "commit_output_not_object", "tool": result.tool},
         )
     return parsed
 
@@ -73,10 +80,8 @@ async def _call_only_tool(
     if len(gateway.tools) != 1:
         raise ExecutionStepError(
             "Commit step could not load exactly one MCP tool",
-            error_details={
-                "code": "commit_tool_load",
-                "loaded": [gateway.tool_id(tool.name) for tool in gateway.tools],
-            },
+            code=ErrorCode.COMMIT_TOOL_LOAD,
+            error_details={"loaded": [gateway.tool_id(tool.name) for tool in gateway.tools]},
         )
     name = gateway.tools[0].name
     tool = gateway.tool_id(name)
@@ -84,14 +89,20 @@ async def _call_only_tool(
         result = await gateway.call_exact(name, arguments, idempotency_key=idempotency_key)
     except ExecutionStepError as exc:
         details = _with_saga_ids(exc.error_details, scope)
-        raise ExecutionStepError(str(exc), tool=tool, error_details=details) from exc
+        raise ExecutionStepError(str(exc), code=exc.code, tool=tool, error_details=details) from exc
     except Exception as exc:
-        details = _with_saga_ids({"error": str(exc), "tool": tool}, scope)
-        raise ExecutionStepError(str(exc), tool=tool, error_details=details) from exc
-    if result.is_error:
-        details = {"code": "TOOL_OUTPUT_ERROR", "error": result.text, "tool": tool}
         raise ExecutionStepError(
-            result.text, tool=tool, error_details=_with_saga_ids(details, scope)
+            str(exc),
+            code=ErrorCode.TOOL_INVOKE_FAILED,
+            tool=tool,
+            error_details=_with_saga_ids({}, scope),
+        ) from exc
+    if result.is_error:
+        raise ExecutionStepError(
+            result.text,
+            code=ErrorCode.TOOL_OUTPUT_ERROR,
+            tool=tool,
+            error_details=_with_saga_ids({}, scope),
         )
     return result
 
@@ -109,7 +120,7 @@ async def run_commit_step(
 
     ``idempotency_key`` defaults to the stable forward key of the step instance.
     """
-    _require_single_tool(tool_specs, code="commit_tool_count")
+    _require_single_tool(tool_specs, code=ErrorCode.COMMIT_TOOL_COUNT)
     ctx = context or {}
     scope = execution_scope_from_injection(ctx)
     raw_timing = ctx.get("timing")
@@ -136,9 +147,7 @@ async def run_commit_step(
         try:
             validate_against_schema(data, output_schema, "commit step output (data)")
         except Exception as exc:
-            raise ExecutionStepError(
-                str(exc), error_details={"error": str(exc), "validation": "output_schema"}
-            ) from exc
+            raise OutputSchemaError(str(exc)) from exc
     return StepResult(output=wrap_step_output_data(data))
 
 
@@ -151,7 +160,7 @@ async def run_compensation_step(
     context: dict[str, Any] | None = None,
 ) -> CompensationResult:
     """Call the undo tool once, keyed so a repeated undo can be recognised downstream."""
-    _require_single_tool(tool_specs, code="compensation_tool_count")
+    _require_single_tool(tool_specs, code=ErrorCode.COMPENSATION_TOOL_COUNT)
     tool = str(tool_specs[0].get("name") or "")
     step = await run_commit_step(
         worker_definition=worker_definition,

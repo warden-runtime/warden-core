@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 
 # Only OpenAI has an error code for this; Claude and local servers just say it in the message.
 _OPENAI_CODE = "context_length_exceeded"
@@ -28,7 +28,6 @@ def context_overflow_error(exc: Exception) -> ExecutionStepError:
     )
     return ExecutionStepError(
         message,
-        error_details=build_step_error_details(
-            code="CONTEXT_OVERFLOW", message=message, provider_message=str(exc)[:500]
-        ),
+        code=ErrorCode.CONTEXT_OVERFLOW,
+        error_details={"provider_message": str(exc)[:500]},
     )

@@ -172,7 +172,8 @@ def test_show_step_failed_shows_error_details(monkeypatch):
         "order_index": 0,
         "step_span_id": _SPAN,
         "step_kind": "reason",
-        "error_details": {"code": "TOOL_ERROR", "message": "boom"},
+        "error_code": "TOOL_ERROR",
+        "error_details": {"message": "boom"},
     }
     monkeypatch.setattr(
         "cli._fetch_engine_get_json",
