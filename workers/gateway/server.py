@@ -143,11 +143,15 @@ class AgentAttempt:
                 self.tool_call_forwarded = True
             if self._timing is not None:
                 self._timing.add_ms("tool_ms", elapsed_ms(started))
-        self._record(name, arguments, text, refused=refused)
+        self._record(name, arguments, text, is_error=is_error, refused=refused)
         return _tool_reply(text, is_error)
 
-    def _record(self, name: str, arguments: dict[str, Any], text: str, *, refused: bool) -> None:
+    def _record(
+        self, name: str, arguments: dict[str, Any], text: str, *, is_error: bool, refused: bool
+    ) -> None:
         entry: dict[str, Any] = {"tool": self._gateway.tool_id(name), "result": text}
+        if is_error:
+            entry["is_error"] = True
         if refused:
             entry["rejected"] = True
         self.tool_results.append(entry)

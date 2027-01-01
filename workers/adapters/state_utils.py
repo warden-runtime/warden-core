@@ -10,14 +10,14 @@ _FENCE_PATTERN = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | r
 
 
 def tool_output_indicates_failure(output: str) -> bool:
-    """Delegate failure heuristics to the tool plugin registry (enterprise may override)."""
+    """Ask the tool plugin whether a reported tool error is one (enterprise may override)."""
     from common.plugins.registry import get_registry
 
     return get_registry().tools.tool_output_indicates_failure(output)
 
 
 def tool_output_is_recoverable(output: str) -> bool:
-    """Delegate recoverable-failure heuristics to the tool plugin registry.
+    """Ask the tool plugin whether the model should get a tool error instead of failing the step.
 
     Falls back to the OSS default when a custom plugin omits the hook.
     """

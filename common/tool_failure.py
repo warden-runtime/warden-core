@@ -1,4 +1,4 @@
-"""Default tool-output failure heuristics (OSS; override via ToolLifecycleHooks)."""
+"""What a failed tool call means for the step, and hints that help a model recover."""
 
 from __future__ import annotations
 
@@ -15,12 +15,6 @@ _INFRA_MESSAGE_MARKERS: tuple[str, ...] = (
     "no such container",
     "failed to create docker client",
     "connection refused",
-)
-
-# An MCP server refused the call. The gateway already checked the arguments against its schema.
-_REJECTED_CALL_MARKERS: tuple[str, ...] = (
-    "input validation error",
-    "invalid arguments for tool",
 )
 
 _HINT_OLD_TEXT = (
@@ -51,11 +45,8 @@ _HINT_APPLY_PATCH = (
 )
 
 
-def _is_pydantic_tool_validation_failure(lowered: str) -> bool:
-    """Match Pydantic v1/v2 validation messages (singular or plural), not MCP hard errors."""
-    if "input validation error" in lowered:
-        return False
-    return "validation error" in lowered
+def _is_argument_rejection(lowered: str) -> bool:
+    return "validation error" in lowered or "invalid arguments for tool" in lowered
 
 
 def _iter_exception_leaves(exc: BaseException) -> list[BaseException]:
@@ -122,22 +113,27 @@ def format_tool_invoke_exception(exc: BaseException) -> str:
 
 
 def default_tool_output_indicates_failure(output: str) -> bool:
-    """Return True when tool return text matches built-in failure patterns."""
+    """True when the text opens like an error message.
+
+    Only a hint: a tool says that it failed with ``isError``, which the gateway returns as
+    ``ToolResult.is_error``. Do not fail a step because of this.
+    """
     if not output or not isinstance(output, str):
         return False
-    lowered = output.strip().lower()
-    return (
-        lowered.startswith("mcp error")
-        or lowered.startswith("error:")
-        or any(marker in lowered for marker in _REJECTED_CALL_MARKERS)
+    return output.strip().lower().startswith(("error:", "mcp error"))
+
+
+def tool_result_is_error(entry: dict[str, Any]) -> bool:
+    """Whether a recorded tool result is an error: flagged as one, or a tool's unflagged message."""
+    return bool(entry.get("is_error")) or default_tool_output_indicates_failure(
+        entry.get("result") or ""
     )
 
 
 def looks_like_apply_patch_reject(output: str) -> bool:
     """True for apply_patch_sandbox JSON rejects (``{"ok": false, "phase": ...}``).
 
-    Those payloads do not match :func:`default_tool_output_indicates_failure`, so they
-    already stay in the transcript; we still treat them as recoverable for hints.
+    The tool returns them as ordinary results; they only get a hint.
     """
     if not output or not isinstance(output, str):
         return False
@@ -154,19 +150,9 @@ def looks_like_apply_patch_reject(output: str) -> bool:
 
 
 def default_tool_output_is_recoverable(output: str) -> bool:
-    """True when a tool failure should go back to the model instead of failing the step.
-
-    That is any error the tool itself reported. What stays fatal are failures of the
-    connection to the tool, and calls the MCP server rejected as malformed.
-    """
-    if not default_tool_output_indicates_failure(output):
-        return False
-    lowered = output.strip().lower()
-    if lowered.startswith("mcp error"):
-        return False
-    return not any(
-        marker in lowered for marker in (*_INFRA_MESSAGE_MARKERS, *_REJECTED_CALL_MARKERS)
-    )
+    """True: the model gets every error a tool reports. A broken connection raises instead."""
+    del output
+    return True
 
 
 def _patch_apply_hint_markers(lowered: str) -> bool:
@@ -188,7 +174,7 @@ _RECOVERABLE_HINT_RULES: tuple[tuple[Callable[[str], bool], str], ...] = (
         lambda lowered: "notadirectoryerror" in lowered or "not a directory" in lowered,
         _HINT_NOT_DIRECTORY,
     ),
-    (_is_pydantic_tool_validation_failure, _HINT_VALIDATION),
+    (_is_argument_rejection, _HINT_VALIDATION),
     (_patch_apply_hint_markers, _HINT_APPLY_PATCH),
 )
 
@@ -207,7 +193,7 @@ def recovery_hint_for_tool_output(output: str) -> str | None:
         return None
     if looks_like_apply_patch_reject(output):
         return _HINT_APPLY_PATCH
-    if not default_tool_output_is_recoverable(output):
+    if not default_tool_output_indicates_failure(output):
         return None
     return _recoverable_hint_for_lowered(output.strip().lower())
 

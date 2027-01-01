@@ -123,3 +123,13 @@ def test_failed_call_does_not_hide_an_earlier_result() -> None:
         [{"tool": "count", "into": "c", "fields": {"total": "$.total"}}],
     )
     assert facts == {"c": {"total": 3}}
+
+
+def test_flagged_error_does_not_hide_an_earlier_result_whatever_its_text() -> None:
+    tool_results = [
+        {"tool": "list_issues", "result": '{"totalCount": 3}'},
+        {"tool": "list_issues", "result": '{"message": "rate limited"}', "is_error": True},
+    ]
+    assert extract_step_facts(tool_results, [_LIST_ISSUES_SPEC]) == {
+        "list_issues": {"total_count": 3}
+    }

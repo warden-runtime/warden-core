@@ -11,6 +11,7 @@ from common.step_facts import extract_step_facts
 from common.utils import tool_call_args_to_dict
 from tests.fake_mcp import FakeMcpServer, FakeTool, gateway_for, install_servers
 from workers.adapters.react_loop import (
+    ReactLoopResult,
     _collect_last_tool_errors,
     run_react_loop,
 )
@@ -312,22 +313,56 @@ def test_collect_last_tool_errors_skips_plain_text_success():
     assert "MCP error: connection refused" in errors[0]["preview"]
 
 
-@pytest.mark.asyncio
-async def test_submit_mode_tool_failure_raises_before_no_submit():
-    mock_tool = MagicMock()
-    mock_tool.name = "sandbox_write"
-    mock_tool.ainvoke = AsyncMock(return_value="MCP error: connection refused")
-
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="sandbox_write", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await run_react_loop(
-            llm=llm,
+async def _run_lookup(monkeypatch, reply: str, *, is_error: bool) -> ReactLoopResult:
+    tool = FakeTool("lookup", reply=reply, is_error=is_error)
+    async with ToolGateway.open(
+        worker_definition=install_servers(monkeypatch, crm=FakeMcpServer([tool])),
+        tool_specs=[{"name": "lookup"}],
+    ) as gateway:
+        return await run_react_loop(
+            llm=_ScriptedLLM([_call("lookup"), _call("_submit", result={"ok": True})]),
             initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(mock_tool),
+            gateway=gateway,
             max_turns=5,
         )
-    details = exc_info.value.error_details or {}
-    assert details.get("code") == "TOOL_OUTPUT_ERROR"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "app.log:12 Input validation error: 'age' is required",
+        "The API answers 'Invalid arguments for tool' when ...",
+        "MCP error: connection refused",
+    ],
+)
+async def test_successful_result_may_contain_any_words(monkeypatch, text):
+    result = await _run_lookup(monkeypatch, text, is_error=False)
+    assert result.submit_payload == {"ok": True}
+    (entry,) = result.tool_results or []
+    assert "is_error" not in entry
+    assert entry["result"].startswith(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["search backend: connection refused", "Input validation error: 'id' is required"]
+)
+async def test_every_error_a_tool_reports_goes_to_the_model(monkeypatch, text):
+    result = await _run_lookup(monkeypatch, text, is_error=True)
+    assert result.submit_payload == {"ok": True}
+    (entry,) = result.tool_results or []
+    assert entry["is_error"] is True
+    assert entry["result"].startswith(f"Error: {text}")
+
+
+async def test_plugin_can_make_a_reported_error_fail_the_step(monkeypatch, mocker):
+    hook = mocker.patch(
+        "workers.adapters.state_utils.tool_output_is_recoverable", return_value=False
+    )
+    await _run_lookup(monkeypatch, "fine", is_error=False)
+    hook.assert_not_called()
+    with pytest.raises(ExecutionStepError) as exc_info:
+        await _run_lookup(monkeypatch, "sandbox is gone", is_error=True)
+    assert exc_info.value.error_details["code"] == "TOOL_OUTPUT_ERROR"
 
 
 @pytest.mark.asyncio
@@ -470,22 +505,6 @@ async def test_submit_mode_empty_submit_payload():
         max_turns=5,
     )
     assert result.submit_payload == {}
-
-
-@pytest.mark.asyncio
-async def test_submit_mode_tool_failure_raises():
-    mock_tool = MagicMock()
-    mock_tool.name = "some_tool"
-    mock_tool.ainvoke = AsyncMock(return_value="MCP error: connection refused")
-
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="some_tool", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError):
-        await run_react_loop(
-            llm=llm,
-            initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(mock_tool),
-            max_turns=5,
-        )
 
 
 @pytest.mark.asyncio
