@@ -443,6 +443,17 @@ def _steps_with_held_undo(items: list[dict[str, Any]]) -> dict[str, dict[str, st
     return held
 
 
+def _print_failed_undo_choice(item: dict[str, Any], *, trace_id: str | None) -> None:
+    forward_span = item.get("compensates_span_id")
+    if not forward_span:
+        return
+    trace = trace_id or "<trace_id>"
+    print("    Check whether this undo took effect. If it did, continue the rollback:")
+    print(f"    warden saga start-compensation {trace} {forward_span} --skip-undo")
+    print("    If it did not, send it again:")
+    print(f"    warden saga retry-compensation {trace} {item.get('step_span_id')}")
+
+
 def _print_saga_step_error_briefs(
     items: list[dict[str, Any]], held: dict[str, dict[str, str]], *, trace_id: str | None
 ) -> None:
@@ -451,6 +462,7 @@ def _print_saga_step_error_briefs(
         if it.get("status") == "FAILED":
             brief = format_step_error_brief(it.get("error_code"), it.get("error_details"))
             print(f"  {label}: {brief}")
+            _print_failed_undo_choice(it, trace_id=trace_id)
         span_id = str(it.get("step_span_id"))
         if span_id in held:
             values = ", ".join(f"{key} ({path})" for key, path in held[span_id].items())
@@ -1779,7 +1791,7 @@ def saga_start_compensation_cli(
     namespace: Annotated[str, typer.Option(help="Saga namespace.")] = "default",
     force: Annotated[
         bool,
-        typer.Option(help="Accepted for recovery idempotency parity; unused for this lever."),
+        typer.Option(help="With --skip-undo: release a worker claim on the failed undo."),
     ] = False,
     skip_undo: Annotated[
         bool,
@@ -1798,7 +1810,10 @@ def saga_start_compensation_cli(
         typer.Option(help="Optional operator note for audit hooks."),
     ] = None,
 ) -> None:
-    """Start compensation from AWAITING_RECOVERY via POST .../start-compensation."""
+    """Start compensation from AWAITING_RECOVERY via POST .../start-compensation.
+
+    With --skip-undo it also continues a rollback that ended because this step's undo failed.
+    """
     path = f"/v1/sagas/{trace_id}/steps/{step_span_id}/start-compensation"
     body: dict[str, Any] = {"force": force, "skip_undo": skip_undo}
     if recovery_token is not None:

@@ -2214,6 +2214,14 @@ async def handle_compensation_failed(
     if step and await _ignore_worker_result_for_spawn_undo(step, event, db_conn=db_conn):
         return
 
+    if step and step.status in (StepStatus.COMPENSATED, StepStatus.SKIPPED):
+        logger.info(
+            "Ignored late COMPENSATION_FAILED for undo step %s (status %s)",
+            event.step_span_id,
+            status_value(step.status),
+        )
+        return
+
     trace_ctx = _ingest_trace_context(event)
     if step:
         await finalize_step_execution_timing(step, worker_timing=event.timing, conn=db_conn)

@@ -143,7 +143,7 @@ If a worker dies after it sent a commit or undo call and before it reported the 
 | declares `warden_idempotency_key` in its `inputSchema`, or has the MCP annotation `idempotentHint` or `readOnlyHint` | sends the call again, with the same key |
 | says nothing | does **not** call it again; the step fails with `CALL_OUTCOME_UNKNOWN` |
 
-A commit step that fails this way follows the normal rules: its `compensation` runs, or `on_failure: await_operator` holds the saga. If it declares neither, earlier steps are undone and this call is left as it is, so set one of the two on commits that matter. An undo step that fails this way fails the saga: check the external system, then run `warden saga retry-compensation` if the undo still has to happen. An operator retry always sends the call.
+A commit step that fails this way follows the normal rules: its `compensation` runs, or `on_failure: await_operator` holds the saga. If it declares neither, earlier steps are undone and this call is left as it is, so set one of the two on commits that matter. An undo step that fails this way fails the saga: check the external system, then run `warden saga retry-compensation` if the undo still has to happen (this always sends the call), or `warden saga start-compensation TRACE_ID FORWARD_STEP_SPAN_ID --skip-undo` if it already did.
 
 Reason steps are different: a redelivered reason step starts over, and its agent may call tools again.
 
@@ -172,7 +172,7 @@ Warden freezes the worker **version** on the compensation command when it schedu
 | Event | Saga outcome |
 |-------|-------------|
 | `STEP_COMPENSATED` | LIFO continues: previous step compensation, or `SAGA_COMPENSATED` if done. |
-| `COMPENSATION_FAILED` | `SAGA_FAILED` — hard stop. |
+| `COMPENSATION_FAILED` | `SAGA_FAILED` — stops until an operator [retries or skips the undo](../cli/saga-recovery.md). |
 | Reaper `COMPENSATION_TIMEOUT` | Same as `COMPENSATION_FAILED` (enterprise governance worker). |
 | The undo needs a value the step never saved | `AWAITING_RECOVERY`: an operator [continues the rollback](#when-a-value-is-missing). |
 | Compensation schedule/build error | `SAGA_FAILED` — saga does not remain stuck in `COMPENSATING` without an outbox command. |

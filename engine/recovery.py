@@ -824,13 +824,48 @@ async def _undo_rows_exist(
     return await rows.using_db(conn).exists()
 
 
+async def _failed_undo(
+    saga: SagaInstance, forward: SagaStepInstance, *, conn: BaseDBAsyncClient
+) -> SagaStepInstance | None:
+    """The undo of ``forward`` whose failure ended the rollback, if that is what happened."""
+    if saga.status != SagaStatus.FAILED:
+        return None
+    return (
+        await SagaStepInstance.filter(
+            saga_trace_id=saga.trace_id,
+            compensates_span_id=forward.span_id,
+            status=StepStatus.FAILED,
+        )
+        .using_db(conn)
+        .select_for_update()
+        .first()
+    )
+
+
+async def _settle_failed_undo(
+    undo: SagaStepInstance, *, force: bool, conn: BaseDBAsyncClient
+) -> None:
+    """Mark the undo ``SKIPPED``. Its error stays on the row, as the reason for it."""
+    try:
+        await _command_finished(undo, force=force, conn=conn)
+    except RecoveryClaimActiveError as exc:
+        raise RecoveryConflictError("A worker is still running this undo.") from exc
+    await _forget_finished_undo_command(undo, conn=conn)
+    undo.status = StepStatus.SKIPPED
+    await save_fields(undo, conn=conn, fields=["status"])
+
+
 async def _skip_undo(
-    saga: SagaInstance, step: SagaStepInstance, *, conn: BaseDBAsyncClient
+    saga: SagaInstance, step: SagaStepInstance, *, force: bool, conn: BaseDBAsyncClient
 ) -> None:
     """Record that an operator took care of ``step``, so the walk passes it over."""
+    if step.step_kind != "spawn_sagas" and (undo := await _failed_undo(saga, step, conn=conn)):
+        await _settle_failed_undo(undo, force=force, conn=conn)
+        return
     if saga.status != SagaStatus.AWAITING_RECOVERY:
         raise RecoveryConflictError(
-            f"Saga status is {saga.status}; expected AWAITING_RECOVERY for skip_undo."
+            f"Saga status is {saga.status}; skip_undo needs AWAITING_RECOVERY, or FAILED with a "
+            "failed undo of this step."
         )
     if step.compensates_span_id is not None:
         raise RecoveryConflictError("skip_undo applies to forward steps only.")
@@ -1038,7 +1073,7 @@ async def _execute_start_compensation(
     )
     recovery_kind = _SKIP_UNDO if skip_undo else _START_COMPENSATION
     if skip_undo:
-        await _skip_undo(saga, step, conn=conn)
+        await _skip_undo(saga, step, force=force, conn=conn)
         start_seq = await _last_forward_seq(saga, conn=conn)
     else:
         if saga.status == SagaStatus.AWAITING_RECOVERY:
@@ -1107,7 +1142,7 @@ async def enqueue_start_compensation(
     skip_undo: bool = False,
     reason: str | None = None,
 ) -> dict[str, str]:
-    """Start compensation from a hold at AWAITING_RECOVERY."""
+    """Start compensation from AWAITING_RECOVERY, or go on after a failed undo (``skip_undo``)."""
     token = recovery_token or uuid.uuid4().hex
 
     async def apply(conn: BaseDBAsyncClient) -> dict[str, str]:

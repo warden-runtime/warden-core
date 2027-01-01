@@ -11,6 +11,7 @@ from common.messaging.postgres import _asyncpg_dsn
 from common.models import (
     OutboxEvent,
     ProcessedCommand,
+    ProcessedIngestEvent,
     SagaInstance,
     SagaStatus,
     SagaStepInstance,
@@ -23,6 +24,7 @@ from common.topics import TOPIC_WORKER_COMMANDS
 from engine.logic import process_saga_event
 from engine.recovery import (
     _build_compensation_command_for_step,
+    enqueue_compensation_retry,
     enqueue_retry_forward,
     enqueue_start_compensation,
 )
@@ -531,3 +533,51 @@ async def test_closing_a_step_and_permitting_a_call_exclude_each_other():
         process_saga_event(_failed(saga, steps[1])),
     )
     assert bool(await _undo_rows(saga)) is sent
+
+
+async def test_operator_settles_a_failed_undo_and_the_walk_goes_on():
+    saga, steps = await _saga(_done(2), compensated={0, 1}, sent={0, 1})
+    ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
+    skip = {**ids, "step_span_id": steps[1].span_id, "skip_undo": True}
+    await process_saga_event(_failed(saga, steps[2]))
+    [undo1] = await _undo_rows(saga)
+    with pytest.raises(RecoveryConflictError, match="COMPENSATING"):  # it may still succeed
+        await enqueue_start_compensation(**skip)
+
+    failure = {**_failed(saga, undo1), "event_type": "COMPENSATION_FAILED"}
+    await process_saga_event(failure)
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.FAILED
+    claim = await ProcessedCommand.create(
+        idempotency_key=undo1.idempotency_key, namespace=saga.namespace
+    )
+    with pytest.raises(RecoveryConflictError, match="still running"):
+        await enqueue_start_compensation(**skip)
+    await ProcessedCommand.filter(claim_token=claim.claim_token).update(result_emitted=True)
+    with pytest.raises(RecoveryConflictError, match="failed undo of this step"):
+        await enqueue_start_compensation(**{**skip, "step_span_id": steps[0].span_id})
+    await enqueue_start_compensation(**skip)
+
+    undo1, undo0 = await _undo_rows(saga)
+    assert (undo1.status, undo1.error_code) == (StepStatus.SKIPPED, "TOOL_ERROR")
+    assert (undo0.compensates_span_id, undo0.status) == (steps[0].span_id, StepStatus.COMPENSATING)
+    assert not await OutboxEvent.filter(  # the old undo command can never be delivered again
+        destination_topic=TOPIC_WORKER_COMMANDS, idempotency_key=undo1.idempotency_key
+    ).exists()
+    with pytest.raises(RecoveryConflictError, match="SKIPPED"):
+        await enqueue_compensation_retry(**ids, step_span_id=undo1.span_id)
+
+    await _fail_again(saga, undo1)
+    await process_saga_event(_compensated(saga, undo0))
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATED
+
+
+async def _fail_again(saga, undo) -> None:
+    """A second failure report for an undo the operator has settled changes nothing."""
+    await ProcessedIngestEvent.all().delete()
+    await process_saga_event({**_failed(saga, undo), "event_type": "COMPENSATION_FAILED"})
+    await undo.refresh_from_db()
+    assert undo.status == StepStatus.SKIPPED
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATING
