@@ -177,7 +177,6 @@ When registering custom registry hooks in a test, reset state explicitly:
 ```python
 from common.plugins import register_engine_hooks, reset_registry
 
-
 def test_my_hook():
     reset_registry()
     register_engine_hooks(MyHooks())
