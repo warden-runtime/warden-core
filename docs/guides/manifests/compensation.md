@@ -145,7 +145,11 @@ If a worker dies after it sent a commit or undo call and before it reported the 
 
 A commit step that fails this way follows the normal rules: its `compensation` runs, or `on_failure: await_operator` holds the saga. If it declares neither, earlier steps are undone and this call is left as it is, so set one of the two on commits that matter. An undo step that fails this way fails the saga: check the external system, then run `warden saga retry-compensation` if the undo still has to happen (this always sends the call), or `warden saga start-compensation TRACE_ID FORWARD_STEP_SPAN_ID --skip-undo` if it already did.
 
-Reason steps are different: a redelivered reason step starts over, and its agent may call tools again.
+The same happens when a worker is stopped for a deploy and a call outlasts `WORKER_SHUTDOWN_GRACE_SECONDS`. Set that longer than your slowest commit or undo call, and the container's stop timeout longer still.
+
+:::warning[Tools in a reason step can run twice]
+A redelivered reason step starts over, whichever agent runs it, and the agent may call the same tools again. Put anything that must not happen twice (payments, messages, deletions) in a commit step.
+:::
 
 ### The key
 

@@ -581,3 +581,22 @@ async def _fail_again(saga, undo) -> None:
     assert undo.status == StepStatus.SKIPPED
     await saga.refresh_from_db()
     assert saga.status == SagaStatus.COMPENSATING
+
+
+async def test_an_old_and_a_new_worker_never_both_send_the_call():
+    """The claim changes hands while both workers ask to send: exactly one of them may."""
+    for _ in range(20):
+        saga, steps = await _saga(_done(1), compensated=set(), sent=set())
+        key = steps[1].idempotency_key
+        ask = {"step_span_id": steps[1].span_id, "idempotency_key": key, "may_repeat": False}
+        old = await ProcessedCommand.create(idempotency_key=key, namespace=saga.namespace)
+
+        async def take_over(ask=ask, key=key, saga=saga) -> bool:
+            await ProcessedCommand.filter(idempotency_key=key).delete()
+            new = await ProcessedCommand.create(idempotency_key=key, namespace=saga.namespace)
+            return await record_call_sent(**ask, claim_token=new.claim_token)
+
+        sent = await asyncio.gather(
+            record_call_sent(**ask, claim_token=old.claim_token), take_over()
+        )
+        assert sum(sent) == 1
