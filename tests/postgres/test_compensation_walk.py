@@ -523,7 +523,10 @@ async def test_closing_a_step_and_permitting_a_call_exclude_each_other():
     claim = await ProcessedCommand.create(idempotency_key=key, namespace=saga.namespace)
     sent, _ = await asyncio.gather(
         record_call_sent(
-            step_span_id=steps[1].span_id, idempotency_key=key, claim_token=claim.claim_token
+            step_span_id=steps[1].span_id,
+            idempotency_key=key,
+            claim_token=claim.claim_token,
+            may_repeat=False,
         ),
         process_saga_event(_failed(saga, steps[1])),
     )

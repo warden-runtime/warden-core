@@ -36,7 +36,7 @@ warden saga retry-step <trace_id> <step_span_id>
 |------|-------------|
 | `--namespace` | Saga namespace (default `default`) |
 | `--force` | Release a non-stale worker claim blocking redelivery |
-| `--allow-destructive` | Required with `--force` on **commit** steps (duplicate side-effect risk) |
+| `--allow-destructive` | Required on **commit** steps with `--force`, or once the step has sent its tool call (duplicate side-effect risk) |
 | `--recovery-token` | Optional client idempotency token; duplicate CLI/HTTP calls with the same token and flags return the original **202** body |
 | `--reason` | Optional operator note (enterprise audit hooks) |
 

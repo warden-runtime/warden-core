@@ -50,8 +50,9 @@ class ToolNotAllowed(ToolCallRefused):
         )
 
 
-async def _allow_call() -> None:
+async def _allow_call(*, may_repeat: bool) -> None:
     """Permit for a gateway that runs outside a claimed command."""
+    del may_repeat
 
 
 @asynccontextmanager
@@ -186,7 +187,10 @@ class ToolGateway:
         admitted, problem = admit_model_arguments(
             arguments, tool=route.tool_id, input_schema=route.input_schema, bound=self._bound
         )
-        return await route.run(admitted, problem=problem, idempotency_key=None, permit=self._permit)
+        # An agent makes many calls: a redelivered step starts over, whatever it sent before.
+        return await route.run(
+            admitted, problem=problem, idempotency_key=None, permit=self._permit, may_repeat=True
+        )
 
     async def call_exact(
         self, name: str, arguments: dict[str, Any], *, idempotency_key: str | None
@@ -203,7 +207,9 @@ class ToolGateway:
             tool=route.tool_id,
             input_schema=route.input_schema,
         )
-        return await route.run(admitted, problem=problem, idempotency_key=key, permit=self._permit)
+        return await route.run(
+            admitted, problem=problem, idempotency_key=key, permit=self._permit, may_repeat=False
+        )
 
     async def _admit(self, name: str, arguments: dict[str, Any]) -> ToolRoute:
         route = self._routes.get(name)

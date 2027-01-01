@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     from tortoise.backends.base.client import BaseDBAsyncClient
 
-from tortoise.expressions import Subquery
+from tortoise.expressions import Q, Subquery
 
 from common.models import (
     OutboxEvent,
@@ -80,8 +80,13 @@ async def claim_still_owned(
     return await (query.using_db(conn) if conn is not None else query).first()
 
 
-async def record_call_sent(*, step_span_id: str, idempotency_key: str, claim_token: UUID) -> bool:
+async def record_call_sent(
+    *, step_span_id: str, idempotency_key: str, claim_token: UUID, may_repeat: bool
+) -> bool:
     """Record on the step that a tool call is about to leave. False: it must not.
+
+    Unless the call ``may_repeat``, it is also refused when this command already sent one: a
+    worker that had the command before got that far and never reported what came of it.
 
     The one statement checks that the step is still open for this command and that this worker
     still holds the claim. The engine locks the same row to close a step, so either it sees the
@@ -92,12 +97,26 @@ async def record_call_sent(*, step_span_id: str, idempotency_key: str, claim_tok
         claim_token=claim_token,
         result_emitted=False,
     ).values("idempotency_key")
-    recorded = await SagaStepInstance.filter(
+    open_step = SagaStepInstance.filter(
         span_id=step_span_id,
         idempotency_key__in=Subquery(held_command),
         status__in=[StepStatus.IN_PROGRESS, StepStatus.COMPENSATING],
-    ).update(call_sent_at=utc_now())
-    return bool(recorded)
+    )
+    if not may_repeat:
+        open_step = open_step.filter(
+            Q(call_sent_key__isnull=True) | Q(call_sent_key__not=idempotency_key)
+        )
+    return bool(await open_step.update(call_sent_at=utc_now(), call_sent_key=idempotency_key))
+
+
+async def call_already_sent(*, step_span_id: str, idempotency_key: str) -> bool:
+    """Whether this command sent a call and its step is still waiting for the result."""
+    return await SagaStepInstance.filter(
+        span_id=step_span_id,
+        idempotency_key=idempotency_key,
+        call_sent_key=idempotency_key,
+        status__in=[StepStatus.IN_PROGRESS, StepStatus.COMPENSATING],
+    ).exists()
 
 
 async def renew_claim(*, idempotency_key: str, claim_token: UUID, namespace: str) -> bool:

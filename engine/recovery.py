@@ -124,6 +124,14 @@ def _enforce_commit_force_gating(
         )
 
 
+def _enforce_sent_commit_gating(step: SagaStepInstance, *, allow_destructive: bool) -> None:
+    if step.step_kind == "commit" and step.call_sent_at is not None and not allow_destructive:
+        raise RecoveryConflictError(
+            "retry-step on a commit step that already sent its tool call requires "
+            "allow_destructive=true (risk of duplicate side effects)."
+        )
+
+
 async def _result_on_its_way(step: SagaStepInstance, *, conn: BaseDBAsyncClient) -> bool:
     """True when the worker reported a result that the engine has yet to ingest."""
     return (
@@ -539,6 +547,7 @@ async def _execute_step_retry(
             "worker_command_key": prior_key,
             "recovery_token": token,
         }
+    _enforce_sent_commit_gating(step, allow_destructive=allow_destructive)
     requeued = not finished and await _requeue_worker_outbox(
         namespace=namespace,
         idempotency_key=prior_key,
@@ -550,6 +559,7 @@ async def _execute_step_retry(
         step.error_code = None
         step.error_details = None
         step.pending_review_payload = None
+        step.call_sent_key = None  # the operator wants the call sent, again if need be
         clear_step_timing_fields(step)
         await save_fields(
             step,
@@ -559,6 +569,7 @@ async def _execute_step_retry(
                 "error_code",
                 "error_details",
                 "pending_review_payload",
+                "call_sent_key",
                 "execution_timing",
                 "pending_engine_timing",
                 "execution_usage",
@@ -713,8 +724,11 @@ async def _execute_compensation_retry(
     comp_step.error_code = None
     comp_step.error_details = None
     comp_step.end_time = None
+    comp_step.call_sent_key = None  # the operator wants the undo sent, again if need be
     await save_fields(
-        comp_step, conn=conn, fields=["status", "error_code", "error_details", "end_time"]
+        comp_step,
+        conn=conn,
+        fields=["status", "error_code", "error_details", "end_time", "call_sent_key"],
     )
     await _clear_compensation_ingest_dedup(trace_id, step_span_id, namespace=namespace, conn=conn)
     requeued = await _requeue_worker_outbox(

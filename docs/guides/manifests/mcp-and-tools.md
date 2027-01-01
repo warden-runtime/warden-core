@@ -185,11 +185,11 @@ If you do not control the server and a tool returns unbounded JSON, wrap it with
 
 ## Designing for at-least-once delivery
 
-Warden delivers worker commands **at-least-once** — see [Architecture — Idempotency](../../advanced/architecture.md#idempotency) for claim reap and engine dedup. A worker that crashes *after* calling your external API but *before* emitting a result may run the same step again when the claim is reaped.
+Warden delivers worker commands **at-least-once** — see [Architecture — Idempotency](../../advanced/architecture.md#idempotency) for claim reap and engine dedup. A worker that crashes *after* calling your external API but *before* emitting a result leaves a command that is delivered again when the claim is reaped.
 
-Assume retry, not exactly-once, when you author MCP tools and commit steps:
+A commit or undo call is not sent a second time unless the tool says that is safe — see [When a worker stops mid-call](compensation.md#when-a-worker-stops-mid-call). A reason step starts over. So, when you author MCP tools and commit steps:
 
-- Tools that bill, mutate infrastructure, or send messages must be **idempotent** or keyed in your external system. Warden sends a stable key with every commit and compensation call — see [Tool idempotency](compensation.md#tool-idempotency). Calls made by a reason step carry no key.
+- Tools that bill, mutate infrastructure, or send messages should be **idempotent** or keyed in your external system, and should say so (`idempotentHint` or the `warden_idempotency_key` argument). Warden can then recover from a crash by itself. Warden sends a stable key with every commit and compensation call — see [Tool idempotency](compensation.md#tool-idempotency). Calls made by a reason step carry no key.
 - Commit steps with side effects and compensation undo handlers share the same boundary — design handlers for safe retry.
 
 ## What's next

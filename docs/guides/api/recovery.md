@@ -46,7 +46,7 @@ Path segments `{trace_id}` and `{step_span_id}` identify the saga and step (see 
 By default, if an active worker process still holds a valid, **non-stale** claim on a step, the engine returns **202 Accepted** with `"status": "claim_active"`. This guardrail prevents accidentally double-delivering tasks while the original worker is still trying to finish. Wait for automatic reap or resend with `"force": true`.
 
 :::warning[Commit steps and `allow_destructive`]
-A **commit** step executes real MCP side effects. `"force": true` without `"allow_destructive": true` on a commit step returns **409**. Only set both when you accept the risk of the external action running twice.
+A **commit** step executes real MCP side effects. Without `"allow_destructive": true`, a commit step that already sent its tool call, or any commit step with `"force": true`, returns **409**. Only set it when you accept the risk of the external action running twice.
 :::
 
 Minimal retry (empty body):

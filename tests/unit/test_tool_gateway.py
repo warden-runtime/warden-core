@@ -563,7 +563,7 @@ async def test_a_permit_is_taken_only_for_a_call_that_will_be_sent(monkeypatch, 
     server = refund_server()
     sent_before: list[int] = []
 
-    async def permit_call() -> None:
+    async def permit_call(*, may_repeat: bool) -> None:
         sent_before.append(len(server.calls))
 
     claim = SimpleNamespace(permit_call=permit_call)
@@ -572,3 +572,29 @@ async def test_a_permit_is_taken_only_for_a_call_that_will_be_sent(monkeypatch, 
             await gateway.call("refund", {"account": "a", "amount": amount})
     assert sent_before == [0] * permits
     assert len(server.calls) == permits
+
+
+@pytest.mark.parametrize(
+    ("tool", "safe"),
+    [
+        ({}, False),
+        ({"annotations": mcp_types.ToolAnnotations(destructive_hint=False)}, False),
+        ({"annotations": mcp_types.ToolAnnotations(idempotent_hint=True)}, True),
+        ({"annotations": mcp_types.ToolAnnotations(read_only_hint=True)}, True),
+        ({"schema": KEYED_SCHEMA}, True),
+    ],
+)
+async def test_a_saga_authored_call_may_repeat_only_if_the_tool_says_so(monkeypatch, tool, safe):
+    asked: list[bool] = []
+
+    async def permit_call(*, may_repeat: bool) -> None:
+        asked.append(may_repeat)
+
+    context = {"claim": SimpleNamespace(permit_call=permit_call)}
+    arguments = {"account": "a", "amount": 5}
+    async with open_refund(monkeypatch, refund_server(**tool), context=context) as gateway:
+        await gateway.call_exact("refund", arguments, idempotency_key="k")
+        if "schema" not in tool:
+            await gateway.call("refund", arguments)  # an agent's call never counts as a repeat
+            assert asked.pop() is True
+    assert asked == [safe]

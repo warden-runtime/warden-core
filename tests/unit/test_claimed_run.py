@@ -245,9 +245,33 @@ async def test_step_that_lost_its_claim_reports_nothing(mocker, fast_heartbeat) 
 async def test_a_call_is_recorded_before_it_is_sent() -> None:
     step = await _running_step()
     assert step.call_sent_at is None
-    await (await _claim()).permit_call()
+    await (await _claim()).permit_call(may_repeat=False)
     await step.refresh_from_db()
     assert step.call_sent_at is not None
+
+
+async def _redelivered_after_its_call() -> HeldClaim:
+    """A worker sent the call and died; the reaper freed the command and another worker has it."""
+    await _running_step()
+    await (await _claim()).permit_call(may_repeat=False)
+    await ProcessedCommand.filter(idempotency_key=KEY).delete()
+    return await _claim()
+
+
+async def test_a_redelivered_command_does_not_send_its_call_again() -> None:
+    claim = await _redelivered_after_its_call()
+
+    async def act() -> StepResult:
+        await claim.permit_call(may_repeat=False)
+        raise AssertionError("the call was sent twice")
+
+    with pytest.raises(ExecutionStepError) as failure:
+        await asyncio.wait_for(run_while_claimed(act, claim=claim, timeout_s=60), 5)
+    assert failure.value.code == "CALL_OUTCOME_UNKNOWN"
+
+
+async def test_a_call_that_may_repeat_is_sent_again() -> None:
+    await (await _redelivered_after_its_call()).permit_call(may_repeat=True)
 
 
 async def test_calls_stop_as_soon_as_the_claim_is_gone() -> None:
@@ -256,10 +280,10 @@ async def test_calls_stop_as_soon_as_the_claim_is_gone() -> None:
     acted = []
 
     async def act_twice() -> StepResult:
-        await claim.permit_call()
+        await claim.permit_call(may_repeat=False)
         acted.append("while held")
         await ProcessedCommand.filter(idempotency_key=KEY).delete()
-        await claim.permit_call()
+        await claim.permit_call(may_repeat=False)
         acted.append("after losing it")
         return StepResult(output={})
 
@@ -284,7 +308,7 @@ async def test_no_call_leaves_for_a_step_the_engine_closed(closed_by) -> None:
 
     async def act() -> StepResult:
         await SagaStepInstance.filter(span_id=SPAN).update(**closed_by)
-        await claim.permit_call()
+        await claim.permit_call(may_repeat=False)
         acted.append("after it was closed")
         return StepResult(output={})
 
@@ -299,7 +323,7 @@ async def test_a_closed_step_finishes_its_command_without_a_result(mocker) -> No
     async def closed_meanwhile(**kwargs: object) -> StepResult:
         del kwargs
         await SagaStepInstance.filter(span_id=SPAN).update(status=StepStatus.FAILED)
-        await captured[0].permit_call()
+        await captured[0].permit_call(may_repeat=False)
         raise AssertionError("unreachable")
 
     captured: list[HeldClaim] = []

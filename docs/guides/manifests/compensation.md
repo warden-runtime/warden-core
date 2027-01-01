@@ -132,7 +132,22 @@ To avoid the stop, bind undo values to what exists however the step ends: `$.inp
 
 ## Tool idempotency
 
-Your cleanup workers talk to external APIs over the network, so your undo logic needs to be idempotent. Warden tries to schedule each compensation step once, but network blips, worker drops, or queue timeouts can cause the same cleanup command to run twice.
+Your cleanup workers talk to external APIs over the network, so make your undo logic idempotent wherever you can. It also has to cope with a step that never took effect.
+
+### When a worker stops mid-call
+
+If a worker dies after it sent a commit or undo call and before it reported the result, nobody knows whether the tool ran. Warden records each call before it leaves, so the next worker sees this. What it does depends on the tool:
+
+| The tool | Warden |
+|----------|--------|
+| declares `warden_idempotency_key` in its `inputSchema`, or has the MCP annotation `idempotentHint` or `readOnlyHint` | sends the call again, with the same key |
+| says nothing | does **not** call it again; the step fails with `CALL_OUTCOME_UNKNOWN` |
+
+A commit step that fails this way follows the normal rules: its `compensation` runs, or `on_failure: await_operator` holds the saga. If it declares neither, earlier steps are undone and this call is left as it is, so set one of the two on commits that matter. An undo step that fails this way fails the saga: check the external system, then run `warden saga retry-compensation` if the undo still has to happen. An operator retry always sends the call.
+
+Reason steps are different: a redelivered reason step starts over, and its agent may call tools again.
+
+### The key
 
 Every commit and compensation call carries an idempotency key that stays the same when the command is retried or redelivered:
 
@@ -146,7 +161,7 @@ The key reaches the MCP server in two places:
 - **Always** in the request's `_meta`, under `org.warden-runtime/idempotency-key`.
 - As the argument `warden_idempotency_key`, when the tool's `inputSchema` declares it.
 
-The key only helps if the server reads it and passes it to the downstream API as a deduplication token. A tool that ignores both places can repeat its side effect on a rerun.
+The key only helps if the server reads it and passes it to the downstream API as a deduplication token. Declare the argument or `idempotentHint` only if it does: Warden trusts both. A tool that reads the key from `_meta` should set `idempotentHint`.
 
 ## Worker snapshot
 

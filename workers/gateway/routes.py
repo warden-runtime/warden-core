@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -20,6 +19,8 @@ from workers.gateway.arguments import ToolArgumentsRejected, agent_facing_schema
 from workers.resource_runtime import normalize_resource_content
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from mcp import ClientSession
     from mcp.types import Tool as McpTool
     from workers.gateway.arguments import ArgumentProblem
@@ -27,8 +28,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Returns once a call may be sent, with that recorded.
-CallPermit = Callable[[], Awaitable[None]]
+
+class CallPermit(Protocol):
+    """Returns once a call may be sent, with that recorded."""
+
+    async def __call__(self, *, may_repeat: bool) -> None: ...
+
 
 # MCP request ``_meta`` key. Sent on every keyed call, whether or not the tool declares
 # a ``warden_idempotency_key`` argument.
@@ -67,6 +72,7 @@ class ToolRoute(Protocol):
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
         permit: CallPermit,
+        may_repeat: bool,
     ) -> ToolResult: ...
 
 
@@ -104,8 +110,9 @@ class VirtualRoute:
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
         permit: CallPermit,
+        may_repeat: bool,
     ) -> ToolResult:
-        del idempotency_key, permit
+        del idempotency_key, permit, may_repeat
         if problem is not None:
             raise_argument_problem(self.tool_id, problem)
         return ToolResult(tool=self.tool_id, text=await self.handler(arguments))
@@ -119,6 +126,7 @@ class McpRoute:
     tool_id: str
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
+    safe_to_repeat: bool
     session: ClientSession
     hooks: HookContext
 
@@ -143,6 +151,7 @@ class McpRoute:
             tool_id=mcp_tool.name,
             input_schema=input_schema,
             output_schema=output_schema,
+            safe_to_repeat=_safe_to_repeat(mcp_tool, input_schema),
             session=session,
             hooks=hooks,
         )
@@ -154,13 +163,14 @@ class McpRoute:
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
         permit: CallPermit,
+        may_repeat: bool,
     ) -> ToolResult:
         if self.hooks.scope is not None:
             await get_registry().tools.on_call_requested(
                 tool_name=self.tool_id, arguments=arguments, **self.hooks.kwargs
             )
         await self._report_input(problem)
-        await permit()
+        await permit(may_repeat=may_repeat or self.safe_to_repeat)
         result = await self._execute(arguments, idempotency_key)
         if not result.is_error:
             await self._check_output(result.text)
@@ -223,6 +233,14 @@ class McpRoute:
             raise
         if self.hooks.scope is not None:
             await hooks.on_output_validation_passed(tool_name=self.tool_id, **self.hooks.kwargs)
+
+
+def _safe_to_repeat(mcp_tool: McpTool, input_schema: dict[str, Any]) -> bool:
+    """Whether the tool says that the same call, sent twice, has the effect of one."""
+    if WARDEN_TOOL_IDEMPOTENCY_KEY in (input_schema.get("properties") or {}):
+        return True
+    hints = mcp_tool.annotations
+    return hints is not None and bool(hints.idempotent_hint or hints.read_only_hint)
 
 
 def with_idempotency_argument(
