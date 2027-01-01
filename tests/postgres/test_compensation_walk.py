@@ -492,6 +492,11 @@ async def test_a_completed_step_further_back_can_be_skipped_too():
     saga, steps = await _held_at_a_completed_step()
     ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
 
+    for wrong in (steps[1], steps[2]):  # would only stop at the same step again
+        with pytest.raises(RecoveryConflictError, match=f"'{steps[1].step_id}'.*skip_undo"):
+            await enqueue_start_compensation(**ids, step_span_id=wrong.span_id)
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.AWAITING_RECOVERY
     with pytest.raises(RecoveryConflictError, match="no undo left"):  # it never sent a call
         await enqueue_start_compensation(**ids, step_span_id=steps[2].span_id, skip_undo=True)
     await enqueue_start_compensation(**ids, step_span_id=steps[1].span_id, skip_undo=True)

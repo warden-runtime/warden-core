@@ -845,18 +845,37 @@ async def _last_forward_seq(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> i
     return int(cast("int", last))
 
 
+async def _steps_with_held_undo(
+    saga: SagaInstance, *, conn: BaseDBAsyncClient
+) -> list[SagaStepInstance]:
+    """Steps whose undo lacks a value and that no operator has settled yet."""
+    rows = await SagaStepInstance.filter(saga_trace_id=saga.trace_id).using_db(conn).all()
+    settled = {row.compensates_span_id for row in rows}
+    return [
+        row
+        for row in rows
+        if row.span_id not in settled and coerce_dict(row.error_details).get("undo_values_missing")
+    ]
+
+
+async def _assert_no_held_undo(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> None:
+    """Nothing can supply the missing value later: the same rollback would only stop again."""
+    held = await _steps_with_held_undo(saga, conn=conn)
+    if held:
+        raise RecoveryConflictError(
+            f"The rollback is waiting on step {held[0].step_id!r} (span {held[0].span_id}): its "
+            "undo needs a value that was never saved. Undo that step by hand, then run "
+            "start-compensation on it with skip_undo (CLI: --skip-undo)."
+        )
+
+
 async def _clear_held_undo(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> None:
     """The saga moves forward again, so no undo is waiting for an operator any more."""
-    rows = (
-        await SagaStepInstance.filter(saga_trace_id=saga.trace_id, error_details__isnull=False)
-        .using_db(conn)
-        .all()
-    )
-    for row in rows:
+    for row in await _steps_with_held_undo(saga, conn=conn):
         details = coerce_dict(row.error_details)
-        if details.pop("undo_values_missing", None) is not None:
-            row.error_details = details or None
-            await save_fields(row, conn=conn, fields=["error_details"])
+        del details["undo_values_missing"]
+        row.error_details = details or None
+        await save_fields(row, conn=conn, fields=["error_details"])
 
 
 async def _execute_retry_forward(
@@ -1008,6 +1027,8 @@ async def _execute_start_compensation(
         await _skip_undo(saga, step, conn=conn)
         start_seq = await _last_forward_seq(saga, conn=conn)
     else:
+        if saga.status == SagaStatus.AWAITING_RECOVERY:
+            await _assert_no_held_undo(saga, conn=conn)
         _assert_awaiting_recovery_forward(saga, step, recovery_kind=recovery_kind)
         start_seq = step.forward_seq
 
