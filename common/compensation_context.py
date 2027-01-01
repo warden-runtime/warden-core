@@ -7,11 +7,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from common.models import SagaInstance, SagaStepInstance
 
-from common.models import StepStatus
 from common.step_output import business_data_from_step_output, wrap_step_output_data
 from common.utils import coerce_dict
 
-# JSONPath / saga context key for rollback metadata (safe defaults on dirty failures).
+# JSONPath / saga context key for rollback metadata (available whatever the step returned).
 COMPENSATION_METADATA_KEY = "_compensation"
 
 # Argument name a tool can declare to receive the key external APIs dedupe on.
@@ -45,17 +44,11 @@ def forward_step_has_rollback_output(step: SagaStepInstance) -> bool:
     return bool(inner) if inner is not None else bool(merged)
 
 
-# The step failed, but what it did may have taken effect.
-RESULT_NOT_SAVED = "RESULT_NOT_SAVED"
-DIRTY_FAILURE_CODES = frozenset({"SYSTEM_CRASH", RESULT_NOT_SAVED})
-
-
-def is_dirty_forward_step(step: SagaStepInstance) -> bool:
-    """Forward step failed without a reliable completed output (timeout / crash / lost result)."""
-    if step.status == StepStatus.TIMED_OUT:
-        return True
-    details = step.error_details if isinstance(step.error_details, dict) else {}
-    return details.get("code") in DIRTY_FAILURE_CODES
+def failure_summary(step: SagaStepInstance) -> dict[str, Any] | None:
+    """Code and details in one object, for readers outside the step row. None if it did not fail."""
+    if step.error_code is None:
+        return None
+    return {**(coerce_dict(step.error_details) or {}), "code": step.error_code}
 
 
 def build_compensation_metadata(
@@ -66,7 +59,6 @@ def build_compensation_metadata(
 ) -> dict[str, Any]:
     """Structured rollback metadata for JSONPath context and tool fencing."""
     has_output = forward_step_has_rollback_output(forward)
-    dirty = is_dirty_forward_step(forward)
     return {
         "undo_span_id": undo_span_id,
         "forward_span_id": forward.span_id,
@@ -76,10 +68,12 @@ def build_compensation_metadata(
         "forward_loop_id": forward.loop_id,
         "forward_iteration": forward.iteration,
         "forward_status": str(forward.status),
+        "forward_idempotency_key": forward_tool_idempotency_key(
+            trace_id=forward.saga_trace_id, span_id=forward.span_id
+        ),
         "idempotency_key": idempotency_key,
         "has_forward_output": has_output,
         "blind_cleanup": not has_output,
-        "dirty_failure": dirty,
     }
 
 

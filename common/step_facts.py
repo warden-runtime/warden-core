@@ -9,20 +9,15 @@ from jsonpath_ng import parse
 from jsonpath_ng.exceptions import JsonPathParserError
 from pydantic import TypeAdapter, ValidationError
 
+from common.error_codes import ErrorCode
 from common.schemas.saga import StepFactsExtractor
-from common.tool_failure import (
-    default_tool_output_indicates_failure,
-    plain_text_tool_result_looks_like_error,
-)
+from common.tool_failure import plain_text_tool_result_looks_like_error, tool_result_is_error
 
 DEFAULT_TOOL_RESULT_RECORD_LIMIT = 8000
 """Legacy worker record cap; used only to detect truncated JSON in stored tool_results."""
 
 _TOOL_RESULT_PREVIEW_LEN = 500
 _TRUNCATION_POS_TOLERANCE = 64
-
-FACT_EXTRACTION_FAILED = "FACT_EXTRACTION_FAILED"
-TOOL_RESULT_TRUNCATED = "TOOL_RESULT_TRUNCATED"
 
 _STEP_FACTS_ADAPTER = TypeAdapter(list[StepFactsExtractor])
 
@@ -37,11 +32,11 @@ class StepFactsExtractionError(Exception):
         tool: str | None = None,
         field: str | None = None,
         tool_result_preview: str | None = None,
-        code: str | None = None,
+        code: ErrorCode = ErrorCode.FACT_EXTRACTION_FAILED,
         truncation_limit: int | None = None,
     ) -> None:
         super().__init__(message)
-        self.code = code or FACT_EXTRACTION_FAILED
+        self.code = code
         self.tool = tool
         self.field = field
         self.message = message
@@ -97,7 +92,7 @@ def _tool_results_index(tool_results: list[dict[str, Any]]) -> dict[str, dict[st
         if not isinstance(tool_name, str) or not tool_name.strip():
             continue
         name = tool_name.strip()
-        if name in indexed and default_tool_output_indicates_failure(entry.get("result") or ""):
+        if name in indexed and tool_result_is_error(entry):
             continue
         indexed[name] = entry
     return indexed
@@ -123,7 +118,7 @@ def _raise_truncated_tool_result(*, tool: str, raw: str) -> None:
         message,
         tool=tool,
         tool_result_preview=preview,
-        code=TOOL_RESULT_TRUNCATED,
+        code=ErrorCode.TOOL_RESULT_TRUNCATED,
         truncation_limit=limit,
     )
 
@@ -213,8 +208,6 @@ def extract_step_facts(
 
 __all__ = [
     "DEFAULT_TOOL_RESULT_RECORD_LIMIT",
-    "FACT_EXTRACTION_FAILED",
-    "TOOL_RESULT_TRUNCATED",
     "StepFactsExtractionError",
     "extract_step_facts",
     "facts_extractors_from_specs",

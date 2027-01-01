@@ -131,6 +131,7 @@ async def test_clear_worker_result_dedup_allows_step_failed_reemit():
         saga_trace_id=trace_id,
         step_span_id=span_id,
         output={"error": "first"},
+        error_code="TOOL_INVOKE_FAILED",
         error_details={"error": "first"},
     )
     await emit_saga_event(
@@ -157,6 +158,7 @@ async def test_clear_worker_result_dedup_allows_step_failed_reemit():
         saga_trace_id=trace_id,
         step_span_id=span_id,
         output={"error": "retry"},
+        error_code="TOOL_INVOKE_FAILED",
         error_details={"error": "retry"},
     )
     await emit_saga_event(

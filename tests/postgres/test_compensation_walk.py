@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
+
 import asyncpg
 import pytest
 from common.messaging.postgres import _asyncpg_dsn
-from common.models import OutboxEvent, SagaInstance, SagaStatus, SagaStepInstance, StepStatus
+from common.models import (
+    OutboxEvent,
+    ProcessedCommand,
+    SagaInstance,
+    SagaStatus,
+    SagaStepInstance,
+    StepStatus,
+)
 from common.plugins import register_engine_hooks
 from common.plugins.noop import NoOpEngineLifecycleHooks
+from common.processed_command_claim import record_call_sent
 from common.topics import TOPIC_WORKER_COMMANDS
 from engine.logic import process_saga_event
+from engine.recovery import (
+    _build_compensation_command_for_step,
+    enqueue_retry_forward,
+    enqueue_start_compensation,
+)
+from engine.recovery_errors import RecoveryConflictError
 from tests.factories import TEST_COMPENSATION_DEF, create_saga_with_steps
 from tests.unit.test_compensation_skip import (
     test_compensation_candidate_q_matches_python_predicates as _candidate_q_parity,
@@ -21,14 +38,23 @@ pytestmark = pytest.mark.postgres
 STEP_TABLE = "saga_step_instances"
 
 
-async def _saga(statuses: list[StepStatus], *, compensated: set[int], kinds=None):
-    """Saga whose step i has ``statuses[i]``; steps in ``compensated`` declare compensation."""
+async def _saga(
+    statuses: list[StepStatus], *, compensated: set[int], kinds=None, sent: set[int] | None = None
+):
+    """Saga whose step i has ``statuses[i]``; steps in ``compensated`` declare compensation.
+
+    Steps in ``sent`` (default: the completed ones) have sent a tool call.
+    """
     saga, steps = await create_saga_with_steps(step_count=len(statuses), status=SagaStatus.RUNNING)
     for i, step in enumerate(steps):
         step.status = statuses[i]
         step.compensation_definition = TEST_COMPENSATION_DEF if i in compensated else None
         step.step_kind = (kinds or {}).get(i, "reason")
-        await step.save(update_fields=["status", "compensation_definition", "step_kind"])
+        called = statuses[i] == StepStatus.COMPLETED if sent is None else i in sent
+        step.call_sent_at = datetime.now(UTC) if called else None
+        await step.save(
+            update_fields=["status", "compensation_definition", "step_kind", "call_sent_at"]
+        )
     return saga, steps
 
 
@@ -38,7 +64,7 @@ def _failed(saga, step, code: str = "TOOL_ERROR") -> dict:
         "saga_trace_id": saga.trace_id,
         "namespace": saga.namespace,
         "step_span_id": step.span_id,
-        "error_details": {"code": code},
+        "error_code": code,
     }
 
 
@@ -134,7 +160,7 @@ async def test_lifo_order_over_mixed_rows():
         StepStatus.SKIPPED,  # 2 declared, but never ran
         StepStatus.COMPLETED,  # 3 join_sagas: never compensated
         StepStatus.COMPLETED,  # 4 compensatable
-        StepStatus.IN_PROGRESS,  # 5 fails (clean → undo starts at 4)
+        StepStatus.IN_PROGRESS,  # 5 fails without having called anything
     ]
     saga, steps = await _saga(statuses, compensated={0, 2, 3, 4}, kinds={3: "join_sagas"})
 
@@ -155,12 +181,27 @@ async def test_lifo_order_over_mixed_rows():
     assert commands == 2
 
 
-@pytest.mark.parametrize("code", ["SYSTEM_CRASH", "RESULT_NOT_SAVED"])
-async def test_dirty_failure_includes_failing_step(code: str):
-    saga, steps = await _saga(_done(3), compensated={3})
+@pytest.mark.parametrize("code", ["TOOL_INVOKE_FAILED", "STEP_TIMEOUT", "no code we know"])
+@pytest.mark.parametrize("called", [True, False])
+async def test_failed_step_is_undone_if_it_sent_a_call(code: str, called: bool):
+    """Only the recorded call decides. What the failure is called changes nothing."""
+    saga, steps = await _saga(
+        _done(3), compensated={0, 3}, sent={0, 1, 2, 3} if called else {0, 1, 2}
+    )
     await process_saga_event(_failed(saga, steps[3], code=code))
     [undo] = await _undo_rows(saga)
-    assert undo.compensates_span_id == steps[3].span_id
+    assert undo.compensates_span_id == steps[3 if called else 0].span_id
+    await steps[3].refresh_from_db()
+    assert (steps[3].status, steps[3].error_code) == (StepStatus.FAILED, code)
+
+
+@pytest.mark.parametrize("called", [True, False])
+async def test_first_step_failure_undoes_itself_or_ends_the_saga(called: bool):
+    saga, steps = await _saga(_done(0), compensated={0}, sent={0} if called else set())
+    await process_saga_event(_failed(saga, steps[0]))
+    await saga.refresh_from_db()
+    assert saga.status == (SagaStatus.COMPENSATING if called else SagaStatus.FAILED)
+    assert len(await _undo_rows(saga)) == int(called)
 
 
 async def test_already_compensated_candidate_is_passed_over():
@@ -308,3 +349,182 @@ async def test_undo_command_snapshot_needs_no_worker_definition_row():
     payload = await _undo_command(saga, undo)
     assert payload["worker_snapshot"] == {"version": undo.worker_version}
     assert payload["worker_version"] == undo.worker_version
+
+
+# --- only records decide --------------------------------------------------------------------
+
+
+async def _roll_back(failure: dict) -> tuple:
+    """Fail the last of four steps with ``failure``; return everything Warden decided."""
+    saga, steps = await _saga(_done(3), compensated={0, 1, 3}, sent={0, 2, 3})
+    await process_saga_event({**_failed(saga, steps[3]), **failure})
+    seqs = {step.span_id: step.forward_seq for step in steps}
+    undone = []
+    while undo := await SagaStepInstance.get_or_none(
+        saga_trace_id=saga.trace_id,
+        compensates_span_id__isnull=False,
+        status=StepStatus.COMPENSATING,
+    ):
+        undone.append(seqs[undo.compensates_span_id])
+        await process_saga_event(_compensated(saga, undo))
+    await saga.refresh_from_db()
+    await steps[3].refresh_from_db()
+    return saga.status, steps[3].status, undone
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"error_code": code, "error_details": details, "output": details}
+        for code in ("STEP_FAILED", "STEP_TIMEOUT", "HUMAN_REJECTED", "timeout", "?")
+        for details in (
+            None,
+            {},
+            {"message": "TIMEOUT: deadline exceeded", "code": "TIMEOUT", "error": "timed out"},
+        )
+    ],
+)
+async def test_codes_and_messages_never_change_the_outcome(failure: dict):
+    assert await _roll_back(failure) == (SagaStatus.COMPENSATED, StepStatus.FAILED, [3, 0])
+
+
+# --- an undo that lacks a value -------------------------------------------------------------
+
+
+async def _held_for_a_missing_value():
+    saga, steps = await _saga(_done(2), compensated={0, 1, 2}, sent={0, 1, 2})
+    steps[2].compensation_definition = {
+        **TEST_COMPENSATION_DEF,
+        "with": {"payment_id": {"from": "$.steps.step_2.output.data.id"}},
+    }
+    steps[2].output_payload = None
+    await steps[2].save(update_fields=["compensation_definition", "output_payload"])
+    await process_saga_event(_failed(saga, steps[2]))
+    await saga.refresh_from_db()
+    return saga, steps
+
+
+async def test_undo_without_its_values_waits_for_an_operator():
+    saga, steps = await _held_for_a_missing_value()
+    assert saga.status == SagaStatus.AWAITING_RECOVERY
+    assert await _undo_rows(saga) == []
+    await steps[2].refresh_from_db()
+    assert steps[2].error_code == "TOOL_ERROR"
+    assert list(steps[2].error_details["undo_values_missing"]) == ["payment_id"]
+    assert not await OutboxEvent.filter(
+        saga_trace_id=saga.trace_id, destination_topic=TOPIC_WORKER_COMMANDS
+    ).exists()
+
+
+async def test_operator_skips_one_undo_and_the_walk_goes_on():
+    saga, steps = await _held_for_a_missing_value()
+    ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
+
+    with pytest.raises(RecoveryConflictError, match="allow_destructive"):
+        await enqueue_retry_forward(**ids, step_span_id=steps[2].span_id)
+    await enqueue_start_compensation(**ids, step_span_id=steps[2].span_id, skip_undo=True)
+
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATING
+    skipped, undo1 = await _undo_rows(saga)
+    assert (skipped.compensates_span_id, skipped.status) == (steps[2].span_id, StepStatus.SKIPPED)
+    assert (undo1.compensates_span_id, undo1.status) == (
+        steps[1].span_id,
+        StepStatus.COMPENSATING,
+    )
+    await process_saga_event(_compensated(saga, undo1))
+    await process_saga_event(_compensated(saga, (await _undo_rows(saga))[-1]))
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATED
+
+
+async def test_an_optional_undo_value_is_left_out_also_on_retry():
+    saga, steps = await _saga(_done(1), compensated={0}, sent={0})
+    steps[0].compensation_definition = {
+        **TEST_COMPENSATION_DEF,
+        "with": {"note": {"from": "$.input.note"}},
+        "inputs": {"note": {"required": False}},
+    }
+    await steps[0].save(update_fields=["compensation_definition"])
+    await process_saga_event(_failed(saga, steps[1]))
+
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATING
+    [undo] = await _undo_rows(saga)
+    assert undo.resolved_arguments == {}
+    assert (await _undo_command(saga, undo))["original_input"] == {}
+
+    await steps[0].refresh_from_db()
+    retried = await _build_compensation_command_for_step(
+        saga=saga, comp_step=undo, forward=steps[0]
+    )
+    assert retried.original_input == {}
+
+
+async def _held_at_a_completed_step():
+    saga, steps = await _saga(_done(2), compensated={0, 1}, sent={0, 1})
+    steps[1].compensation_definition = {
+        **TEST_COMPENSATION_DEF,
+        "with": {"payment_id": {"from": "$.steps.step_1.output.data.id"}},
+    }
+    await steps[1].save(update_fields=["compensation_definition"])
+    await process_saga_event(_failed(saga, steps[2]))
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.AWAITING_RECOVERY
+    return saga, steps
+
+
+async def test_going_forward_again_clears_the_held_undo():
+    saga, steps = await _held_at_a_completed_step()
+    await steps[1].refresh_from_db()
+    assert "undo_values_missing" in steps[1].error_details
+
+    await enqueue_retry_forward(
+        namespace=saga.namespace, trace_id=saga.trace_id, step_span_id=steps[2].span_id
+    )
+    await steps[1].refresh_from_db()
+    assert steps[1].error_details is None
+    assert steps[1].status == StepStatus.COMPLETED
+
+
+async def test_a_completed_step_further_back_can_be_skipped_too():
+    """The walk can stop at any step, not only at the one that failed."""
+    saga, steps = await _held_at_a_completed_step()
+    ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
+
+    for wrong in (steps[1], steps[2]):  # would only stop at the same step again
+        with pytest.raises(RecoveryConflictError, match=f"'{steps[1].step_id}'.*skip_undo"):
+            await enqueue_start_compensation(**ids, step_span_id=wrong.span_id)
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.AWAITING_RECOVERY
+    with pytest.raises(RecoveryConflictError, match="no undo left"):  # it never sent a call
+        await enqueue_start_compensation(**ids, step_span_id=steps[2].span_id, skip_undo=True)
+    await enqueue_start_compensation(**ids, step_span_id=steps[1].span_id, skip_undo=True)
+    assert [row.compensates_span_id for row in await _undo_rows(saga)] == [
+        steps[1].span_id,
+        steps[0].span_id,
+    ]
+
+
+async def test_no_way_forward_once_something_was_undone():
+    saga, steps = await _saga(_done(1), compensated={0}, sent={0})
+    await process_saga_event(_failed(saga, steps[1]))
+    await SagaInstance.filter(trace_id=saga.trace_id).update(status=SagaStatus.AWAITING_RECOVERY)
+    with pytest.raises(RecoveryConflictError, match="have been undone"):
+        await enqueue_retry_forward(
+            namespace=saga.namespace, trace_id=saga.trace_id, step_span_id=steps[1].span_id
+        )
+
+
+async def test_closing_a_step_and_permitting_a_call_exclude_each_other():
+    """Whoever gets the row first wins: never a call for a step whose undo was decided without it."""
+    saga, steps = await _saga(_done(1), compensated={1}, sent=set())
+    key = steps[1].idempotency_key
+    claim = await ProcessedCommand.create(idempotency_key=key, namespace=saga.namespace)
+    sent, _ = await asyncio.gather(
+        record_call_sent(
+            step_span_id=steps[1].span_id, idempotency_key=key, claim_token=claim.claim_token
+        ),
+        process_saga_event(_failed(saga, steps[1])),
+    )
+    assert bool(await _undo_rows(saga)) is sent

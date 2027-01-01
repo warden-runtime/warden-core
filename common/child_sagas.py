@@ -9,6 +9,7 @@ from typing import Any
 from jsonpath_ng import parse as parse_jsonpath
 from jsonpath_ng.exceptions import JsonPathParserError
 
+from common.error_codes import ErrorCode
 from common.models import SagaStatus
 from common.schemas.saga import MAX_CHILDREN_HARD_CAP
 
@@ -41,6 +42,14 @@ def jsonpath_first(document: Any, path: str) -> Any | None:
     return matches[0].value
 
 
+class SpawnItemsError(ValueError):
+    """The items to spawn from are unusable; ``code`` says why."""
+
+    def __init__(self, code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def resolve_items_from_context(items_from: str, context: dict[str, Any]) -> list[Any]:
     """Resolve ``items_from`` against saga context; must be a list (or empty)."""
     value = jsonpath_first(context, items_from)
@@ -65,20 +74,24 @@ def validate_spawn_items(
     """
     cap = DEFAULT_MAX_CHILDREN if max_children is None else max_children
     if not items:
-        raise ValueError("SPAWN_EMPTY_ITEMS: items_from resolved to an empty list")
+        raise SpawnItemsError(ErrorCode.SPAWN_EMPTY_ITEMS, "items_from resolved to an empty list")
     if len(items) > cap:
-        raise ValueError(f"TOO_MANY_CHILDREN: {len(items)} items exceeds max_children={cap}")
+        raise SpawnItemsError(
+            ErrorCode.TOO_MANY_CHILDREN, f"{len(items)} items exceeds max_children={cap}"
+        )
 
     validated: list[tuple[str, dict[str, Any]]] = []
     for index, raw in enumerate(items):
         if not isinstance(raw, dict):
-            raise ValueError(
-                f"SPAWN_ITEM_MISSING_ID: item at index {index} must be an object with string id"
+            raise SpawnItemsError(
+                ErrorCode.SPAWN_ITEM_MISSING_ID,
+                f"item at index {index} must be an object with string id",
             )
         item_id = raw.get("id")
         if not isinstance(item_id, str) or not item_id.strip():
-            raise ValueError(
-                f"SPAWN_ITEM_MISSING_ID: item at index {index} requires a non-empty string id"
+            raise SpawnItemsError(
+                ErrorCode.SPAWN_ITEM_MISSING_ID,
+                f"item at index {index} requires a non-empty string id",
             )
         validated.append((item_id.strip(), raw))
     return validated
@@ -125,6 +138,7 @@ def summarize_join_children(rows: Sequence[Any]) -> dict[str, int]:
 
 
 __all__ = [
+    "SpawnItemsError",
     "CHILD_TERMINAL",
     "DEFAULT_MAX_CHILDREN",
     "build_child_resolve_context",

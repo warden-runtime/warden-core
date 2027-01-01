@@ -223,7 +223,7 @@ async def test_run_step_raises_when_no_submit(mocker):
             tool_specs=[],
             context={},
         )
-    assert "no_submit_call" in str(exc_info.value.error_details or {})
+    assert exc_info.value.code == "NO_SUBMIT_CALL"
 
 
 @pytest.mark.asyncio
@@ -248,7 +248,7 @@ async def test_run_step_raises_when_no_submit_and_prose_content(mocker):
             tool_specs=[],
             context={},
         )
-    assert "no_submit_call" in str(exc_info.value.error_details or {})
+    assert exc_info.value.code == "NO_SUBMIT_CALL"
 
 
 @pytest.mark.asyncio
@@ -265,7 +265,7 @@ async def test_run_step_raises_when_submit_reserved_as_mcp_tool_name():
             tool_specs=[{"name": "_submit"}],
             context={},
         )
-    assert exc_info.value.error_details.get("code") == "reserved_tool_name"
+    assert exc_info.value.code == "RESERVED_TOOL_NAME"
 
 
 @pytest.mark.asyncio
@@ -287,7 +287,7 @@ async def test_run_step_raises_when_empty_submit(mocker):
             tool_specs=[],
             context={},
         )
-    assert "empty_submit_result" in str(exc_info.value.error_details or {})
+    assert exc_info.value.code == "EMPTY_STRUCTURED_RESULT"
 
 
 @pytest.mark.asyncio
@@ -386,7 +386,7 @@ async def test_run_step_raises_when_output_schema_validation_fails(mocker, monke
                 context={},
                 output_schema=output_schema,
             )
-        assert exc_info.value.error_details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
+        assert exc_info.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
     finally:
         monkeypatch.delenv("WARDEN_LLM_SCHEMA_RETRY_ENABLED", raising=False)
         get_settings.cache_clear()
@@ -470,9 +470,7 @@ def test_validate_submit_payload_still_fails_on_wrong_shape():
     }
     with pytest.raises(ExecutionStepError) as exc_info:
         _validate_submit_payload({"wrong": "shape"}, output_schema=schema)
-    details = exc_info.value.error_details or {}
-    assert details.get("validation") == "output_schema"
-    assert details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
+    assert exc_info.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
 
 
 @pytest.mark.asyncio
@@ -575,7 +573,7 @@ async def test_run_step_soft_retry_exhausted_raises_schema_code(mocker, monkeypa
                 context={"execution_scope": scope},
                 output_schema=output_schema,
             )
-        assert exc_info.value.error_details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
+        assert exc_info.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
         mock_after.assert_called_once()
         assert mock_after.call_args.kwargs.get("output_validation_failed")
     finally:

@@ -96,7 +96,9 @@ class MyAgentAdapter(AgentAdapterPort):
         return StepResult(output={"data": {...}})
 ```
 
-The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. `ToolCallRefused` covers a tool, resource, or skill the step does not allow, and arguments that do not fit. An MCP session your adapter opens itself is outside all of that.
+The gateway enforces the allowlist, `tools.bind`, the tool's schema, and tool hooks on each call. `ToolCallRefused` covers a tool, resource, or skill the step does not allow, and arguments that do not fit. It also records each call before sending it, which is how Warden knows that a step [needs its undo](../guides/manifests/compensation.md#which-steps-get-undone).
+
+An MCP session your adapter opens itself is outside all of that. If you must act without the gateway, await `context["claim"].permit_call()` before each side effect: it records the call, and does not return if the step is no longer yours.
 
 An adapter runs inside the worker process. To connect an agent that runs as its own service, you need no adapter: see [Bring your own agent](../guides/external-agents.md) (experimental).
 

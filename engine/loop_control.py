@@ -6,7 +6,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.loops import (
     LOOP_STATUS_EXHAUSTED,
     LOOP_STATUS_EXITED,
@@ -77,6 +77,7 @@ async def _fail_saga_after_successful_body(
     *,
     db_conn: BaseDBAsyncClient,
     trace_context: dict[str, Any] | None,
+    error_code: ErrorCode,
     error_details: dict[str, Any],
 ) -> None:
     """Terminal loop failure after a clean body pass: compensate including ``step``."""
@@ -97,11 +98,11 @@ async def _fail_saga_after_successful_body(
         conn=db_conn,
         trace_context=trace_context,
         event_type=AuditEngineEventType.SAGA_COMPENSATING,
-        reason=str(error_details.get("code") or "loop_terminal"),
+        reason=error_code.value,
     )
-    if not step.error_details:
-        step.error_details = error_details
-        await step.save(using_db=db_conn, update_fields=["error_details"])
+    step.error_code = error_code
+    step.error_details = error_details
+    await save_fields(step, conn=db_conn, fields=["error_code", "error_details"])
 
     await trigger_compensation(
         saga,
@@ -236,12 +237,8 @@ async def _evaluate_until_or_fail(
             step,
             db_conn=db_conn,
             trace_context=trace_context,
-            error_details=build_step_error_details(
-                code="UNTIL_EVALUATION_FAILED",
-                message=str(e),
-                loop_id=loop_id,
-                iteration=iteration,
-            ),
+            error_code=ErrorCode.UNTIL_EVALUATION_FAILED,
+            error_details={"message": str(e), "loop_id": loop_id, "iteration": iteration},
         )
         return None
 
@@ -321,16 +318,16 @@ async def handle_possible_loop_boundary(
             step,
             db_conn=db_conn,
             trace_context=trace_context,
-            error_details=build_step_error_details(
-                code="LOOP_EXHAUSTED",
-                message=(
+            error_code=ErrorCode.LOOP_EXHAUSTED,
+            error_details={
+                "message": (
                     f"Loop {loop_id!r} reached max_iterations={max_iterations} "
                     "without until.cel becoming true"
                 ),
-                loop_id=loop_id,
-                iteration=iteration,
-                max_iterations=max_iterations,
-            ),
+                "loop_id": loop_id,
+                "iteration": iteration,
+                "max_iterations": max_iterations,
+            },
         )
         return True
 

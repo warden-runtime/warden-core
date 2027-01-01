@@ -14,6 +14,8 @@ and recovery writes only the columns it changes.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from common.models import (
     SagaDefinition,
@@ -83,7 +85,8 @@ async def _linear_saga(n: int = 4, *, hitl_step: int | None = None):
     saga.frozen_steps = BLUEPRINT
     await saga.save(update_fields=["frozen_steps"])
     steps[0].compensation_definition = TEST_COMPENSATION_DEF
-    await steps[0].save(update_fields=["compensation_definition"])
+    steps[0].call_sent_at = datetime.now(UTC)
+    await steps[0].save(update_fields=["compensation_definition", "call_sent_at"])
     if hitl_step is not None:
         steps[hitl_step].hitl_required = True
         await steps[hitl_step].save(update_fields=["hitl_required"])
@@ -111,9 +114,7 @@ async def test_forward_hitl_and_compensation_events_never_read_the_blueprint(sql
         await process_saga_event(_ev(saga, "HUMAN_RETRY", steps[1]))
         await process_saga_event(_done(saga, steps[1]))  # held again
         await process_saga_event(_ev(saga, "HUMAN_APPROVED", steps[1]))
-        await process_saga_event(
-            _ev(saga, "STEP_FAILED", steps[2], error_details={"code": "TOOL_ERROR"})
-        )
+        await process_saga_event(_ev(saga, "STEP_FAILED", steps[2], error_code="TOOL_ERROR"))
         undo = await _undo_row(saga, steps[0])
         await process_saga_event(_ev(saga, "STEP_COMPENSATED", undo, output={"data": {}}))
         await process_saga_event(_ev(saga, "SAGA_COMPENSATED"))
@@ -139,13 +140,9 @@ async def test_rejection_completion_and_failed_compensation_never_read_the_bluep
         await process_saga_event(_ev(rejected, "HUMAN_REJECTED", r_steps[1]))
         await process_saga_event(_done(completed, c_steps[1]))  # last step → COMPLETED
         await process_saga_event(_ev(completed, "SAGA_COMPLETED"))
-        await process_saga_event(
-            _ev(failed, "STEP_FAILED", f_steps[1], error_details={"code": "TOOL_ERROR"})
-        )
+        await process_saga_event(_ev(failed, "STEP_FAILED", f_steps[1], error_code="TOOL_ERROR"))
         undo = await _undo_row(failed, f_steps[0])
-        await process_saga_event(
-            _ev(failed, "COMPENSATION_FAILED", undo, error_details={"code": "UNDO_ERROR"})
-        )
+        await process_saga_event(_ev(failed, "COMPENSATION_FAILED", undo, error_code="UNDO_ERROR"))
 
     assert _blueprint_reads(sql_recorder) == [], sql_recorder.describe()
     statuses = [
@@ -376,7 +373,7 @@ def _child_result(command, *, fail: bool) -> dict:
         "step_span_id": command.step_span_id,
     }
     if fail:
-        return {**ev, "event_type": "STEP_FAILED", "error_details": {"code": "TOOL_ERROR"}}
+        return {**ev, "event_type": "STEP_FAILED", "error_code": "TOOL_ERROR"}
     return {**ev, "event_type": "STEP_COMPLETED", "output": {"data": {"ok": True, "n": 1}}}
 
 
@@ -451,9 +448,7 @@ async def _held_saga():
     await process_saga_event(_done(saga, steps[0]))
     steps[1].on_failure_strategy = "await_operator"
     await steps[1].save(update_fields=["on_failure_strategy"])
-    await process_saga_event(
-        _ev(saga, "STEP_FAILED", steps[1], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_ev(saga, "STEP_FAILED", steps[1], error_code="TOOL_ERROR"))
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.AWAITING_RECOVERY
     return saga, steps
 
@@ -529,13 +524,9 @@ async def test_recovery_retry_compensation(sql_recorder, command):
     saga, steps = await _linear_saga(3)
     await process_saga_event(_ev(saga, "SAGA_STARTED"))
     await process_saga_event(_done(saga, steps[0]))
-    await process_saga_event(
-        _ev(saga, "STEP_FAILED", steps[1], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_ev(saga, "STEP_FAILED", steps[1], error_code="TOOL_ERROR"))
     undo = await _undo_row(saga, steps[0])
-    await process_saga_event(
-        _ev(saga, "COMPENSATION_FAILED", undo, error_details={"code": "UNDO_ERROR"})
-    )
+    await process_saga_event(_ev(saga, "COMPENSATION_FAILED", undo, error_code="UNDO_ERROR"))
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.FAILED
     if command == "absent":
         await OutboxEvent.filter(idempotency_key=undo.idempotency_key).delete()

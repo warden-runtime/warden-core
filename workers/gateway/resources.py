@@ -7,6 +7,7 @@ from asyncio import wait_for
 from typing import TYPE_CHECKING, Any
 
 from common.agent_adapter import ExecutionStepError
+from common.error_codes import ErrorCode
 from common.llm import ToolDefinition
 from common.plugins.registry import get_registry
 from common.utils import format_exception_chain
@@ -60,8 +61,8 @@ async def _read_from_sessions(
         )
     raise ExecutionStepError(
         f"MCP resource read failed for {uri!r}: {error}",
+        code=ErrorCode.RESOURCE_READ_FAILED,
         error_details={
-            "code": "RESOURCE_READ_FAILED",
             "resource_uri": uri,
             "error": error,
             "source_failures": failures,

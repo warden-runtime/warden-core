@@ -11,15 +11,8 @@ from tortoise.expressions import Q
 
 from common.models import StepStatus
 
-# Forward statuses that may have committed partial external effects (undo window).
-COMPENSATION_ELIGIBLE_STATUSES: frozenset[StepStatus] = frozenset(
-    {
-        StepStatus.COMPLETED,
-        StepStatus.FAILED,
-        StepStatus.TIMED_OUT,
-        StepStatus.IN_PROGRESS,
-    }
-)
+# A spawn creates its children in the transaction that leaves it in one of these.
+_SPAWNED_STATUSES: frozenset[StepStatus] = frozenset({StepStatus.COMPLETED, StepStatus.IN_PROGRESS})
 
 
 def _forward_has_compensation_pin(forward: SagaStepInstance) -> bool:
@@ -43,24 +36,41 @@ def forward_step_has_compensation(forward: SagaStepInstance) -> bool:
     return _forward_has_compensation_pin(forward)
 
 
-def forward_eligible_for_compensation(forward: SagaStepInstance) -> bool:
-    """Forward rows that may have committed partial external effects."""
-    return forward.status in COMPENSATION_ELIGIBLE_STATUSES
+def forward_may_have_acted(forward: SagaStepInstance) -> bool:
+    """Whether the step may have changed anything outside Warden. Read from records only.
+
+    How the step ended plays no part: a failed step whose call was sent may have acted, and a
+    step that never sent one has not.
+    """
+    if forward.step_kind == "spawn_sagas":
+        return forward.status in _SPAWNED_STATUSES
+    return forward.call_sent_at is not None
+
+
+def forward_needs_undo(forward: SagaStepInstance) -> bool:
+    """The one rule for what a rollback undoes."""
+    return forward_step_has_compensation(forward) and forward_may_have_acted(forward)
 
 
 def compensation_candidate_q() -> Q:
-    """SQL form of ``forward_step_has_compensation`` AND ``forward_eligible_for_compensation``.
+    """SQL form of ``forward_needs_undo``.
 
     Lets the LIFO walk ask the database for the next row that actually needs undo work instead
-    of loading every forward row in between. Keep in sync with the two predicates above
+    of loading every forward row in between. Keep in sync with the predicates above
     (parity is asserted in ``tests/unit/test_compensation_skip.py``).
     """
-    has_compensation = Q(step_kind="spawn_sagas") | (
-        (Q(compensation_definition__isnull=False) | Q(compensation_definition_name__isnull=False))
-        & ~Q(step_kind="join_sagas")
+    spawned = Q(
+        step_kind="spawn_sagas", status__in=sorted(status.value for status in _SPAWNED_STATUSES)
     )
-    eligible = Q(status__in=sorted(s.value for s in COMPENSATION_ELIGIBLE_STATUSES))
-    return has_compensation & eligible
+    undo_declared = Q(compensation_definition__isnull=False) | Q(
+        compensation_definition_name__isnull=False
+    )
+    sent = (
+        undo_declared
+        & Q(call_sent_at__isnull=False)
+        & ~Q(step_kind__in=["spawn_sagas", "join_sagas"])
+    )
+    return spawned | sent
 
 
 def undo_spec_from_forward(forward: SagaStepInstance) -> dict[str, Any]:

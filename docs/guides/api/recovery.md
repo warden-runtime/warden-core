@@ -111,6 +111,17 @@ curl -sS -X POST "$ENGINE_URL/v1/sagas/$TRACE_ID/steps/$COMPENSATION_STEP_SPAN_I
 
 CLI equivalent: `warden saga retry-compensation <trace_id> <step_span_id>`.
 
+## Continue a held saga
+
+For a saga at **`AWAITING_RECOVERY`**, `POST .../retry-forward` runs the failed step again and `POST .../start-compensation` rolls back. Both take the query parameters and body fields above, with these differences:
+
+| Endpoint | Field | Meaning |
+|----------|-------|---------|
+| `retry-forward` | `allow_destructive` | Required if the step already sent a tool call (`call_sent_at` is set). |
+| `start-compensation` | `skip_undo` | Do not undo this step: you settled it by hand. The rollback goes on with the steps before it. |
+
+`retry-forward` returns **409** once any step of the saga has been undone. When to use which: [Saga recovery (CLI)](../cli/saga-recovery.md#continue-a-held-saga).
+
 ## Not the same as HITL retry
 
 See the full [operator retry matrix](overview.md#operator-retry-matrix) — this page covers forward and compensation recovery only.

@@ -221,7 +221,7 @@ async def test_schedule_fails_step_on_when_eval_error():
     await step1.refresh_from_db()
     await saga.refresh_from_db()
     assert step1.status == StepStatus.FAILED
-    assert step1.error_details.get("code") == "WHEN_EVALUATION_FAILED"
+    assert step1.error_code == "WHEN_EVALUATION_FAILED"
     assert saga.status == SagaStatus.COMPENSATED
 
 

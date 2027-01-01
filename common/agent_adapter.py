@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from common.error_codes import ErrorCode
+
 if TYPE_CHECKING:
     from common.resource_specs import ResourceSpec
 
@@ -47,14 +49,29 @@ class CompensationResult(BaseModel):
 
 
 class ExecutionStepError(Exception):
-    """A step failed for a known reason; ``error_details`` is reported to the engine."""
+    """A step failed: ``code`` says why, ``error_details`` holds the message and context."""
 
     def __init__(
-        self, message: str, tool: str | None = None, error_details: dict[str, Any] | None = None
+        self,
+        message: str,
+        *,
+        code: ErrorCode = ErrorCode.STEP_FAILED,
+        tool: str | None = None,
+        error_details: dict[str, Any] | None = None,
     ):
         super().__init__(message)
+        self.code = code
         self.tool = tool
-        self.error_details = error_details or {"error": message, "tool": tool or "unknown"}
+        self.error_details: dict[str, Any] = {"message": message, **(error_details or {})}
+        if tool is not None:
+            self.error_details.setdefault("tool", tool)
+
+
+class OutputSchemaError(ExecutionStepError):
+    """The step's answer does not match its ``output_schema``."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code=ErrorCode.OUTPUT_SCHEMA_VALIDATION_FAILED)
 
 
 class AgentAdapterPort(ABC):

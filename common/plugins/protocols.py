@@ -515,14 +515,18 @@ class ToolLifecycleHooks(Protocol):
     ) -> None: ...
 
     def tool_output_indicates_failure(self, output: str) -> bool:
-        """Return True when tool return text should be treated as a failed invocation."""
+        """Return False when a reported tool error is not really one.
+
+        Only asked about results the tool flagged as errors (MCP ``isError``) and calls that
+        raised, never about successful results.
+        """
         ...
 
     def tool_output_is_recoverable(self, output: str) -> bool:
         """Return True when a failed tool output should be fed to the LLM instead of failing the step.
 
-        Only consulted when ``tool_output_indicates_failure`` is True (e.g. edit mismatches).
-        Transport / MCP / validation failures should remain False.
+        Only asked when ``tool_output_indicates_failure`` is True. Core returns True always.
+        Broken connections to a tool fail the step without asking.
         """
         ...
 

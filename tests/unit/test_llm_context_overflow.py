@@ -19,7 +19,7 @@ def _openai(endpoint: FakeEndpoint) -> OpenAIChatAdapter:
 
 
 def _code(exc_info: pytest.ExceptionInfo[ExecutionStepError]) -> str:
-    return (exc_info.value.error_details or {})["code"]
+    return exc_info.value.code
 
 
 async def test_openai_error_code():

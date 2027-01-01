@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from common.agent_adapter import ExecutionStepError
 from common.compensation_context import WARDEN_TOOL_IDEMPOTENCY_KEY
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.tool_arg_bind import overlay_bound_tool_arguments
 from common.utils import coerce_llm_json_from_schema, omit_disallowed_nulls
 from jsonschema import Draft202012Validator
@@ -45,10 +45,8 @@ class ToolArgumentsRejected(ToolCallRefused):
         message = f"Invalid arguments for tool {tool!r}: {reason}"
         super().__init__(
             message,
+            code=ErrorCode.TOOL_ARGUMENTS_INVALID,
             tool=tool,
-            error_details=build_step_error_details(
-                code="TOOL_ARGUMENTS_INVALID", message=message, tool=tool
-            ),
         )
 
 
@@ -215,10 +213,4 @@ def _hidden_arguments_at_fault(
 def _schema_unusable(tool: str, reason: str) -> ExecutionStepError:
     message = f"MCP tool {tool!r} publishes an input schema that cannot be enforced: {reason}"
     logger.error(message)
-    return ExecutionStepError(
-        message,
-        tool=tool,
-        error_details=build_step_error_details(
-            code="TOOL_SCHEMA_INVALID", message=message, tool=tool
-        ),
-    )
+    return ExecutionStepError(message, code=ErrorCode.TOOL_SCHEMA_INVALID, tool=tool)

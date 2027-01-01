@@ -20,7 +20,7 @@ from common.agent_adapter import (
     ExecutionStepError,
     StepResult,
 )
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import WorkerTimingAccumulator
 from common.llm import ChatMessage
 from common.plugins.context import execution_scope_from_injection
@@ -39,8 +39,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CONTRACT_VERSION = "2026-12"
-AGENT_ERROR = "AGENT_ERROR"
-AGENT_FAILED = "AGENT_FAILED"
 
 _MAX_ATTEMPTS = 3
 _RETRY_DELAYS_S = (1.0, 4.0)
@@ -79,9 +77,7 @@ class _Outcome:
 
 
 def _agent_error(message: str, *, retryable: bool, **extra: Any) -> _Outcome:
-    error = ExecutionStepError(
-        message, error_details=build_step_error_details(code=AGENT_ERROR, message=message, **extra)
-    )
+    error = ExecutionStepError(message, code=ErrorCode.AGENT_ERROR, error_details=extra)
     return _Outcome(error=error, retryable=retryable)
 
 
@@ -110,9 +106,8 @@ def _read_reply(status: int, body: bytes) -> _Outcome:
     return _Outcome(
         error=ExecutionStepError(
             message,
-            error_details=build_step_error_details(
-                code=AGENT_FAILED, message=message, agent_code=reply.error.code
-            ),
+            code=ErrorCode.AGENT_FAILED,
+            error_details={"agent_code": reply.error.code},
         )
     )
 
@@ -123,10 +118,7 @@ def _request_headers(agent: ExternalAgentConfig) -> dict[str, str]:
         token = os.environ.get(agent.auth_env, "").strip()
         if not token:
             message = f"agent.auth_env names {agent.auth_env}, which is not set on the worker"
-            raise ExecutionStepError(
-                message,
-                error_details=build_step_error_details(code="AGENT_AUTH_MISSING", message=message),
-            )
+            raise ExecutionStepError(message, code=ErrorCode.AGENT_AUTH_MISSING)
         headers["Authorization"] = f"Bearer {token}"
     inject(headers)
     return headers

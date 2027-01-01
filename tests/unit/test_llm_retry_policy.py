@@ -63,9 +63,10 @@ def _quota_error() -> openai.RateLimitError:
     ],
 )
 def test_failed_model_calls_have_a_code(exc: Exception, code: str) -> None:
-    details = reason_step_error(exc, phase="agent_invoke").error_details
-    assert details["code"] == code
-    assert details["message"] == details["error"] == str(exc)
+    error = reason_step_error(exc, phase="agent_invoke")
+    details = error.error_details
+    assert error.code == code
+    assert details["message"] == str(exc)
     assert details.get("http_status") == getattr(exc, "status_code", None)
 
 

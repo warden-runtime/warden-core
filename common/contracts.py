@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from common.error_codes import ErrorCode
 from common.resource_specs import ResourceSpec
 
 _CONTRACT_CONFIG = ConfigDict(populate_by_name=True, use_enum_values=True, extra="forbid")
@@ -158,29 +159,10 @@ WorkerCommand = DoStepCommand | DoCommitCommand | DoCompensationCommand
 # 4. EVENT CONTRACTS (Worker -> Orchestrator outbox payload)
 # =========================================================
 class ReaperTimeoutErrorDetails(BaseModel):
-    """Outbox STEP_FAILED output/error_details when the reaper enforces a step timeout."""
+    """``error_details`` of a STEP_FAILED sent because a step ran out of time."""
 
-    error: str = "Timeout enforced by reaper"
-    code: Literal["TIMEOUT"] = "TIMEOUT"
+    message: str = "Timeout enforced by reaper"
     source: Literal["reaper"] = "reaper"
-
-    model_config = _INGEST_CONFIG
-
-
-class ReaperStepTimedOutOutput(BaseModel):
-    """output_payload persisted on SagaStepInstance when reaper marks TIMED_OUT."""
-
-    error: str = "Timeout enforced by reaper"
-    code: Literal["408"] = "408"
-
-    model_config = _INGEST_CONFIG
-
-
-class ReaperStepTimedOutDbError(BaseModel):
-    """error_details persisted on SagaStepInstance when reaper marks TIMED_OUT."""
-
-    source: Literal["reaper"] = "reaper"
-    reason: Literal["execution_timeout"] = "execution_timeout"
 
     model_config = _INGEST_CONFIG
 
@@ -197,6 +179,7 @@ class StepFailedResultEvent(WorkerResultEvent):
     """Reply from Worker when a step fails (or reaper timeout)."""
 
     type: Literal[EventType.STEP_FAILED] = EventType.STEP_FAILED
+    error_code: ErrorCode
     error_details: dict[str, Any] | None = None
 
 
@@ -207,7 +190,11 @@ def step_failed_from_reaper_timeout(
     step_span_id: str,
     timeout_error: ReaperTimeoutErrorDetails | None = None,
 ) -> StepFailedResultEvent:
-    """Build a STEP_FAILED outbox event from the reaper timeout contract."""
+    """Build the STEP_FAILED event for a step that ran out of time.
+
+    Send only this event and leave the step row alone: the engine is what marks it ``FAILED``,
+    and it ignores the event if the row is already closed.
+    """
     details = timeout_error or ReaperTimeoutErrorDetails()
     wire = details.model_dump(mode="json")
     return StepFailedResultEvent(
@@ -215,6 +202,7 @@ def step_failed_from_reaper_timeout(
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
         output=wire,
+        error_code=ErrorCode.STEP_TIMEOUT,
         error_details=wire,
     )
 
@@ -235,16 +223,15 @@ class CompensationFailedEvent(WorkerResultEvent):
     """Worker reported that a compensation step failed."""
 
     type: Literal[EventType.COMPENSATION_FAILED] = EventType.COMPENSATION_FAILED
+    error_code: ErrorCode
     error_details: dict[str, Any] | None = None
 
 
 class ReaperCompensationTimeoutErrorDetails(BaseModel):
     """Outbox COMPENSATION_FAILED error_details when the reaper enforces an undo SLA."""
 
-    code: Literal["COMPENSATION_TIMEOUT"] = "COMPENSATION_TIMEOUT"
-    error: str = "Compensation step exceeded timeout_seconds."
+    message: str = "Compensation step exceeded timeout_seconds."
     source: Literal["reaper"] = "reaper"
-    reason: Literal["compensation_timeout"] = "compensation_timeout"
 
     model_config = _INGEST_CONFIG
 
@@ -264,6 +251,7 @@ def compensation_failed_from_reaper_timeout(
         saga_trace_id=saga_trace_id,
         step_span_id=step_span_id,
         output=wire,
+        error_code=ErrorCode.COMPENSATION_TIMEOUT,
         error_details=wire,
     )
 
@@ -334,6 +322,7 @@ class SagaStartedEvent(BaseSagaIngestEvent):
 
 class StepFailedEvent(StepLevelSagaIngestEvent):
     event_type: Literal["STEP_FAILED"] = "STEP_FAILED"
+    error_code: str = Field(default=ErrorCode.STEP_FAILED, min_length=1, max_length=64)
     error_details: dict[str, Any] | None = None
     output: dict[str, Any] | None = None
 
@@ -365,6 +354,7 @@ class SagaFailedIngestEvent(BaseSagaIngestEvent):
 
 class CompensationFailedIngestEvent(StepLevelSagaIngestEvent):
     event_type: Literal["COMPENSATION_FAILED"] = "COMPENSATION_FAILED"
+    error_code: str = Field(default=ErrorCode.COMPENSATION_FAILED, min_length=1, max_length=64)
     error_details: dict[str, Any] | None = None
     output: dict[str, Any] | None = None
 

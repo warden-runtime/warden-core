@@ -86,8 +86,8 @@ During an incident, pick the row that matches the step and saga status — do no
 | HITL approve/reject | `POST .../decision` | `warden review approve` / `reject` | `AWAITING_HUMAN` | `AWAITING_HUMAN` | Human decision to continue or reject |
 | Forward recovery | `POST .../retry-step` | `warden saga retry-step` | `IN_PROGRESS` (stuck) | `RUNNING` | Worker/claim/outbox stall after automatic reap window; use `--force` if a non-stale claim still blocks redelivery |
 | Compensation recovery | `POST .../retry-compensation` | `warden saga retry-compensation` | failed/stuck comp | `COMPENSATING` | Undo step failed or stalled |
-| Post-failure retry | `POST .../retry-forward` | `warden saga retry-forward` | `FAILED` / `TIMED_OUT` | `AWAITING_RECOVERY` | Re-run the failed forward step after `on_failure: await_operator`; dirty failures need `--allow-destructive` |
-| Post-failure compensate | `POST .../start-compensation` | `warden saga start-compensation` | `FAILED` / `TIMED_OUT` | `AWAITING_RECOVERY` | Begin LIFO undo from the held failure instead of retrying forward |
+| Post-failure retry | `POST .../retry-forward` | `warden saga retry-forward` | `FAILED` | `AWAITING_RECOVERY` | Re-run the failed forward step after `on_failure: await_operator`; needs `--allow-destructive` if the step already sent a tool call |
+| Post-failure compensate | `POST .../start-compensation` | `warden saga start-compensation` | `FAILED` | `AWAITING_RECOVERY` | Begin LIFO undo from the held failure instead of retrying forward. `--skip-undo` passes over a step you settled by hand |
 
 **Not in this matrix:** LLM transient backoff (`WARDEN_LLM_RETRY_*` in [Configuration](../../getting-started/configuration.md)) and saga restart (`warden start saga`). A bare `retry-step` returns **`claim_active`** when a worker still holds a non-stale claim — wait for automatic reap or pass `--force` (`--allow-destructive` on commit steps). Full recovery ladder: [Saga recovery](saga-recovery.md).
 

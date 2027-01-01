@@ -152,8 +152,8 @@ def test_enforce_step_token_budget_raises_with_forensics():
     acc.add(TokenUsage(prompt_tokens=70, completion_tokens=30, total_tokens=100))
     with pytest.raises(ExecutionStepError) as exc_info:
         enforce_step_token_budget(acc, 50)
-    details = exc_info.value.error_details or {}
-    assert details["code"] == "STEP_TOKEN_LIMIT_EXCEEDED"
+    details = exc_info.value.error_details
+    assert exc_info.value.code == "STEP_TOKEN_LIMIT_EXCEEDED"
     assert details["tokens_used"] == 100
     assert details["max_step_tokens"] == 50
     assert details["prompt_tokens"] == 70

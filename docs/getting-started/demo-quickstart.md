@@ -76,7 +76,7 @@ Inspect the result:
 warden show step <TRACE_ID> --step-id step1 --namespace default
 ```
 
-Expect `output_payload.data.summary` to be a non-empty string. If the model returns unparseable JSON, the step fails with `structured_output_failed` or `empty_structured_result` (see failure table below).
+Expect `output_payload.data.summary` to be a non-empty string. If the model returns unparseable JSON, the step fails with `STRUCTURED_OUTPUT_FAILED` or `EMPTY_STRUCTURED_RESULT` (see failure table below).
 
 After the saga completes, compare timing to your mock demo run — use the same `show step` command; the `timing` block (or `--json` → `timing`) is what changed:
 
@@ -158,11 +158,11 @@ Warden checks credentials at runtime, not at deploy.
 
 | Symptom | Likely cause |
 |---------|--------------|
-| `code: structured_output_failed` | Model did not return parseable JSON — common on weak local models; retry or use OpenAI for smoke tests |
-| `error: empty_structured_result` | Model returned `{}` — check prompt and provider structured-output support |
-| `error: no_submit_call` | Step uses default `react` adapter but model replied with text only — set `agent-adapter: simple` or steer model to `_submit` |
-| `error: empty_submit_result` | `react` step: model called `_submit` with `{}` |
-| Step `FAILED`; `warden list steps … --errors` shows `worker_config_load_failed (No API key found for openai…)` | Missing `OPENAI_API_KEY` in the worker container — set it in `.env`, run `docker compose up -d worker`, then start a new saga or `warden saga retry-step`. Confirm with `docker compose exec worker printenv OPENAI_API_KEY`. |
+| `STRUCTURED_OUTPUT_FAILED` | Model did not return parseable JSON — common on weak local models; retry or use OpenAI for smoke tests |
+| `EMPTY_STRUCTURED_RESULT` | Model returned `{}` — check prompt and provider structured-output support |
+| `NO_SUBMIT_CALL` | Step uses default `react` adapter but model replied with text only — set `agent-adapter: simple` or steer model to `_submit` |
+| `EMPTY_STRUCTURED_RESULT` on a `react` step | Model called `_submit` with `{}` |
+| Step `FAILED`; `warden list steps … --errors` shows `WORKER_CONFIG_LOAD_FAILED (No API key found for openai…)` | Missing `OPENAI_API_KEY` in the worker container — set it in `.env`, run `docker compose up -d worker`, then start a new saga or `warden saga retry-step`. Confirm with `docker compose exec worker printenv OPENAI_API_KEY`. |
 | Step `FAILED`; connection or timeout errors in `show step` | Ollama unreachable from the worker container — [Local LLM under Docker (Ollama)](configuration.md#local-llm-under-docker-ollama): `OLLAMA_HOST`, `extra_hosts`, and `WARDEN_LOCAL_LLM_BASE_URL`; restart the worker after edits |
 
 ```bash
@@ -171,7 +171,7 @@ warden list steps --trace-id <TRACE_ID> --errors
 warden show step <TRACE_ID> --step-id <STEP_ID>
 ```
 
-Failed rows are marked `FAILED*` in the default table. Use `--errors` for a one-line summary (`structured_output_failed`, `no_submit_call`, etc.) without `--json`.
+Failed rows are marked `FAILED*` in the default table. Use `--errors` for a one-line summary (`STRUCTURED_OUTPUT_FAILED`, `NO_SUBMIT_CALL`, etc.) without `--json`.
 
 Worker logs: [Troubleshooting → Local stack diagnostics](troubleshooting.md#local-stack-diagnostics) (`make doctor` or `docker compose logs worker --tail=50`).
 

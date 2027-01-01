@@ -180,7 +180,9 @@ async def deploy(agent_url: str, *, timeout_seconds: int = 30, **step: Any) -> d
         output_schema=OUTPUT_SCHEMA,
     )
     await SagaStepInstance.filter(span_id=SPAN).update(
-        timeout_seconds=timeout_seconds, facts_extractors=step.get("facts") or []
+        idempotency_key=KEY,
+        timeout_seconds=timeout_seconds,
+        facts_extractors=step.get("facts") or [],
     )
     return {
         "type": "DO_STEP",
@@ -199,7 +201,8 @@ async def deploy(agent_url: str, *, timeout_seconds: int = 30, **step: Any) -> d
 
 async def reported() -> dict[str, Any]:
     [event] = await OutboxEvent.filter(destination_topic=TOPIC_ORCHESTRATOR_EVENTS)
-    return {"event": event.event_type, **event.payload["output"]}
+    code = {"code": event.payload["error_code"]} if "error_code" in event.payload else {}
+    return {"event": event.event_type, **code, **event.payload["output"]}
 
 
 async def run(agent: Any, **options: Any) -> dict[str, Any]:

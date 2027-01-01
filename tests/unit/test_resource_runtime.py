@@ -23,14 +23,14 @@ def test_compile_resource_allowlist_supports_parameterized_uri():
 def test_compile_resource_allowlist_rejects_missing_uri():
     with pytest.raises(ExecutionStepError) as exc_info:
         compile_resource_allowlist([{"description": "missing uri"}])
-    assert exc_info.value.error_details.get("code") == "RESOURCE_SPEC_INVALID"
+    assert exc_info.value.code == "RESOURCE_SPEC_INVALID"
 
 
 def test_resource_allowlist_rejects_disallowed_uri():
     allowlist = compile_resource_allowlist([{"uri": "file:///policies/fraud-v3.md"}])
     with pytest.raises(ExecutionStepError) as exc_info:
         allowlist.assert_allowed("file:///policies/other.md")
-    assert exc_info.value.error_details.get("code") == "RESOURCE_NOT_ALLOWED"
+    assert exc_info.value.code == "RESOURCE_NOT_ALLOWED"
 
 
 def test_resource_allowlist_rejects_ambiguous_templates():
@@ -42,7 +42,7 @@ def test_resource_allowlist_rejects_ambiguous_templates():
     )
     with pytest.raises(ExecutionStepError) as exc_info:
         overlapping.match_template("file:///profiles/abc")
-    assert exc_info.value.error_details.get("code") == "RESOURCE_URI_AMBIGUOUS"
+    assert exc_info.value.code == "RESOURCE_URI_AMBIGUOUS"
 
 
 def test_normalize_resource_content_flattens_text_and_blob():
@@ -83,7 +83,7 @@ def test_validate_and_bind_resource_uri_mismatch_fails():
             "postgres://risk/profiles/t-2",
             {"tenant_id": "t-1"},
         )
-    assert exc_info.value.error_details.get("code") == "RESOURCE_URI_VAR_MISMATCH"
+    assert exc_info.value.code == "RESOURCE_URI_VAR_MISMATCH"
 
 
 def test_validate_and_bind_resource_uri_missing_saga_var_fails():
@@ -93,7 +93,7 @@ def test_validate_and_bind_resource_uri_missing_saga_var_fails():
             "postgres://risk/profiles/t-2",
             {},
         )
-    assert exc_info.value.error_details.get("code") == "RESOURCE_URI_VAR_MISSING"
+    assert exc_info.value.code == "RESOURCE_URI_VAR_MISSING"
 
 
 @pytest.mark.parametrize(
@@ -111,4 +111,4 @@ def test_validate_and_bind_resource_uri_traversal_fails(uri: str):
             uri,
             {"tenant_id": "tenant-a"},
         )
-    assert exc_info.value.error_details.get("code") == "RESOURCE_URI_TRAVERSAL"
+    assert exc_info.value.code == "RESOURCE_URI_TRAVERSAL"

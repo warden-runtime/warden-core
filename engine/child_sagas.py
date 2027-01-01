@@ -13,6 +13,7 @@ from common.catalog_errors import (
 )
 from common.child_sagas import (
     CHILD_TERMINAL,
+    SpawnItemsError,
     build_child_resolve_context,
     child_start_idempotency_key,
     jsonpath_first,
@@ -20,7 +21,9 @@ from common.child_sagas import (
     summarize_join_children,
     validate_spawn_items,
 )
+from common.compensation_context import failure_summary
 from common.contracts import StepFailedEvent
+from common.error_codes import ErrorCode
 from common.loops import parse_executable_step
 from common.models import (
     EventType,
@@ -43,6 +46,7 @@ from engine.api.saga_start import (
 )
 from engine.saga_rows import load_saga_fields, lock_saga
 from engine.step_writes import save_fields
+from engine.undo_rows import create_engine_undo_row
 from engine.utils import resolve_parameters_spec
 
 if TYPE_CHECKING:
@@ -83,23 +87,11 @@ def parse_join_step(saga: SagaInstance, step_id: str) -> JoinSagasStep:
     return parsed
 
 
-def _spawn_validation_error_code(message: str) -> str:
-    for known in (
-        "SPAWN_EMPTY_ITEMS",
-        "TOO_MANY_CHILDREN",
-        "SPAWN_ITEM_MISSING_ID",
-        "SPAWN_RESULT_FROM_REQUIRED",
-    ):
-        if known in message:
-            return known
-    return "SPAWN_VALIDATION_ERROR"
-
-
 async def _fail_spawn_step(
     *,
     saga: SagaInstance,
     step: SagaStepInstance,
-    code: str,
+    code: ErrorCode,
     message: str,
     db_conn: BaseDBAsyncClient,
 ) -> None:
@@ -110,7 +102,8 @@ async def _fail_spawn_step(
         namespace=saga.namespace,
         event_type=EventType.STEP_FAILED.value,
         step_span_id=step.span_id,
-        error_details={"code": code, "message": message},
+        error_code=code,
+        error_details={"message": message},
     )
     await _apply_step_failure_lifecycle(saga, step, synthetic, db_conn)
 
@@ -228,12 +221,13 @@ async def execute_spawn_sagas(
         items = resolve_items_from_context(spec.items_from, saga.context or {})
         validated = validate_spawn_items(items, max_children=spec.max_children)
     except ValueError as exc:
-        msg = str(exc)
         await _fail_spawn_step(
             saga=saga,
             step=step,
-            code=_spawn_validation_error_code(msg),
-            message=msg,
+            code=(
+                exc.code if isinstance(exc, SpawnItemsError) else ErrorCode.SPAWN_VALIDATION_ERROR
+            ),
+            message=str(exc),
             db_conn=db_conn,
         )
         return
@@ -254,9 +248,9 @@ async def execute_spawn_sagas(
             saga=saga,
             step=step,
             code=(
-                "SPAWN_CHILD_DEFINITION_INACTIVE"
+                ErrorCode.SPAWN_CHILD_DEFINITION_INACTIVE
                 if exc.kind == "saga"
-                else "SPAWN_CHILD_HYDRATE_FAILED"
+                else ErrorCode.SPAWN_CHILD_HYDRATE_FAILED
             ),
             message=str(exc),
             db_conn=db_conn,
@@ -267,9 +261,9 @@ async def execute_spawn_sagas(
             saga=saga,
             step=step,
             code=(
-                "SPAWN_CHILD_DEFINITION_NOT_FOUND"
+                ErrorCode.SPAWN_CHILD_DEFINITION_NOT_FOUND
                 if exc.kind == "saga"
-                else "SPAWN_CHILD_HYDRATE_FAILED"
+                else ErrorCode.SPAWN_CHILD_HYDRATE_FAILED
             ),
             message=str(exc),
             db_conn=db_conn,
@@ -279,7 +273,7 @@ async def execute_spawn_sagas(
         await _fail_spawn_step(
             saga=saga,
             step=step,
-            code="SPAWN_CHILD_HYDRATE_FAILED",
+            code=ErrorCode.SPAWN_CHILD_HYDRATE_FAILED,
             message=str(exc),
             db_conn=db_conn,
         )
@@ -345,7 +339,7 @@ async def _child_contexts(trace_ids: list[str], db_conn: BaseDBAsyncClient) -> d
 async def _child_failure_details(
     trace_ids: list[str], db_conn: BaseDBAsyncClient
 ) -> dict[str, Any]:
-    """``trace_id`` → ``error_details`` of each child's latest FAILED / TIMED_OUT forward step.
+    """``trace_id`` → code and details of each child's latest FAILED forward step.
 
     Loads all matching children in one query, ordered per saga by ``forward_seq`` DESC so the
     first row seen for a saga is its latest failure.
@@ -356,22 +350,20 @@ async def _child_failure_details(
         await SagaStepInstance.filter(
             saga_trace_id__in=trace_ids,
             compensates_span_id__isnull=True,
-            status__in=[StepStatus.FAILED, StepStatus.TIMED_OUT],
+            status=StepStatus.FAILED,
         )
         .using_db(db_conn)
         .order_by("saga_trace_id", "-forward_seq")
-        .values_list("saga_trace_id", "error_details")
+        .only("span_id", "saga_trace_id", "error_code", "error_details")
     )
     latest: dict[str, Any] = {}
-    for trace_id, details in rows:
-        latest.setdefault(str(trace_id), details)
+    for step in rows:
+        latest.setdefault(step.saga_trace_id, failure_summary(step))
     return latest
 
 
-def _child_error(status: str, details: Any) -> dict[str, Any]:
-    if isinstance(details, dict):
-        return dict(details)
-    return {"code": status, "message": f"Child saga ended with status {status}"}
+def _child_error(status: str, failure: dict[str, Any] | None) -> dict[str, Any]:
+    return failure or {"code": status, "message": f"Child saga ended with status {status}"}
 
 
 def _join_entry(
@@ -502,8 +494,8 @@ async def try_complete_join(
             namespace=parent.namespace,
             event_type=EventType.STEP_FAILED.value,
             step_span_id=join_step.span_id,
+            error_code=ErrorCode.ALL_CHILDREN_FAILED,
             error_details={
-                "code": "ALL_CHILDREN_FAILED",
                 "message": "join_sagas: no children completed successfully",
                 "summary": summary,
             },
@@ -609,54 +601,6 @@ async def children_all_terminal_for_spawn(
 _SPAWN_UNDO_OUTPUT = {"data": {"awaited_children": True}}
 
 
-async def _create_spawn_undo_row(
-    saga: SagaInstance,
-    forward: SagaStepInstance,
-    *,
-    status: StepStatus,
-    db_conn: BaseDBAsyncClient,
-) -> SagaStepInstance:
-    """Engine-side undo row for a spawn step (no worker command).
-
-    ``COMPENSATING``: the LIFO walk is parked on this spawn until its children are terminal
-    (the walk treats it like an in-flight worker undo; ``maybe_resume_spawn_compensation``
-    resumes it). ``COMPENSATED``: the children were already terminal.
-    """
-    return await SagaStepInstance.create(
-        span_id=uuid.uuid4().hex[:16],
-        compensates_span_id=forward.span_id,
-        saga_trace_id=saga.trace_id,
-        namespace=forward.namespace,
-        saga=saga,
-        step_id=forward.step_id,
-        step_name=forward.step_name,
-        order_index=forward.order_index,
-        forward_seq=forward.forward_seq,
-        loop_id=forward.loop_id,
-        iteration=forward.iteration,
-        idempotency_key=f"{forward.idempotency_key}:spawn-compensate",
-        timeout_seconds=forward.timeout_seconds,
-        max_turns=forward.max_turns,
-        status=status,
-        worker=forward.worker,
-        worker_version=forward.worker_version,
-        step_kind=forward.step_kind,
-        tools_allow=[],
-        resources_allow=[],
-        parameters_spec={},
-        resolved_arguments={},
-        prompt_ref=None,
-        output_payload=_SPAWN_UNDO_OUTPUT if status == StepStatus.COMPENSATED else None,
-        error_details=None,
-        compensation_definition=None,
-        output_schema_ref=None,
-        output_schema_artifact_id=None,
-        policy_name=None,
-        pending_review_payload=None,
-        using_db=db_conn,
-    )
-
-
 async def compensate_spawn_sagas_forward(
     *,
     saga: SagaInstance,
@@ -678,10 +622,12 @@ async def compensate_spawn_sagas_forward(
         spawn_step_id=forward.step_id,
         db_conn=db_conn,
     )
-    await _create_spawn_undo_row(
+    await create_engine_undo_row(
         saga,
         forward,
         status=StepStatus.COMPENSATED if terminal else StepStatus.COMPENSATING,
+        idempotency_key=f"{forward.idempotency_key}:spawn-compensate",
+        output=_SPAWN_UNDO_OUTPUT if terminal else None,
         db_conn=db_conn,
     )
     if not terminal:
@@ -770,12 +716,7 @@ async def _resume_legacy_spawn_wait(
             saga_trace_id=parent.trace_id,
             step_kind="spawn_sagas",
             compensates_span_id__isnull=True,
-            status__in=[
-                StepStatus.COMPLETED,
-                StepStatus.FAILED,
-                StepStatus.TIMED_OUT,
-                StepStatus.IN_PROGRESS,
-            ],
+            status__in=[StepStatus.COMPLETED, StepStatus.IN_PROGRESS],
         )
         .using_db(db_conn)
         .order_by("-forward_seq")

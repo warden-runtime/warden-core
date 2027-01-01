@@ -160,12 +160,14 @@ tools:
 
 ### Failure codes by strategy
 
-| `agent-adapter` | Typical `error_details` | Meaning |
+A `FAILED` step always has an `error_code` that says why. `error_details` adds a message and context. Warden never decides by either: the codes are for you and your tools.
+
+| `agent-adapter` | `error_code` | Meaning |
 |-----------------|---------------------------|---------|
-| `react` | `no_submit_call` | Model finished with text only — no `_submit` (after optional soft text-exit retry; see `WARDEN_REACT_SUBMIT_TEXT_RETRIES`) |
-| `react` | `empty_submit_result` | `_submit` called with `{}` |
-| `simple` | `structured_output_failed` | Model response was not parseable JSON (common on weak local models) |
-| `simple` | `empty_structured_result` | Parsed JSON object was empty |
+| `react` | `NO_SUBMIT_CALL` | Model finished with text only — no `_submit` (after optional soft text-exit retry; see `WARDEN_REACT_SUBMIT_TEXT_RETRIES`) |
+| `react` | `EMPTY_STRUCTURED_RESULT` | `_submit` called with `{}` |
+| `simple` | `STRUCTURED_OUTPUT_FAILED` | Model response was not parseable JSON (common on weak local models) |
+| `simple` | `EMPTY_STRUCTURED_RESULT` | Parsed JSON object was empty |
 | either | `MODEL_OUTPUT_TRUNCATED` | A model response hit `max_completion_tokens`, the provider's cap, or the context window |
 | either | `CONTEXT_OVERFLOW` | The conversation no longer fits the model's context window. Return less from tools, lower `max_turns`, or split the step |
 | either | `MODEL_REFUSED` | The provider declined to answer (refusal or content filter) |
@@ -175,21 +177,24 @@ tools:
 | either | `MODEL_UNAVAILABLE` | The provider could not be reached or answered HTTP 5xx, also after retries |
 | either | `MODEL_REQUEST_REJECTED` | The provider rejected the request with another HTTP 4xx, for example an unknown model |
 | either | `REASON_STEP_ERROR` | Any other error while running the step |
-| any step | `RESULT_NOT_SAVED` | The step ran but its result could not be saved. It may have taken effect, so compensation includes its own undo |
+| any step | `RESULT_NOT_SAVED` | The step ran but its result could not be saved |
+| any step | `TOOL_INVOKE_FAILED` | The connection to the tool broke during a call |
+| any step | `TOOL_OUTPUT_ERROR` | The tool answered a commit or undo call with an error |
+| any step | `STEP_TIMEOUT` | The step ran longer than `timeout_seconds` |
 | either | `STEP_TOKEN_LIMIT_EXCEEDED` | Accumulated provider `total_tokens` exceeded `max_step_tokens` (or `WARDEN_MAX_STEP_TOKENS`) |
-| either | `validation: output_schema` / `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
+| either | `OUTPUT_SCHEMA_VALIDATION_FAILED` | Payload failed JSON Schema |
 
 Optional context fields on `error_details` (CLI `warden list steps --errors` / `warden show step`):
 
 | Field | When present |
 |-------|----------------|
-| `reason`, `turns_used`, `last_assistant_content` | `no_submit_call` when the model exited with prose instead of `_submit` (`reason: model_text_exit`) |
-| `reason`, `turns_used`, `last_tool_errors` | `no_submit_call` when tool output matched MCP failure heuristics (e.g. `MCP error: …`) |
+| `reason`, `turns_used`, `last_assistant_content` | `NO_SUBMIT_CALL` when the model exited with prose instead of `_submit` (`reason: model_text_exit`) |
+| `reason`, `turns_used`, `last_tool_errors` | `NO_SUBMIT_CALL` when tool output matched MCP failure heuristics (e.g. `MCP error: …`) |
 | `http_status` | `MODEL_*` errors where the provider answered |
 | `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens` | `STEP_TOKEN_LIMIT_EXCEEDED` |
 | `tool_result_preview` | `FACT_EXTRACTION_FAILED` / `TOOL_RESULT_TRUNCATED` when tool text explains the failure |
 | `truncation_limit` | `TOOL_RESULT_TRUNCATED` when JSON was cut at the worker record limit |
-| `response_preview` | `structured_output_failed` on `simple` steps |
+| `response_preview` | `STRUCTURED_OUTPUT_FAILED` on `simple` steps |
 | `message` | All normalized failures — human-readable summary |
 
 ### Persistence and redeploy
@@ -502,9 +507,9 @@ There is no built-in reviewer UI — the kernel exposes CLI and HTTP only. For c
 
 Optional process-wide fallbacks: set worker env `WARDEN_MAX_STEP_TOKENS` / `WARDEN_MAX_COMPLETION_TOKENS` (see [Configuration](../../getting-started/configuration.md)). Each applies only when the step omits the matching field. Unset or `0` means no fallback.
 
-When the step budget is exceeded, the step fails with `error_details.code: STEP_TOKEN_LIMIT_EXCEEDED` (includes `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens`). Usage from completed LLM turns is still written to `execution_usage` on `STEP_FAILED`.
+When the step budget is exceeded, the step fails with `error_code: STEP_TOKEN_LIMIT_EXCEEDED` (`error_details` includes `tokens_used`, `max_step_tokens`, `prompt_tokens`, `completion_tokens`). Usage from completed LLM turns is still written to `execution_usage` on `STEP_FAILED`.
 
-`timeout_seconds` limits how long a worker may spend running a step (default **600** seconds), for reason, commit, and undo steps alike. When it passes, the worker cancels the work and the step ends as `TIMED_OUT` with `error_details.code: STEP_TIMEOUT`, then follows its `on_failure` strategy. A tool call may already have taken effect, so compensation includes the timed-out step's own undo. Time spent waiting in the queue does not count. If the worker crashes instead, another one picks the step up and starts it again with a fresh `timeout_seconds`. See [Saga recovery](../cli/saga-recovery.md).
+`timeout_seconds` limits how long a worker may spend running a step (default **600** seconds), for reason, commit, and undo steps alike. When it passes, the worker cancels the work and the step ends as `FAILED` with `error_code: STEP_TIMEOUT`, then follows its `on_failure` strategy. If it had sent a tool call, compensation includes its own undo. Time spent waiting in the queue does not count. If the worker crashes instead, another one picks the step up and starts it again with a fresh `timeout_seconds`. See [Saga recovery](../cli/saga-recovery.md).
 
 On `triage` (catalog budgets; saga refs may only **tighten** these):
 
@@ -579,7 +584,7 @@ Use [tool facts](#tool-facts-facts) when you need structured data from MCP tool 
 | Outcome | `react` | `simple` |
 |---------|---------|----------|
 | Valid structured JSON | Proceeds (policy, optional HITL, context merge) | Same |
-| Missing / empty output | `no_submit_call` / `empty_submit_result` | `structured_output_failed` / `empty_structured_result` |
+| Missing / empty output | `NO_SUBMIT_CALL` / `EMPTY_STRUCTURED_RESULT` | `STRUCTURED_OUTPUT_FAILED` / `EMPTY_STRUCTURED_RESULT` |
 | Schema mismatch | Soft-retry with validation feedback (`WARDEN_LLM_SCHEMA_RETRY_*`), then `STEP_FAILED` if still invalid | Same |
 
 `max_turns` bounds ReAct tool/LLM iterations on **`react`** only. Schema soft-retries (`WARDEN_LLM_SCHEMA_RETRY_*`) are a separate **attempt count**, but on **`react`** each retry still consumes remaining `max_turns` from the same step budget — see [Configuration → LLM schema soft-retries](../../getting-started/configuration.md#llm-schema-soft-retries-validation-feedback).

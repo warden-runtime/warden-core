@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from common.child_sagas import (
+    SpawnItemsError,
     build_child_resolve_context,
     child_start_idempotency_key,
     resolve_items_from_context,
@@ -30,19 +31,22 @@ def test_validate_spawn_items_ok():
 
 
 def test_validate_spawn_items_empty():
-    with pytest.raises(ValueError, match="SPAWN_EMPTY_ITEMS"):
+    with pytest.raises(SpawnItemsError) as caught:
         validate_spawn_items([])
+    assert caught.value.code == "SPAWN_EMPTY_ITEMS"
 
 
 def test_validate_spawn_items_too_many():
     items = [{"id": str(i)} for i in range(5)]
-    with pytest.raises(ValueError, match="TOO_MANY_CHILDREN"):
+    with pytest.raises(SpawnItemsError) as caught:
         validate_spawn_items(items, max_children=3)
+    assert caught.value.code == "TOO_MANY_CHILDREN"
 
 
 def test_validate_spawn_items_missing_id():
-    with pytest.raises(ValueError, match="SPAWN_ITEM_MISSING_ID"):
+    with pytest.raises(SpawnItemsError) as caught:
         validate_spawn_items([{"name": "nope"}])
+    assert caught.value.code == "SPAWN_ITEM_MISSING_ID"
 
 
 def test_resolve_items_and_context():
@@ -173,7 +177,7 @@ async def test_execute_spawn_sagas_maps_inactive_child_to_step_failed(mocker):
     fail.assert_awaited_once()
     finalize.assert_not_awaited()
     synthetic = fail.await_args.args[2]
-    assert synthetic.error_details["code"] == "SPAWN_CHILD_DEFINITION_INACTIVE"
+    assert synthetic.error_code == "SPAWN_CHILD_DEFINITION_INACTIVE"
 
 
 @pytest.mark.asyncio
@@ -203,7 +207,7 @@ async def test_execute_spawn_sagas_maps_missing_child_to_step_failed(mocker):
     await execute_spawn_sagas(saga=saga, step=step, db_conn=object())
 
     synthetic = fail.await_args.args[2]
-    assert synthetic.error_details["code"] == "SPAWN_CHILD_DEFINITION_NOT_FOUND"
+    assert synthetic.error_code == "SPAWN_CHILD_DEFINITION_NOT_FOUND"
 
 
 @pytest.mark.asyncio
@@ -258,7 +262,7 @@ async def test_execute_spawn_sagas_maps_hydrate_value_error_to_step_failed(mocke
     fail.assert_awaited_once()
     finalize.assert_not_awaited()
     synthetic = fail.await_args.args[2]
-    assert synthetic.error_details["code"] == "SPAWN_CHILD_HYDRATE_FAILED"
+    assert synthetic.error_code == "SPAWN_CHILD_HYDRATE_FAILED"
     assert "inactive" in synthetic.error_details["message"]
 
 
@@ -368,4 +372,4 @@ async def test_execute_spawn_sagas_maps_child_blueprint_hydrate_failure(mocker):
     hydrate.assert_awaited_once()
     create.assert_not_awaited()
     synthetic = fail.await_args.args[2]
-    assert synthetic.error_details["code"] == "SPAWN_CHILD_HYDRATE_FAILED"
+    assert synthetic.error_code == "SPAWN_CHILD_HYDRATE_FAILED"

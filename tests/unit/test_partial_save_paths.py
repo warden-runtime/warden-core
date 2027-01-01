@@ -7,6 +7,8 @@ fails the test if any field changed in memory on these paths is left out of a pa
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from common.models import OutboxEvent, SagaInstance, SagaStatus, SagaStepInstance, StepStatus
 from engine.logic import process_saga_event
@@ -64,13 +66,12 @@ async def test_compensation_failed_marks_undo_row_and_saga_failed():
     saga, steps = await create_saga_with_steps(step_count=2, status=SagaStatus.RUNNING)
     steps[0].status = StepStatus.COMPLETED
     steps[0].compensation_definition = TEST_COMPENSATION_DEF
+    steps[0].call_sent_at = datetime.now(UTC)
     await steps[0].save()
     steps[1].status = StepStatus.IN_PROGRESS
     await steps[1].save()
 
-    await process_saga_event(
-        _event(saga, "STEP_FAILED", steps[1], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_event(saga, "STEP_FAILED", steps[1], error_code="TOOL_ERROR"))
     undo = await SagaStepInstance.get(
         saga_trace_id=saga.trace_id, compensates_span_id=steps[0].span_id
     )
@@ -81,12 +82,16 @@ async def test_compensation_failed_marks_undo_row_and_saga_failed():
             saga,
             "COMPENSATION_FAILED",
             undo,
-            error_details={"code": "UNDO_FAILED", "message": "nope"},
+            error_code="UNDO_FAILED",
+            error_details={"message": "nope"},
         )
     )
     failed_undo = await _reload(undo)
     assert failed_undo.status == StepStatus.FAILED
-    assert failed_undo.error_details == {"code": "UNDO_FAILED", "message": "nope"}
+    assert (failed_undo.error_code, failed_undo.error_details) == (
+        "UNDO_FAILED",
+        {"message": "nope"},
+    )
     assert failed_undo.end_time is not None
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.FAILED
     assert (
@@ -116,17 +121,16 @@ async def test_compensation_build_error_fails_forward_step_and_saga():
         step_kind="reason",
         status=StepStatus.COMPLETED,
         compensation_definition=TEST_COMPENSATION_DEF,
+        call_sent_at=datetime.now(UTC),
     )
     steps[1].status = StepStatus.IN_PROGRESS
     await steps[1].save()
 
-    await process_saga_event(
-        _event(saga, "STEP_FAILED", steps[1], error_details={"code": "TOOL_ERROR"})
-    )
+    await process_saga_event(_event(saga, "STEP_FAILED", steps[1], error_code="TOOL_ERROR"))
 
     forward = await SagaStepInstance.get(span_id=bad_span)
     assert forward.status == StepStatus.FAILED
-    assert forward.error_details["code"] == "COMPENSATION_BUILD_ERROR"
+    assert forward.error_code == "COMPENSATION_BUILD_ERROR"
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.FAILED
 
 
@@ -152,6 +156,6 @@ async def test_after_reason_policy_denial_fails_step_with_denial_code():
 
     denied = await _reload(steps[0])
     assert denied.status == StepStatus.FAILED
-    assert denied.error_details["code"] == "POLICY_REASON_DENIED"
+    assert denied.error_code == "POLICY_REASON_DENIED"
     assert (denied.execution_timing or {}).get("engine", {}).get("policy_ms") is not None
     assert (await SagaInstance.get(trace_id=saga.trace_id)).status == SagaStatus.FAILED

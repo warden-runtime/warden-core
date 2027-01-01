@@ -119,7 +119,7 @@ async def test_dispatch_validation_error_writes_step_once(sql_recorder):
     _assert_each_row_written_once(sql_recorder, expect_steps={steps[0].span_id, steps[1].span_id})
     failed = await _reload(steps[1])
     assert failed.status == StepStatus.FAILED
-    assert failed.error_details["code"] == "VALIDATION_ERROR"
+    assert failed.error_code == "VALIDATION_ERROR"
     assert failed.started_at is not None  # the IN_PROGRESS transition rode along
 
 
@@ -132,7 +132,7 @@ async def test_when_cel_error_writes_step_once(sql_recorder):
     _assert_each_row_written_once(sql_recorder, expect_steps={steps[0].span_id, steps[1].span_id})
     failed = await _reload(steps[1])
     assert failed.status == StepStatus.FAILED
-    assert failed.error_details["code"] == "WHEN_EVALUATION_FAILED"
+    assert failed.error_code == "WHEN_EVALUATION_FAILED"
 
 
 # --- policy gates ----------------------------------------------------------------------
@@ -156,7 +156,7 @@ async def test_before_commit_policy_denial_writes_step_once(sql_recorder, monkey
     _assert_each_row_written_once(sql_recorder, expect_steps={steps[0].span_id, steps[1].span_id})
     denied = await _reload(steps[1])
     assert denied.status == StepStatus.FAILED
-    assert denied.error_details["code"] == "POLICY_COMMIT_DENIED"
+    assert denied.error_code == "POLICY_COMMIT_DENIED"
     assert denied.execution_timing["engine"]["policy_ms"] == 5
     assert denied.resolved_arguments == {} and denied.started_at is not None
     assert await _commands(saga, steps[1]) == []
@@ -174,7 +174,7 @@ async def test_after_reason_policy_denial_writes_step_once(sql_recorder):
 
     _assert_each_row_written_once(sql_recorder, expect_steps={steps[0].span_id})
     denied = await _reload(steps[0])
-    assert denied.error_details["code"] == "POLICY_REASON_DENIED"
+    assert denied.error_code == "POLICY_REASON_DENIED"
     assert "policy_ms" in (denied.execution_timing or {}).get("engine", {})
 
 
@@ -218,9 +218,7 @@ async def test_reason_hitl_approve_writes_saga_once(sql_recorder):
 async def test_reason_hitl_reject_writes_step_once(sql_recorder):
     saga, steps = await _held_reason_step()
     async with sql_recorder.recording():
-        await process_saga_event(
-            _event(saga, "HUMAN_REJECTED", steps[0], error_details={"code": "HUMAN_REJECTED"})
-        )
+        await process_saga_event(_event(saga, "HUMAN_REJECTED", steps[0]))
 
     _assert_each_row_written_once(sql_recorder, expect_steps={steps[0].span_id})
     assert (await _reload(steps[0])).status == StepStatus.FAILED
@@ -368,7 +366,7 @@ async def test_commit_human_retry_writes_step_once(sql_recorder):
 
 async def test_operator_retry_forward_writes_step_once(sql_recorder):
     saga, steps = await _saga(saga_status=SagaStatus.AWAITING_RECOVERY, first=StepStatus.FAILED)
-    await _set(steps[0], error_details={"code": "TOOL_ERROR"}, on_failure_strategy="await_operator")
+    await _set(steps[0], error_code="TOOL_ERROR", on_failure_strategy="await_operator")
     prior_key = steps[0].idempotency_key
     async with sql_recorder.recording():
         result = await enqueue_retry_forward(

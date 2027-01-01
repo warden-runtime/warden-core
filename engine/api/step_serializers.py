@@ -29,7 +29,9 @@ def saga_step_instance_item_from_row(row: SagaStepInstance) -> SagaStepInstanceI
         started_at=row.started_at,
         end_time=row.end_time,
         compensates_span_id=row.compensates_span_id,
+        error_code=row.error_code,
         error_details=row.error_details,
+        call_sent_at=row.call_sent_at,
         timing=row.execution_timing,
         usage=row.execution_usage,
     )

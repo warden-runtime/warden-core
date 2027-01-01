@@ -99,7 +99,7 @@ Also distinct from:
 
 Human review and automated policy gates are separate tracks. A policy denial never routes to HITL — the step goes **`FAILED`** immediately.
 
-When policy fails, poll step rows for `error_details`:
+When policy fails, poll step rows for `error_code`:
 
 - **Policy denied** — step → `FAILED` with a code such as `POLICY_REASON_DENIED`; the saga may move to `FAILED` or `COMPENSATING`.
 - **Policy errored** — step → `FAILED` with `POLICY_EVALUATION_FAILED`.

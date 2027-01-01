@@ -130,6 +130,18 @@ class OperatorRecoveryRequest(BaseModel):
     )
 
 
+class StartCompensationRequest(OperatorRecoveryRequest):
+    """Body for operator start-compensation."""
+
+    skip_undo: bool = Field(
+        default=False,
+        description=(
+            "Do not undo this step: you have taken care of it yourself. The rollback goes on "
+            "with the steps before it."
+        ),
+    )
+
+
 class HumanDecisionRequest(BaseModel):
     """Body for a HITL decision."""
 
@@ -286,9 +298,17 @@ class SagaStepInstanceItem(BaseModel):
     started_at: datetime
     end_time: datetime | None = None
     compensates_span_id: str | None = None
+    error_code: str | None = Field(
+        default=None,
+        description="Why the step failed. Always set when status is FAILED.",
+    )
     error_details: dict[str, Any] | None = Field(
         default=None,
-        description="Structured failure metadata (code, message, tool) when the step errors.",
+        description="Message and context that go with error_code.",
+    )
+    call_sent_at: datetime | None = Field(
+        default=None,
+        description="When the step last sent a tool call; null if it never did.",
     )
     timing: dict[str, Any] | None = Field(
         default=None,

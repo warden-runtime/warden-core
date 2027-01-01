@@ -19,44 +19,7 @@ from workers.adapters.state_utils import tool_output_indicates_failure, tool_out
 def test_default_tool_output_indicates_failure_patterns():
     assert default_tool_output_indicates_failure("MCP error: connection refused") is True
     assert default_tool_output_indicates_failure("ok") is False
-
-
-def test_default_tool_output_is_recoverable_edit_mismatches():
-    assert (
-        default_tool_output_is_recoverable(
-            "Error: old_text not found in /testbed/lib/matplotlib/__init__.py"
-        )
-        is True
-    )
-    assert (
-        default_tool_output_is_recoverable(
-            "Error: old_text matched 3 times in /tmp/x.py; must match exactly once"
-        )
-        is True
-    )
-    assert default_tool_output_is_recoverable("Error: old_text must not be empty") is True
-    assert (
-        default_tool_output_is_recoverable(
-            "Error: file exists (/tmp/x.py); use search_replace_sandbox or set overwrite=true"
-        )
-        is True
-    )
-    assert (
-        default_tool_output_is_recoverable(
-            "Error: failed to read /testbed/lib/foo.py: no such file or directory"
-        )
-        is True
-    )
-    assert default_tool_output_is_recoverable("Error: patch does not apply") is True
-
-
-def test_default_tool_output_is_recoverable_keeps_transport_hard():
-    assert default_tool_output_is_recoverable("MCP error: connection refused") is False
-    assert default_tool_output_is_recoverable("ok wrote file") is False
-    assert default_tool_output_is_recoverable("input validation error: foo") is False
-    assert (
-        default_tool_output_is_recoverable("Error: failed to create Docker client: boom") is False
-    )
+    assert default_tool_output_indicates_failure("log: Input validation error: x") is False
 
 
 @pytest.mark.parametrize("error", ["Error: upstream 503, try again", "Error: permission denied"])
@@ -82,7 +45,7 @@ def test_annotate_apply_patch_reject_json():
     assert "Fall back to search_replace_sandbox" in annotated
 
 
-def test_annotate_leaves_hard_errors_alone():
+def test_annotate_leaves_unknown_errors_alone():
     raw = "MCP error: connection refused"
     assert annotate_recoverable_tool_output(raw) == raw
 
@@ -127,14 +90,16 @@ def test_state_utils_uses_runtime_registry_registration(mocker):
     assert tool_output_is_recoverable("registry-stub-trigger") is False
 
 
-def test_pydantic_validation_errors_are_recoverable_singular_and_plural():
-    singular = (
-        "Error: ValidationError: 1 validation error for read_file_sandbox\npath\n  field required"
-    )
-    plural = "Error: ValidationError: 2 validation errors for search_replace_sandbox\npath\n  field required"
-    assert default_tool_output_is_recoverable(singular) is True
-    assert default_tool_output_is_recoverable(plural) is True
-    assert default_tool_output_is_recoverable("Error: input validation error: foo") is False
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Error: ValidationError: 1 validation error for read_file_sandbox\npath\n  field required",
+        "Error: ValidationError: 2 validation errors for read_file_sandbox\npath\n  field required",
+        "Error: Input validation error: 'id' is required",
+    ],
+)
+def test_rejected_arguments_get_a_hint(error):
+    assert "fix arguments before retrying" in annotate_recoverable_tool_output(error)
 
 
 def test_directory_errors_are_recoverable_with_hints():

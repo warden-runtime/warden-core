@@ -10,7 +10,6 @@ from typing import Any, TypeVar
 
 from common.agent_adapter import CompensationResult, StepResult
 from common.catalog_errors import CatalogError
-from common.compensation_context import RESULT_NOT_SAVED
 from common.contracts import (
     CommandType,
     CompensationFailedEvent,
@@ -23,7 +22,7 @@ from common.contracts import (
     StepFailedResultEvent,
     coerce_worker_command_dict,
 )
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import WorkerTimingAccumulator
 from common.execution_usage import (
     WorkerUsageAccumulator,
@@ -53,7 +52,12 @@ from tortoise.backends.base.client import BaseDBAsyncClient
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 from workers.adapter_resolver import resolve_adapter
-from workers.claimed_run import ClaimLostError, HeldClaim, run_while_claimed
+from workers.claimed_run import (
+    ClaimLostError,
+    HeldClaim,
+    StepClosedError,
+    run_while_claimed,
+)
 from workers.step_context import (
     load_forward_step,
     merge_resource_specs,
@@ -334,24 +338,16 @@ async def _emit_step_completed(
     )
 
 
-def _map_execution_exception_to_output(
-    exc: Exception,
-    *,
-    generic_error_code: str,
-) -> tuple[dict[str, Any], str]:
+def _describe_failure(
+    exc: Exception, *, generic_error_code: ErrorCode
+) -> tuple[ErrorCode, dict[str, Any]]:
+    """Error code and details to report for whatever ended the step."""
     from common.utils import format_exception_chain, unwrap_execution_step_error
 
     step_error = unwrap_execution_step_error(exc)
     if step_error is not None:
-        output = step_error.error_details or {"error": str(step_error)}
-        details_code = output.get("code") if isinstance(output, dict) else None
-        error_code = (
-            details_code
-            if isinstance(details_code, str) and details_code
-            else getattr(step_error, "tool", None) or "execution_step_error"
-        )
-        return output, error_code
-    return {"error": format_exception_chain(exc)}, generic_error_code
+        return step_error.code, step_error.error_details
+    return generic_error_code, {"message": format_exception_chain(exc)}
 
 
 def _log_stopped_after_lost_claim(
@@ -377,7 +373,7 @@ async def _run_forward_command(
     saga_trace_id: str,
     step_span_id: str,
     failure_log_prefix: str,
-    generic_error_code: str,
+    generic_error_code: ErrorCode,
     success_log_message: str,
     timing_acc: WorkerTimingAccumulator,
     usage_acc: WorkerUsageAccumulator,
@@ -387,14 +383,13 @@ async def _run_forward_command(
     except ClaimLostError:
         _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
         raise
+    except StepClosedError:
+        raise
     except Exception as e:
         logger.exception("%s failed: %s", failure_log_prefix, e)
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
-        output, error_code = _map_execution_exception_to_output(
-            e,
-            generic_error_code=generic_error_code,
-        )
+        error_code, output = _describe_failure(e, generic_error_code=generic_error_code)
         await _finalize_failure(
             scope=scope,
             worker_definition=worker_definition,
@@ -458,13 +453,13 @@ async def _run_compensation_command(
     except ClaimLostError:
         _log_stopped_after_lost_claim(idempotency_key, claim_token, handler_started_at)
         raise
+    except StepClosedError:
+        raise
     except Exception as e:
         logger.exception("Compensation failed: %s", e)
         wire_timing = timing_acc.to_wire() or None
         wire_usage = usage_acc.to_wire() or None
-        output, error_code = _map_execution_exception_to_output(
-            e, generic_error_code="compensation_failed"
-        )
+        error_code, output = _describe_failure(e, generic_error_code=ErrorCode.COMPENSATION_FAILED)
         await _finalize_failure(
             scope=scope,
             worker_definition=worker_definition,
@@ -594,8 +589,8 @@ async def _finalize_success(
             saga_trace_id=scope.trace_id,
             step_span_id=scope.step_span_id,
             event_type=failure_event_type,
-            output=build_step_error_details(code=RESULT_NOT_SAVED, message=message),
-            error_code=RESULT_NOT_SAVED,
+            output={"message": message},
+            error_code=ErrorCode.RESULT_NOT_SAVED,
             timing=timing,
             usage=usage,
         )
@@ -627,8 +622,8 @@ async def _finalize_adapter_resolution_failure(
             saga_trace_id=saga_trace_id,
             step_span_id=step_span_id,
             event_type=EventType.STEP_FAILED,
-            output={"error": error, "code": "adapter_resolution_failed"},
-            error_code="adapter_resolution_failed",
+            output={"message": error},
+            error_code=ErrorCode.ADAPTER_RESOLUTION_FAILED,
             conn=conn,
         )
 
@@ -641,7 +636,7 @@ async def _finalize_worker_config_load_failure(
     trace_context: dict[str, Any],
     claim_token: uuid.UUID,
     handler_started_at: datetime,
-    error_code: str = "worker_config_load_failed",
+    error_code: ErrorCode = ErrorCode.WORKER_CONFIG_LOAD_FAILED,
 ) -> None:
     """Notify engine and audit when worker definition/secret cannot be loaded."""
     result_event = (
@@ -660,7 +655,7 @@ async def _finalize_worker_config_load_failure(
         trace_context=trace_context,
     )
     detail = error[:512]
-    failure_output = {"error": detail, "code": error_code}
+    failure_output = {"message": detail}
     raw = cmd.model_dump(mode="json")
     async with in_transaction() as conn:
         await get_registry().worker.on_command_rejected(
@@ -699,7 +694,7 @@ async def _finalize_failure(
     step_span_id: str,
     event_type: EventType,
     output: dict[str, Any],
-    error_code: str | None = None,
+    error_code: ErrorCode,
     timing: dict[str, Any] | None = None,
     usage: dict[str, Any] | None = None,
     conn: BaseDBAsyncClient | None = None,
@@ -721,6 +716,7 @@ async def _finalize_failure(
             span_id=step_span_id,
             event_type=event_type,
             output=output,
+            error_code=error_code,
             timing=timing,
             usage=usage,
             conn=active_conn,
@@ -825,7 +821,10 @@ async def _prepare_worker_command_execution(
         logger.error("Claim succeeded but missing claim_token or handler_started_at")
         return None
     claim = HeldClaim(
-        idempotency_key=idempotency_key, claim_token=result.claim_token, namespace=namespace
+        step_span_id=step_span_id,
+        idempotency_key=idempotency_key,
+        claim_token=result.claim_token,
+        namespace=namespace,
     )
     try:
         return await _prepare_claimed_command(
@@ -906,7 +905,9 @@ async def _prepare_claimed_command(
             trace_context=trace_context,
             claim_token=claim_token,
             handler_started_at=handler_started_at,
-            error_code=e.code if isinstance(e, CatalogError) else "worker_config_load_failed",
+            error_code=(
+                e.code if isinstance(e, CatalogError) else ErrorCode.WORKER_CONFIG_LOAD_FAILED
+            ),
         )
         return None
 
@@ -1063,7 +1064,7 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
             saga_trace_id=execution.saga_trace_id,
             step_span_id=execution.step_span_id,
             failure_log_prefix="Step",
-            generic_error_code="step_failed",
+            generic_error_code=ErrorCode.STEP_FAILED,
             success_log_message="Reported STEP_COMPLETED for step %s",
             timing_acc=execution.timing_acc,
             usage_acc=execution.usage_acc,
@@ -1090,7 +1091,7 @@ async def _dispatch_worker_command_execution(execution: _WorkerCommandExecution)
             saga_trace_id=execution.saga_trace_id,
             step_span_id=execution.step_span_id,
             failure_log_prefix="Commit step",
-            generic_error_code="commit_failed",
+            generic_error_code=ErrorCode.COMMIT_FAILED,
             success_log_message="Reported STEP_COMPLETED for commit step %s",
             timing_acc=execution.timing_acc,
             usage_acc=execution.usage_acc,
@@ -1118,6 +1119,26 @@ async def handle_worker_command(raw_command: dict[str, Any]) -> None:
     except asyncio.CancelledError:
         await _hand_back(execution.claim, reason="shutdown")
         raise
+    except StepClosedError:
+        await _finish_closed_step(execution)
+
+
+async def _finish_closed_step(execution: _WorkerCommandExecution) -> None:
+    """Finish the command without a result, so that it is not delivered again."""
+    logger.warning(
+        "Step %s was closed while it ran; its next tool call was not sent",
+        execution.step_span_id,
+    )
+
+    async def _write(conn: BaseDBAsyncClient) -> None:
+        await mark_claim_result_emitted(
+            idempotency_key=execution.idempotency_key,
+            claim_token=execution.claim_token,
+            handler_started_at=execution.handler_started_at,
+            conn=conn,
+        )
+
+    await _save(_write)
 
 
 async def _hand_back(claim: HeldClaim, *, reason: str) -> None:
@@ -1326,6 +1347,7 @@ async def report_result(
     event_type: EventType,
     output: dict[str, Any],
     conn: BaseDBAsyncClient | None = None,
+    error_code: ErrorCode = ErrorCode.STEP_FAILED,
     timing: dict[str, Any] | None = None,
     usage: dict[str, Any] | None = None,
 ) -> None:
@@ -1337,6 +1359,7 @@ async def report_result(
         span_id: Step span_id.
         event_type: One of STEP_COMPENSATED, STEP_FAILED, COMPENSATION_FAILED.
         output: Result payload (and error_details for failure events).
+        error_code: Why it failed (failure events only).
         conn: Optional DB connection for transactional emit (same transaction as ProcessedCommand).
         timing: Optional worker timing wire payload.
         usage: Optional worker LLM usage wire payload.
@@ -1357,6 +1380,7 @@ async def report_result(
             saga_trace_id=trace_id,
             step_span_id=span_id,
             output=output,
+            error_code=error_code,
             error_details=output,
             timing=timing,
             usage=usage,
@@ -1367,6 +1391,7 @@ async def report_result(
             saga_trace_id=trace_id,
             step_span_id=span_id,
             output=output,
+            error_code=error_code,
             error_details=output,
             timing=timing,
             usage=usage,

@@ -14,9 +14,9 @@ if TYPE_CHECKING:
     from common.execution_timing import WorkerTimingAccumulator
     from common.execution_usage import WorkerUsageAccumulator
 
-from common.agent_adapter import ExecutionStepError
+from common.agent_adapter import ExecutionStepError, OutputSchemaError
 from common.config import get_settings
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import elapsed_ms
 from common.execution_usage import enforce_step_token_budget
 from common.governance import admit_and_validate
@@ -51,43 +51,24 @@ def _raise_structured_output_failed(
     response_preview: str | None,
 ) -> NoReturn:
     message = last_error or "Model did not return valid structured JSON for this step."
-    extra: dict[str, Any] = {"error": last_error or "structured_output_failed"}
-    if response_preview:
-        extra["response_preview"] = response_preview[:_RESPONSE_PREVIEW_LEN]
+    preview = (
+        {"response_preview": response_preview[:_RESPONSE_PREVIEW_LEN]} if response_preview else {}
+    )
     raise ExecutionStepError(
-        message,
-        error_details=build_step_error_details(
-            code="structured_output_failed",
-            message=message,
-            **extra,
-        ),
+        message, code=ErrorCode.STRUCTURED_OUTPUT_FAILED, error_details=preview
     )
 
 
 def _raise_empty_structured_result() -> NoReturn:
-    message = "Structured step output must be a non-empty JSON object."
     raise ExecutionStepError(
-        message,
-        error_details=build_step_error_details(
-            code="empty_structured_result",
-            message=message,
-            error="empty_structured_result",
-        ),
+        "Structured step output must be a non-empty JSON object.",
+        code=ErrorCode.EMPTY_STRUCTURED_RESULT,
     )
 
 
 def _raise_schema_validation_failed(exc: Exception) -> NoReturn:
     logger.exception("Structured step output schema validation failed: %s", exc)
-    message = str(exc)
-    raise ExecutionStepError(
-        message,
-        error_details=build_step_error_details(
-            code="OUTPUT_SCHEMA_VALIDATION_FAILED",
-            message=message,
-            error=message,
-            validation="output_schema",
-        ),
-    ) from exc
+    raise OutputSchemaError(str(exc)) from exc
 
 
 def schema_retry_max_attempts() -> int:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, NoReturn
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.llm import ToolDefinition
 from common.skills import LOAD_SKILL_TOOL_NAME, skills_definition_by_name
 from workers.gateway.routes import VirtualRoute
@@ -13,9 +13,9 @@ from workers.step_context import union_tool_specs_with_skill_tools
 from workers.tool_refusal import ToolCallRefused
 
 
-def _raise_skill_error(code: str, message: str, **extra: Any) -> NoReturn:
+def _raise_skill_not_found(message: str, *, skill: str) -> NoReturn:
     raise ExecutionStepError(
-        message, error_details=build_step_error_details(code=code, message=message, **extra)
+        message, code=ErrorCode.SKILL_NOT_FOUND, error_details={"skill": skill}
     )
 
 
@@ -40,8 +40,7 @@ def resolve_skills_for_step(
             continue
         doc = by_name.get(skill_id)
         if doc is None:
-            _raise_skill_error(
-                "SKILL_NOT_FOUND",
+            _raise_skill_not_found(
                 f"Skill {skill_id!r} missing from the step's pinned skills_definition",
                 skill=skill_id,
             )
@@ -65,16 +64,12 @@ def load_skill_route(documents: list[dict[str, Any]]) -> VirtualRoute:
             message = f"Skill {skill_id!r} is not on this step's skills.allow list"
             raise ToolCallRefused(
                 message,
-                error_details=build_step_error_details(
-                    code="SKILL_NOT_ALLOWED",
-                    message=message,
-                    skill=skill_id,
-                    allowed_skills=sorted(bodies),
-                ),
+                code=ErrorCode.SKILL_NOT_ALLOWED,
+                error_details={"skill": skill_id, "allowed_skills": sorted(bodies)},
             )
         body = bodies[skill_id]
         if not isinstance(body, str):
-            _raise_skill_error("SKILL_NOT_FOUND", f"Skill {skill_id!r} has no body", skill=skill_id)
+            _raise_skill_not_found(f"Skill {skill_id!r} has no body", skill=skill_id)
         return body
 
     return VirtualRoute(

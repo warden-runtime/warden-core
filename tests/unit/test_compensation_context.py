@@ -9,23 +9,23 @@ from common.compensation_context import (
     build_compensation_metadata,
     compensation_parameter_context,
     forward_tool_idempotency_key,
-    is_dirty_forward_step,
 )
 from common.models import StepStatus
 
 
 def test_build_compensation_metadata_blind_cleanup_on_timeout():
     forward = MagicMock()
+    forward.saga_trace_id = "c" * 32
     forward.span_id = "a" * 16
     forward.step_id = "step-1"
     forward.order_index = 1
     forward.forward_seq = 1
     forward.loop_id = None
     forward.iteration = None
-    forward.status = StepStatus.TIMED_OUT
+    forward.status = StepStatus.FAILED
     forward.output_payload = None
     forward.pending_review_payload = None
-    forward.error_details = {"code": "TIMEOUT"}
+    forward.error_details = {}
 
     meta = build_compensation_metadata(
         forward,
@@ -34,8 +34,7 @@ def test_build_compensation_metadata_blind_cleanup_on_timeout():
     )
     assert meta["blind_cleanup"] is True
     assert meta["has_forward_output"] is False
-    assert meta["dirty_failure"] is True
-    assert is_dirty_forward_step(forward) is True
+    assert meta["forward_idempotency_key"] == f"fwd-{'c' * 32}-{'a' * 16}"
 
 
 def test_compensation_parameter_context_includes_metadata_when_scheduled():
@@ -65,7 +64,7 @@ def test_compensation_parameter_context_includes_metadata_when_scheduled():
     assert ctx["steps"]["s1"]["output"]["data"]["id"] == "42"
 
 
-def test_compensation_parameter_context_empty_output_layer_on_dirty_step():
+def test_compensation_parameter_context_empty_output_layer_on_failed_step():
     saga = MagicMock()
     saga.context = {"input": {"claim": "C-1"}}
     forward = MagicMock()
@@ -75,11 +74,11 @@ def test_compensation_parameter_context_empty_output_layer_on_dirty_step():
     forward.forward_seq = 1
     forward.loop_id = None
     forward.iteration = None
-    forward.status = StepStatus.TIMED_OUT
+    forward.status = StepStatus.FAILED
     forward.output_payload = None
     forward.pending_review_payload = None
     forward.resolved_arguments = {}
-    forward.error_details = {"code": "TIMEOUT"}
+    forward.error_details = {}
 
     ctx = compensation_parameter_context(
         saga,

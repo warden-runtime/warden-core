@@ -108,7 +108,7 @@ Optional query filters: `namespace=default` (must match instance row if set), re
 
 Each item includes `step_span_id`, `step_id`, `status`, `order_index`, `step_kind`, `worker`, `compensates_span_id` (set on undo rows), timestamps, and `error_details` (nullable — present when the step failed).
 
-CLI equivalent: `warden list steps --trace-id $TRACE_ID --json` — use it to inspect `error_details` on failed steps.
+CLI equivalent: `warden list steps --trace-id $TRACE_ID --json` — use it to inspect `error_code` and `error_details` on failed steps.
 
 ## Step detail
 

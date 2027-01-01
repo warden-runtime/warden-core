@@ -1,6 +1,12 @@
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
-from common.compensation import forward_eligible_for_compensation, forward_step_has_compensation
+import pytest
+from common.compensation import (
+    forward_may_have_acted,
+    forward_needs_undo,
+    forward_step_has_compensation,
+)
 from common.models import StepStatus
 
 
@@ -10,6 +16,7 @@ def _forward_stub(**kwargs):
     stub.compensation_definition_name = kwargs.get("compensation_definition_name")
     stub.status = kwargs.get("status", StepStatus.COMPLETED)
     stub.step_kind = kwargs.get("step_kind", "reason")
+    stub.call_sent_at = kwargs.get("call_sent_at")
     return stub
 
 
@@ -55,12 +62,20 @@ def test_join_skips_compensation() -> None:
     )
 
 
-def test_forward_eligible_for_compensation_includes_in_progress() -> None:
-    assert forward_eligible_for_compensation(_forward_stub(status=StepStatus.IN_PROGRESS)) is True
+@pytest.mark.parametrize("status", list(StepStatus))
+def test_only_a_sent_call_counts_for_a_worker_step(status: StepStatus) -> None:
+    sent = _forward_stub(status=status, call_sent_at=datetime.now(UTC))
+    assert forward_may_have_acted(sent) is True
+    assert forward_may_have_acted(_forward_stub(status=status)) is False
 
 
-def test_forward_eligible_for_compensation_excludes_pending() -> None:
-    assert forward_eligible_for_compensation(_forward_stub(status=StepStatus.PENDING)) is False
+def test_a_spawn_acted_once_it_created_children() -> None:
+    acted = {
+        status
+        for status in StepStatus
+        if forward_may_have_acted(_forward_stub(step_kind="spawn_sagas", status=status))
+    }
+    assert acted == {StepStatus.IN_PROGRESS, StepStatus.COMPLETED}
 
 
 async def test_compensation_candidate_q_matches_python_predicates() -> None:
@@ -76,14 +91,18 @@ async def test_compensation_candidate_q_matches_python_predicates() -> None:
             ["reason", "commit", "spawn_sagas", "join_sagas"],
             [None, TEST_COMPENSATION_DEF, {}],
             list(StepStatus),
+            [None, datetime.now(UTC)],
         )
     )
     saga, steps = await create_saga_with_steps(step_count=len(combos))
     expected = set()
-    for step, (kind, comp_def, status) in zip(steps, combos, strict=True):
+    for step, (kind, comp_def, status, sent) in zip(steps, combos, strict=True):
         step.step_kind, step.compensation_definition, step.status = kind, comp_def, status
-        await step.save(update_fields=["step_kind", "compensation_definition", "status"])
-        if forward_step_has_compensation(step) and forward_eligible_for_compensation(step):
+        step.call_sent_at = sent
+        await step.save(
+            update_fields=["step_kind", "compensation_definition", "status", "call_sent_at"]
+        )
+        if forward_needs_undo(step):
             expected.add(step.span_id)
 
     selected = await SagaStepInstance.filter(

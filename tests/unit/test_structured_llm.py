@@ -89,7 +89,7 @@ async def test_invoke_structured_output_fails_on_unparseable_content():
             [ChatMessage(role="human", content="go")],
             FALLBACK_SIMPLE_OUTPUT_SCHEMA,
         )
-    assert exc_info.value.error_details.get("code") == "structured_output_failed"
+    assert exc_info.value.code == "STRUCTURED_OUTPUT_FAILED"
     assert exc_info.value.error_details.get("message")
 
 
@@ -108,8 +108,8 @@ async def test_invoke_structured_output_enforces_token_budget():
             usage_acc=usage_acc,
             max_step_tokens=50,
         )
-    details = exc_info.value.error_details or {}
-    assert details.get("code") == "STEP_TOKEN_LIMIT_EXCEEDED"
+    details = exc_info.value.error_details
+    assert exc_info.value.code == "STEP_TOKEN_LIMIT_EXCEEDED"
     assert details.get("tokens_used") == 100
     assert details.get("max_step_tokens") == 50
     assert usage_acc.total_tokens == 100
@@ -181,7 +181,7 @@ async def test_invoke_structured_output_soft_retry_exhausted(monkeypatch):
                 [ChatMessage(role="human", content="go")],
                 schema,
             )
-        assert exc_info.value.error_details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
+        assert exc_info.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
         assert llm.ainvoke_calls == 2
     finally:
         monkeypatch.delenv("WARDEN_LLM_SCHEMA_RETRY_ENABLED", raising=False)
@@ -208,7 +208,7 @@ async def test_invoke_structured_output_soft_retry_disabled(monkeypatch):
                 [ChatMessage(role="human", content="go")],
                 schema,
             )
-        assert exc_info.value.error_details.get("code") == "OUTPUT_SCHEMA_VALIDATION_FAILED"
+        assert exc_info.value.code == "OUTPUT_SCHEMA_VALIDATION_FAILED"
         assert llm.ainvoke_calls == 1
     finally:
         monkeypatch.delenv("WARDEN_LLM_SCHEMA_RETRY_ENABLED", raising=False)
@@ -289,5 +289,5 @@ async def test_unfinished_answer_fails_the_step(finish, code):
     usage_acc = WorkerUsageAccumulator()
     with pytest.raises(ExecutionStepError) as exc_info:
         await invoke_structured_output(llm, _GO, _SCHEMA, usage_acc=usage_acc)
-    assert exc_info.value.error_details["code"] == code
+    assert exc_info.value.code == code
     assert usage_acc.total_tokens == 9

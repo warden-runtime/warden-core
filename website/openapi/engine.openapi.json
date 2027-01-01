@@ -675,6 +675,19 @@
       "SagaStepInstanceDetail": {
         "description": "One saga step instance with execution payloads (GET .../steps/{step_span_id}).",
         "properties": {
+          "call_sent_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the step last sent a tool call; null if it never did.",
+            "title": "Call Sent At"
+          },
           "compensates_span_id": {
             "anyOf": [
               {
@@ -698,6 +711,18 @@
             ],
             "title": "End Time"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the step failed. Always set when status is FAILED.",
+            "title": "Error Code"
+          },
           "error_details": {
             "anyOf": [
               {
@@ -708,7 +733,7 @@
                 "type": "null"
               }
             ],
-            "description": "Structured failure metadata (code, message, tool) when the step errors.",
+            "description": "Message and context that go with error_code.",
             "title": "Error Details"
           },
           "forward_seq": {
@@ -867,6 +892,19 @@
       "SagaStepInstanceItem": {
         "description": "One row in GET /v1/sagas/{trace_id}/steps.",
         "properties": {
+          "call_sent_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the step last sent a tool call; null if it never did.",
+            "title": "Call Sent At"
+          },
           "compensates_span_id": {
             "anyOf": [
               {
@@ -890,6 +928,18 @@
             ],
             "title": "End Time"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the step failed. Always set when status is FAILED.",
+            "title": "Error Code"
+          },
           "error_details": {
             "anyOf": [
               {
@@ -900,7 +950,7 @@
                 "type": "null"
               }
             ],
-            "description": "Structured failure metadata (code, message, tool) when the step errors.",
+            "description": "Message and context that go with error_code.",
             "title": "Error Details"
           },
           "forward_seq": {
@@ -1061,6 +1111,58 @@
           "has_more"
         ],
         "title": "SagaStepInstanceListResponse",
+        "type": "object"
+      },
+      "StartCompensationRequest": {
+        "description": "Body for operator start-compensation.",
+        "properties": {
+          "allow_destructive": {
+            "default": false,
+            "description": "Required with force on commit steps (duplicate side-effect risk).",
+            "title": "Allow Destructive",
+            "type": "boolean"
+          },
+          "force": {
+            "default": false,
+            "description": "Release a non-stale worker claim (reason steps; commit requires allow_destructive).",
+            "title": "Force",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional operator note for audit hooks.",
+            "title": "Reason"
+          },
+          "recovery_token": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 8,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional client-supplied token (8\u2013128 chars). When provided, duplicate recovery requests with the same token and parameters return the original 202 response without re-enqueueing work.",
+            "title": "Recovery Token"
+          },
+          "skip_undo": {
+            "default": false,
+            "description": "Do not undo this step: you have taken care of it yourself. The rollback goes on with the steps before it.",
+            "title": "Skip Undo",
+            "type": "boolean"
+          }
+        },
+        "title": "StartCompensationRequest",
         "type": "object"
       },
       "StartSagaRequest": {
@@ -3459,7 +3561,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "$ref": "#/components/schemas/OperatorRecoveryRequest"
+                    "$ref": "#/components/schemas/StartCompensationRequest"
                   },
                   {
                     "type": "null"

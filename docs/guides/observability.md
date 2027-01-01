@@ -37,7 +37,7 @@ If a step stays `IN_PROGRESS` with no worker progress, do **not** patch `saga_st
 
 ```sql
 -- Diagnose: steps that look stranded
-SELECT saga_trace_id, span_id, step_id, status, started_at, error_details
+SELECT saga_trace_id, span_id, step_id, status, started_at, call_sent_at
 FROM saga_step_instances
 WHERE status = 'IN_PROGRESS'
 ORDER BY started_at;

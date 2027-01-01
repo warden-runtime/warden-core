@@ -10,9 +10,11 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from common.agent_adapter import ExecutionStepError
 from common.config import get_settings
+from common.error_codes import ErrorCode
 from common.messaging.protocols import DeliveryLostError
 from common.processed_command_claim import (
     claim_still_owned,
+    record_call_sent,
     release_unfinished_claim,
     renew_claim,
 )
@@ -25,8 +27,6 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-STEP_TIMEOUT = "STEP_TIMEOUT"
-
 # How long stopped work may spend closing its connections before it is left behind.
 _STOP_GRACE_S = 10.0
 _BEATS_PER_STALE_WINDOW = 4
@@ -36,14 +36,20 @@ class ClaimLostError(DeliveryLostError):
     """Another worker may own the command now, so this one must not report a result."""
 
 
+class StepClosedError(Exception):
+    """The engine closed the step while this worker ran it, so there is nothing to report."""
+
+
 @dataclass(frozen=True)
 class HeldClaim:
     """The claim a worker took on one command."""
 
+    step_span_id: str
     idempotency_key: str
     claim_token: UUID
     namespace: str
     lost: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
+    step_closed: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
     async def renew(self) -> bool:
         return await renew_claim(
@@ -57,17 +63,23 @@ class HeldClaim:
             idempotency_key=self.idempotency_key, claim_token=self.claim_token
         )
 
-    async def ensure_held(self) -> None:
-        """Return only while this worker owns the command; call before a side effect.
+    async def permit_call(self) -> None:
+        """Return only if a tool call may be sent, with that recorded on the step.
 
-        Otherwise it signals the loss and waits: ``run_while_claimed`` cancels the caller.
+        Otherwise it signals why and waits: ``run_while_claimed`` cancels the caller.
         """
-        row = await claim_still_owned(
+        if await record_call_sent(
+            step_span_id=self.step_span_id,
+            idempotency_key=self.idempotency_key,
+            claim_token=self.claim_token,
+        ):
+            return
+        if await claim_still_owned(
             idempotency_key=self.idempotency_key, claim_token=self.claim_token
-        )
-        if row is None:
-            self.lost.set()
-            await asyncio.Event().wait()
+        ):
+            self.step_closed.set()
+        self.lost.set()
+        await asyncio.Event().wait()
 
 
 def _stale_after_s() -> float:
@@ -115,7 +127,8 @@ async def run_while_claimed(
     """Return the work's result, renewing the claim until then.
 
     The work is cancelled when ``timeout_s`` passes (``ExecutionStepError`` with
-    ``STEP_TIMEOUT``) or the claim is lost (``ClaimLostError``).
+    ``STEP_TIMEOUT``), the claim is lost (``ClaimLostError``), or the engine has closed the
+    step (``StepClosedError``).
     """
     work = asyncio.ensure_future(run())
     heartbeat = asyncio.create_task(_renew_until_lost(claim, stale_after_s=_stale_after_s()))
@@ -125,16 +138,14 @@ async def run_while_claimed(
         )
         if work.done():
             return work.result()
+        if claim.step_closed.is_set():
+            raise StepClosedError(claim.idempotency_key)
         if heartbeat.done():
             raise ClaimLostError(claim.idempotency_key)
-        message = f"Step did not finish within timeout_seconds={timeout_s:g}"
         raise ExecutionStepError(
-            message,
-            error_details={
-                "code": STEP_TIMEOUT,
-                "message": message,
-                "timeout_seconds": timeout_s,
-            },
+            f"Step did not finish within timeout_seconds={timeout_s:g}",
+            code=ErrorCode.STEP_TIMEOUT,
+            error_details={"timeout_seconds": timeout_s},
         )
     finally:
         await _stop(work)

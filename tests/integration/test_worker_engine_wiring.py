@@ -14,13 +14,16 @@ Set breakpoints on `workers.logic.handle_worker_command` or the patched `run_ste
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import DEFAULT, AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from common.agent_adapter import ExecutionStepError
 from common.contracts import HumanApprovedOutboxPayload, coerce_saga_ingest_dict
+from common.error_codes import ErrorCode
 from common.models import (
     OutboxEvent,
     OutboxStatus,
@@ -262,6 +265,7 @@ def step_failed_ingest_from_outbox(evt: OutboxEvent) -> dict:
         "saga_trace_id": p["saga_trace_id"],
         "namespace": p["namespace"],
         "step_span_id": p["step_span_id"],
+        "error_code": p["error_code"],
         "error_details": err,
         "output": p.get("output"),
     }
@@ -313,7 +317,8 @@ def patch_successful_run_step(mocker, *, outputs: list[dict] | None = None) -> M
     payloads = outputs or [{"data": {"summary": "ok", "done": True}}]
     call_n = {"n": 0}
 
-    async def _run_step(**_kwargs: object) -> MagicMock:
+    async def _run_step(**kwargs: Any) -> MagicMock:
+        await kwargs["context"]["claim"].permit_call()
         idx = min(call_n["n"], len(payloads) - 1)
         call_n["n"] += 1
         out = MagicMock()
@@ -587,7 +592,7 @@ async def test_one_step_reason_saga_worker_failure_emits_saga_failed(
     fake_adapter.run_step = AsyncMock(
         side_effect=ExecutionStepError(
             "adapter rejected",
-            error_details={"error": "Validation Failed", "code": "BAD_REQUEST"},
+            code=ErrorCode.TOOL_INVOKE_FAILED,
         )
     )
     mocker.patch("workers.logic.resolve_adapter", return_value=fake_adapter)
@@ -751,7 +756,7 @@ async def test_two_step_clean_failure_compensates_via_worker(
     fake_adapter.run_step = AsyncMock(
         side_effect=ExecutionStepError(
             "adapter rejected",
-            error_details={"error": "Validation Failed", "code": "BAD_REQUEST"},
+            code=ErrorCode.TOOL_INVOKE_FAILED,
         )
     )
 
@@ -1037,14 +1042,14 @@ async def test_hitl_reject_fails_saga_without_compensation(
     await step0.refresh_from_db()
     assert saga.status == SagaStatus.FAILED
     assert step0.status == StepStatus.FAILED
-    assert step0.error_details.get("code") == "HUMAN_REJECTED"
+    assert step0.error_code == "HUMAN_REJECTED"
     assert await latest_outbox(trace_id, "SAGA_FAILED") is not None
     assert await latest_outbox(trace_id, "EXECUTE_COMPENSATION") is None
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_dirty_failure_compensates_self_then_prior_step(
+async def test_failure_after_a_call_compensates_self_then_prior_step(
     mocker,
     dirty_compensating_two_step_saga_definition: None,
 ) -> None:
@@ -1072,9 +1077,10 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     fake_adapter.run_step = AsyncMock(
         side_effect=ExecutionStepError(
             "connection timeout",
-            error_details={"error": "Connection timeout", "code": "TIMEOUT"},
+            code=ErrorCode.STEP_TIMEOUT,
         )
     )
+    await SagaStepInstance.filter(span_id=step1.span_id).update(call_sent_at=datetime.now(UTC))
     await handle_worker_command(do_step_dict_from_outbox(do1))
     failed_evt = await latest_outbox(trace_id, "STEP_FAILED", step_span_id=step1.span_id)
     assert failed_evt is not None
@@ -1083,7 +1089,7 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     await step1.refresh_from_db()
     await step0.refresh_from_db()
     await saga.refresh_from_db()
-    assert step1.status == StepStatus.TIMED_OUT
+    assert step1.status == StepStatus.FAILED
     assert step0.status == StepStatus.COMPLETED
     assert saga.status == SagaStatus.COMPENSATING
 
@@ -1100,7 +1106,7 @@ async def test_dirty_failure_compensates_self_then_prior_step(
     await step1.refresh_from_db()
     await step0.refresh_from_db()
     assert undo1.status == StepStatus.COMPENSATED
-    assert step1.status == StepStatus.TIMED_OUT
+    assert step1.status == StepStatus.FAILED
     assert step0.status == StepStatus.COMPLETED
 
     undo0 = await SagaStepInstance.filter(
@@ -1146,14 +1152,14 @@ async def _run_engine() -> None:
 
 
 def _tool_down() -> ExecutionStepError:
-    return ExecutionStepError("tool down", error_details={"code": "TOOL_INVOKE_FAILED"})
+    return ExecutionStepError("tool down", code=ErrorCode.TOOL_INVOKE_FAILED)
 
 
 async def _saga_with_failing_undo(mocker, *outcomes: object) -> tuple[str, str, AsyncMock]:
     """Trace id, undo span id, and undo mock of a saga whose undo is about to run."""
     adapter = patch_successful_run_step(mocker)
-    ok = MagicMock(output={"data": {"done": True}})
-    adapter.run_step = AsyncMock(side_effect=[ok, _tool_down()])
+    succeed = adapter.run_step
+    adapter.run_step = AsyncMock(side_effect=[DEFAULT, _tool_down()], wraps=succeed)
     undo_call = AsyncMock(side_effect=list(outcomes))
     mocker.patch("workers.logic.run_compensation_step", undo_call)
     trace_id = (

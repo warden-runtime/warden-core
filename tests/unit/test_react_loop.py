@@ -11,6 +11,7 @@ from common.step_facts import extract_step_facts
 from common.utils import tool_call_args_to_dict
 from tests.fake_mcp import FakeMcpServer, FakeTool, gateway_for, install_servers
 from workers.adapters.react_loop import (
+    ReactLoopResult,
     _collect_last_tool_errors,
     run_react_loop,
 )
@@ -74,9 +75,8 @@ async def test_submit_mode_raises_when_no_submit(monkeypatch):
             gateway=gateway_for(),
             max_turns=5,
         )
-    assert "no_submit_call" in str(exc_info.value.error_details or {})
-    details = exc_info.value.error_details or {}
-    assert details.get("code") == "no_submit_call"
+    details = exc_info.value.error_details
+    assert exc_info.value.code == "NO_SUBMIT_CALL"
     assert details.get("reason") == "model_text_exit"
     assert details.get("message")
     assert "still no tool call" in str(details.get("last_assistant_content") or "")
@@ -145,7 +145,7 @@ async def test_submit_mode_text_exit_soft_retry_disabled(monkeypatch):
             gateway=gateway_for(),
             max_turns=5,
         )
-    details = exc_info.value.error_details or {}
+    details = exc_info.value.error_details
     assert details.get("reason") == "model_text_exit"
     assert '{"summary": "nope"}' in str(details.get("last_assistant_content") or "")
 
@@ -312,22 +312,56 @@ def test_collect_last_tool_errors_skips_plain_text_success():
     assert "MCP error: connection refused" in errors[0]["preview"]
 
 
-@pytest.mark.asyncio
-async def test_submit_mode_tool_failure_raises_before_no_submit():
-    mock_tool = MagicMock()
-    mock_tool.name = "sandbox_write"
-    mock_tool.ainvoke = AsyncMock(return_value="MCP error: connection refused")
-
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="sandbox_write", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError) as exc_info:
-        await run_react_loop(
-            llm=llm,
+async def _run_lookup(monkeypatch, reply: str, *, is_error: bool) -> ReactLoopResult:
+    tool = FakeTool("lookup", reply=reply, is_error=is_error)
+    async with ToolGateway.open(
+        worker_definition=install_servers(monkeypatch, crm=FakeMcpServer([tool])),
+        tool_specs=[{"name": "lookup"}],
+    ) as gateway:
+        return await run_react_loop(
+            llm=_ScriptedLLM([_call("lookup"), _call("_submit", result={"ok": True})]),
             initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(mock_tool),
+            gateway=gateway,
             max_turns=5,
         )
-    details = exc_info.value.error_details or {}
-    assert details.get("code") == "TOOL_OUTPUT_ERROR"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "app.log:12 Input validation error: 'age' is required",
+        "The API answers 'Invalid arguments for tool' when ...",
+        "MCP error: connection refused",
+    ],
+)
+async def test_successful_result_may_contain_any_words(monkeypatch, text):
+    result = await _run_lookup(monkeypatch, text, is_error=False)
+    assert result.submit_payload == {"ok": True}
+    (entry,) = result.tool_results or []
+    assert "is_error" not in entry
+    assert entry["result"].startswith(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["search backend: connection refused", "Input validation error: 'id' is required"]
+)
+async def test_every_error_a_tool_reports_goes_to_the_model(monkeypatch, text):
+    result = await _run_lookup(monkeypatch, text, is_error=True)
+    assert result.submit_payload == {"ok": True}
+    (entry,) = result.tool_results or []
+    assert entry["is_error"] is True
+    assert entry["result"].startswith(f"Error: {text}")
+
+
+async def test_plugin_can_make_a_reported_error_fail_the_step(monkeypatch, mocker):
+    hook = mocker.patch(
+        "workers.adapters.state_utils.tool_output_is_recoverable", return_value=False
+    )
+    await _run_lookup(monkeypatch, "fine", is_error=False)
+    hook.assert_not_called()
+    with pytest.raises(ExecutionStepError) as exc_info:
+        await _run_lookup(monkeypatch, "sandbox is gone", is_error=True)
+    assert exc_info.value.code == "TOOL_OUTPUT_ERROR"
 
 
 @pytest.mark.asyncio
@@ -439,7 +473,7 @@ async def test_submit_mode_invoke_infrastructure_exception_raises():
             gateway=gateway_for(mock_tool),
             max_turns=5,
         )
-    assert (exc_info.value.error_details or {}).get("code") == "TOOL_INVOKE_FAILED"
+    assert exc_info.value.code == "TOOL_INVOKE_FAILED"
 
 
 @pytest.mark.asyncio
@@ -470,22 +504,6 @@ async def test_submit_mode_empty_submit_payload():
         max_turns=5,
     )
     assert result.submit_payload == {}
-
-
-@pytest.mark.asyncio
-async def test_submit_mode_tool_failure_raises():
-    mock_tool = MagicMock()
-    mock_tool.name = "some_tool"
-    mock_tool.ainvoke = AsyncMock(return_value="MCP error: connection refused")
-
-    llm = _ScriptedLLM([ChatResponse(tool_calls=[ToolCall(name="some_tool", args={}, id="1")])])
-    with pytest.raises(ExecutionStepError):
-        await run_react_loop(
-            llm=llm,
-            initial_messages=[ChatMessage(role="human", content="go")],
-            gateway=gateway_for(mock_tool),
-            max_turns=5,
-        )
 
 
 @pytest.mark.asyncio
@@ -553,7 +571,7 @@ async def test_tool_call_args_to_dict_nested_and_scalar():
 
 @pytest.mark.asyncio
 async def test_zero_max_turns_raises_no_submit():
-    """Exhausting the turn budget with no tool rounds uses no_submit_call."""
+    """Exhausting the turn budget with no tool rounds uses NO_SUBMIT_CALL."""
     initial_messages = [ChatMessage(role="human", content="go")]
     llm = _ScriptedLLM([])
     with pytest.raises(ExecutionStepError) as exc_info:
@@ -564,7 +582,7 @@ async def test_zero_max_turns_raises_no_submit():
             max_turns=0,
         )
     details = exc_info.value.error_details or {}
-    assert details.get("code") == "no_submit_call"
+    assert exc_info.value.code == "NO_SUBMIT_CALL"
     assert details.get("reason") == "max_turns_exceeded"
 
 
@@ -605,8 +623,8 @@ async def test_submit_mode_raises_when_step_token_budget_exceeded():
             usage_acc=usage_acc,
             max_step_tokens=60,
         )
-    details = exc_info.value.error_details or {}
-    assert details.get("code") == "STEP_TOKEN_LIMIT_EXCEEDED"
+    details = exc_info.value.error_details
+    assert exc_info.value.code == "STEP_TOKEN_LIMIT_EXCEEDED"
     assert details.get("tokens_used") == 100
     assert details.get("max_step_tokens") == 60
     assert details.get("prompt_tokens") == 80
@@ -757,7 +775,7 @@ async def test_unfinished_turn_does_not_act_on_its_tool_calls(finish, code):
             gateway=gateway_for(),
             max_turns=5,
         )
-    assert (exc_info.value.error_details or {})["code"] == code
+    assert exc_info.value.code == code
 
 
 async def test_unreadable_submit_arguments_go_back_to_the_model():

@@ -84,9 +84,9 @@ async def test_unstorable_characters_are_replaced(undo: bool) -> None:
 
 
 async def test_unstorable_error_details_are_replaced() -> None:
-    event = await _run(ExecutionStepError("x", error_details={"code": "C", "error": "a\x00b"}))
+    event = await _run(ExecutionStepError("x", error_details={"detail": "a\x00b"}))
     assert event.event_type == "STEP_FAILED"
-    assert event.payload["error_details"] == {"code": "C", "error": "a\ufffdb"}
+    assert event.payload["error_details"] == {"message": "x", "detail": "a\ufffdb"}
 
 
 @pytest.mark.parametrize("undo", [False, True])
@@ -99,4 +99,4 @@ async def test_result_that_cannot_be_saved_is_reported_as_a_failure(
     result = CompensationResult(output=BAD) if undo else StepResult(output=BAD)
     event = await _run(result, undo=undo)
     assert event.event_type == ("COMPENSATION_FAILED" if undo else "STEP_FAILED")
-    assert event.payload["error_details"]["code"] == "RESULT_NOT_SAVED"
+    assert event.payload["error_code"] == "RESULT_NOT_SAVED"

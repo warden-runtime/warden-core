@@ -37,6 +37,7 @@ graph TD
 
     Compensating --> |all compensations succeed| Compensated[COMPENSATED]
     Compensating --> |compensation fails| Failed
+    Compensating --> |undo lacks a value| Recovery
 
     Completed --> End((( ))):::endpoint
     Compensated --> End
@@ -80,9 +81,9 @@ Steps with a human-in-the-loop gate pause the saga at `AWAITING_HUMAN` before pr
 
 ## Compensation
 
-When a forward step fails and prior work may need undoing, the default strategy (`on_failure.strategy: auto_compensate`) transitions the saga to `COMPENSATING` and dispatches `EXECUTE_COMPENSATION` commands in LIFO order for each step in the undo window. With `await_operator`, the saga holds at `AWAITING_RECOVERY` until an operator runs `warden saga retry-forward` or `warden saga start-compensation` (including when the first step fails with nothing behind it — so retry is still possible). From hold, `start-compensation` with an empty undo window marks the saga `FAILED` without entering `COMPENSATING`. Under `auto_compensate`, an empty undo window goes straight to `FAILED`. The saga settles at `COMPENSATED` when every scheduled undo succeeds, or `FAILED` when any undo fails.
+When a forward step fails and prior work may need undoing, the default strategy (`on_failure.strategy: auto_compensate`) transitions the saga to `COMPENSATING` and dispatches `EXECUTE_COMPENSATION` commands in LIFO order for each step in the undo window. With `await_operator`, the saga holds at `AWAITING_RECOVERY` until an operator runs `warden saga retry-forward` or `warden saga start-compensation` (including when the first step fails with nothing behind it — so retry is still possible). From hold, `start-compensation` with an empty undo window marks the saga `FAILED` without entering `COMPENSATING`. Under `auto_compensate`, an empty undo window goes straight to `FAILED`. If an undo needs a value its step never saved, the saga also holds at `AWAITING_RECOVERY`. The saga settles at `COMPENSATED` when every scheduled undo succeeds, or `FAILED` when any undo fails.
 
-For undo-window rules, uncertain output on timeout or worker crash, and authoring `compensation:` blocks, see [Durable execution boundaries → Failure and LIFO compensation](durable-execution.md#failure-and-lifo-compensation) and [Compensation](../guides/manifests/compensation.md).
+For undo-window rules, missing undo values, and authoring `compensation:` blocks, see [Durable execution boundaries → Failure and LIFO compensation](durable-execution.md#failure-and-lifo-compensation) and [Compensation](../guides/manifests/compensation.md).
 
 ## Saga terminal states
 

@@ -22,7 +22,7 @@ class EventType(StrEnum):
 
 
 class StepStatus(StrEnum):
-    """The lifecycle status of an individual Saga step."""
+    """Where a step is in its lifecycle. Why it failed is ``SagaStepInstance.error_code``."""
 
     PENDING = "PENDING"
     IN_PROGRESS = "IN_PROGRESS"
@@ -31,7 +31,6 @@ class StepStatus(StrEnum):
     COMPENSATING = "COMPENSATING"
     COMPENSATED = "COMPENSATED"
     SKIPPED = "SKIPPED"
-    TIMED_OUT = "TIMED_OUT"
     AWAITING_HUMAN = "AWAITING_HUMAN"
 
 
@@ -240,9 +239,24 @@ class SagaStepInstance(models.Model):
         null=True,
         description="STEP_COMPLETED/FAILED worker output object; business data under output.data when set.",
     )
+    error_code = fields.CharField(
+        max_length=64,
+        null=True,
+        description=(
+            "Why the step (or the loop it ended) failed: an ErrorCode. Always set on FAILED. "
+            "Explains only; the engine never decides by it."
+        ),
+    )
     error_details = fields.JSONField(
         null=True,
-        description="Structured failure metadata (code, message, tool) when the step errors.",
+        description="Message and context that go with error_code.",
+    )
+    call_sent_at = fields.DatetimeField(
+        null=True,
+        description=(
+            "When a worker last got permission to send a tool call for this step. Set before the "
+            "call leaves and never cleared: null means that no tool was ever called."
+        ),
     )
     compensation_definition = fields.JSONField(
         null=True,

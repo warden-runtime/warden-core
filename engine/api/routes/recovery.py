@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from engine.api.ids import validate_saga_step_path_params
-from engine.api.schemas import OperatorRecoveryRequest, RecoveryResponse
+from engine.api.schemas import OperatorRecoveryRequest, RecoveryResponse, StartCompensationRequest
 from engine.recovery import (
     enqueue_compensation_retry,
     enqueue_retry_forward,
@@ -149,13 +149,13 @@ async def operator_start_compensation(
     trace_id: str,
     step_span_id: str,
     namespace: str = Query(default="default"),
-    body: OperatorRecoveryRequest | None = None,
+    body: StartCompensationRequest | None = None,
 ) -> RecoveryResponse:
     """Start compensation from a hold at AWAITING_RECOVERY."""
     validate_saga_step_path_params(
         trace_id=trace_id, step_span_id=step_span_id, namespace=namespace
     )
-    payload = body or OperatorRecoveryRequest()
+    payload = body or StartCompensationRequest()
     try:
         data = await enqueue_start_compensation(
             namespace=namespace,
@@ -163,6 +163,7 @@ async def operator_start_compensation(
             step_span_id=step_span_id,
             recovery_token=payload.recovery_token,
             force=payload.force,
+            skip_undo=payload.skip_undo,
             reason=payload.reason,
         )
     except (RecoveryNotFoundError, RecoveryConflictError) as exc:

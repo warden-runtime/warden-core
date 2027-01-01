@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from workers.gateway import ToolGateway
 
 from common.agent_adapter import ExecutionStepError
-from common.error_details import build_step_error_details
+from common.error_codes import ErrorCode
 from common.execution_timing import elapsed_ms
 from common.execution_usage import enforce_step_token_budget
 from common.llm import ChatMessage, ChatModelPort, ChatResponse, ToolCall
@@ -25,6 +25,7 @@ from common.tool_failure import (
     annotate_recoverable_tool_output,
     format_tool_invoke_exception,
     tool_invoke_exception_is_infrastructure,
+    tool_result_is_error,
 )
 from common.utils import (
     format_exception_chain,
@@ -38,7 +39,7 @@ from workers.adapters.react_otel import (
     react_llm_span,
     react_tool_span,
 )
-from workers.gateway import ToolCallRefused
+from workers.gateway import ToolCallRefused, ToolResult
 from workers.gateway.gateway import SUBMIT_TOOL_NAME
 from workers.llm.finish import ensure_complete
 
@@ -157,21 +158,25 @@ def _log_react_summary(
     )
 
 
-async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[str, bool]:
-    """Return the text for the model, and whether the call was refused before running."""
+async def _call_tool(tool_call: ToolCall, gateway: ToolGateway) -> tuple[ToolResult, bool]:
+    """Return the result for the model, and whether the call was refused before running."""
+    tool_id = gateway.tool_id(tool_call.name)
     if tool_call.args_error:
         logger.warning("Unreadable arguments for tool %s: %s", tool_call.name, tool_call.args_error)
-        return f"Error: {tool_call.args_error}. The tool was not called; retry.", True
+        text = f"Error: {tool_call.args_error}. The tool was not called; retry."
+        return ToolResult(tool=tool_id, text=text, is_error=True), True
     try:
         result = await gateway.call(tool_call.name, tool_call_args_to_dict(tool_call.args))
     except ToolCallRefused as exc:
         logger.warning("Refused tool call fed back to the model: %s", exc)
-        return f"Error: {str(exc).rstrip('.')}. The tool was not called.", True
+        text = f"Error: {str(exc).rstrip('.')}. The tool was not called."
+        return ToolResult(tool=tool_id, text=text, is_error=True), True
     except ExecutionStepError:
         raise
     except Exception as exc:
-        return _tool_invoke_exception_result(tool_call=tool_call, exc=exc), False
-    return result.text, False
+        text = _tool_invoke_exception_result(tool_call=tool_call, exc=exc)
+        return ToolResult(tool=tool_id, text=text, is_error=True), False
+    return result, False
 
 
 def _tool_invoke_exception_result(
@@ -186,41 +191,20 @@ def _tool_invoke_exception_result(
     logger.exception("Tool %s failed: %s", tool_call.name, exc)
     if tool_invoke_exception_is_infrastructure(exc):
         raise ExecutionStepError(
-            detail,
-            tool=tool_call.name,
-            error_details=build_step_error_details(
-                code="TOOL_INVOKE_FAILED",
-                message=detail,
-                tool=tool_call.name,
-            ),
+            detail, code=ErrorCode.TOOL_INVOKE_FAILED, tool=tool_call.name
         ) from exc
     return format_tool_invoke_exception(exc)
 
 
-def _fail_on_hard_tool_error(content: str, *, tool_name: str) -> None:
-    if not state_utils.tool_output_indicates_failure(content):
+def _check_tool_error(content: str, *, tool_name: str) -> None:
+    """Let the model react to an error the tool reported, unless a plugin says to stop."""
+    if not state_utils.tool_output_indicates_failure(
+        content
+    ) or state_utils.tool_output_is_recoverable(content):
+        logger.warning("Tool error fed back to the model (%s): %s", tool_name, content[:500])
         return
-    # The model sees errors the tool reported and can retry or work around them. A broken
-    # connection to the tool still fails the step.
-    if state_utils.tool_output_is_recoverable(content):
-        logger.warning(
-            "Recoverable tool error fed to ReAct transcript (%s): %s",
-            tool_name or "?",
-            content[:500],
-        )
-        return
-    logger.error("Tool returned error output in state: %s", content[:500])
-    message = content[:1000]
-    raise ExecutionStepError(
-        message,
-        tool=tool_name or None,
-        error_details=build_step_error_details(
-            code="TOOL_OUTPUT_ERROR",
-            message=message,
-            tool=tool_name or None,
-            error=content[:2000],
-        ),
-    )
+    logger.error("Tool error fails the step (%s): %s", tool_name, content[:500])
+    raise ExecutionStepError(content[:2000], code=ErrorCode.TOOL_OUTPUT_ERROR, tool=tool_name)
 
 
 def _assistant_message(
@@ -277,19 +261,20 @@ async def _run_one_tool_call(
 ) -> None:
     tool_start = time.perf_counter() if timing_acc is not None else None
     with react_tool_span(tool_call=tool_call, turn_index=turn_index) as tool_span:
-        output, rejected = await _call_tool(tool_call, gateway)
-        mark_tool_output(tool_span, output)
+        result, rejected = await _call_tool(tool_call, gateway)
+        mark_tool_output(tool_span, result.text)
     if timing_acc is not None and tool_start is not None:
         timing_acc.add_ms("tool_ms", elapsed_ms(tool_start))
-    entry: dict[str, Any] = {"tool": gateway.tool_id(tool_call.name)}
+    entry: dict[str, Any] = {"tool": result.tool}
+    if result.is_error:
+        entry["is_error"] = True
     if rejected:
-        recorded = output
+        recorded = result.text
         entry["rejected"] = True
     else:
-        _fail_on_hard_tool_error(output, tool_name=tool_call.name)
-        # Soft mismatches / apply_patch rejects: keep raw for classification above; annotate
-        # the transcript copy so the model gets a one-line recovery hint.
-        recorded = annotate_recoverable_tool_output(output)
+        if result.is_error:
+            _check_tool_error(result.text, tool_name=tool_call.name)
+        recorded = annotate_recoverable_tool_output(result.text)
     tool_results.append({**entry, "result": recorded})
     _append_tool_role_message(messages, tool_call=tool_call, content=recorded)
 
@@ -341,7 +326,7 @@ def _collect_last_tool_errors(tool_results: list[dict[str, Any]]) -> list[dict[s
         raw = entry.get("result")
         if not isinstance(tool, str) or not isinstance(raw, str):
             continue
-        if not state_utils.tool_output_indicates_failure(raw):
+        if not tool_result_is_error(entry):
             continue
         errors.append({"tool": tool, "preview": raw[:_TOOL_ERROR_PREVIEW_LEN]})
     return errors[-_MAX_LAST_TOOL_ERRORS:]
@@ -360,7 +345,6 @@ def _raise_no_submit(
         "reason": reason,
         "turns_used": turns_used,
         "max_turns": max_turns,
-        "error": "no_submit_call",
     }
     if reason == "model_text_exit" and isinstance(assistant_content, str):
         stripped = assistant_content.strip()
@@ -371,11 +355,8 @@ def _raise_no_submit(
         extra["last_tool_errors"] = last_tool_errors
     raise ExecutionStepError(
         message,
-        error_details=build_step_error_details(
-            code="no_submit_call",
-            message=message,
-            **extra,
-        ),
+        code=ErrorCode.NO_SUBMIT_CALL,
+        error_details=extra,
     )
 
 

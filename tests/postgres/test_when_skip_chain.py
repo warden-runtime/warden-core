@@ -167,4 +167,4 @@ async def test_condition_error_after_skips_keeps_the_skips():
     statuses = await _statuses(steps)
     assert statuses[:3] == [StepStatus.COMPLETED, StepStatus.SKIPPED, StepStatus.FAILED]
     failed = await SagaStepInstance.get(span_id=steps[2].span_id)
-    assert failed.error_details["code"] == "WHEN_EVALUATION_FAILED"
+    assert failed.error_code == "WHEN_EVALUATION_FAILED"

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import jsonschema
 from common.agent_adapter import ExecutionStepError
 from common.compensation_context import WARDEN_TOOL_IDEMPOTENCY_KEY
+from common.error_codes import ErrorCode
 from common.governance import validate_tool_output
 from common.llm import ToolDefinition
 from common.plugins.registry import get_registry
@@ -18,14 +20,15 @@ from workers.gateway.arguments import ToolArgumentsRejected, agent_facing_schema
 from workers.resource_runtime import normalize_resource_content
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from mcp import ClientSession
     from mcp.types import Tool as McpTool
     from workers.gateway.arguments import ArgumentProblem
     from workers.gateway.hooks import HookContext
 
 logger = logging.getLogger(__name__)
+
+# Returns once a call may be sent, with that recorded.
+CallPermit = Callable[[], Awaitable[None]]
 
 # MCP request ``_meta`` key. Sent on every keyed call, whether or not the tool declares
 # a ``warden_idempotency_key`` argument.
@@ -63,6 +66,7 @@ class ToolRoute(Protocol):
         *,
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
+        permit: CallPermit,
     ) -> ToolResult: ...
 
 
@@ -73,7 +77,8 @@ def raise_argument_problem(tool: str, problem: ArgumentProblem) -> None:
     raise ExecutionStepError(
         str(rejected),
         tool=tool,
-        error_details={**rejected.error_details, "code": "TOOL_BIND_INVALID"},
+        code=ErrorCode.TOOL_BIND_INVALID,
+        error_details=rejected.error_details,
     )
 
 
@@ -98,8 +103,9 @@ class VirtualRoute:
         *,
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
+        permit: CallPermit,
     ) -> ToolResult:
-        del idempotency_key
+        del idempotency_key, permit
         if problem is not None:
             raise_argument_problem(self.tool_id, problem)
         return ToolResult(tool=self.tool_id, text=await self.handler(arguments))
@@ -147,12 +153,14 @@ class McpRoute:
         *,
         problem: ArgumentProblem | None,
         idempotency_key: str | None,
+        permit: CallPermit,
     ) -> ToolResult:
         if self.hooks.scope is not None:
             await get_registry().tools.on_call_requested(
                 tool_name=self.tool_id, arguments=arguments, **self.hooks.kwargs
             )
         await self._report_input(problem)
+        await permit()
         result = await self._execute(arguments, idempotency_key)
         if not result.is_error:
             await self._check_output(result.text)
