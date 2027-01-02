@@ -164,6 +164,7 @@ async def operator_start_compensation(
             recovery_token=payload.recovery_token,
             force=payload.force,
             skip_undo=payload.skip_undo,
+            approve_undo=payload.approve_undo,
             reason=payload.reason,
         )
     except (RecoveryNotFoundError, RecoveryConflictError) as exc:

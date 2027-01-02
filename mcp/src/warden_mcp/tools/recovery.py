@@ -127,6 +127,7 @@ def register(mcp: FastMCP) -> None:
         recovery_token: str | None = None,
         force: bool = False,
         skip_undo: bool = False,
+        approve_undo: bool = False,
         reason: str | None = None,
     ) -> dict[str, Any]:
         """Start compensation from AWAITING_RECOVERY (POST .../start-compensation).
@@ -134,13 +135,21 @@ def register(mcp: FastMCP) -> None:
         ``skip_undo``: do not undo this step because an operator has taken care of it; the
         rollback goes on with the steps before it. Also works on a FAILED saga whose rollback
         ended because the undo of this step failed.
+
+        ``approve_undo``: send the undo of this step that its policy or ``hitl`` held back. The
+        step's ``error_details.undo_needs_approval`` has the reason, tool, and arguments. Only
+        use it when a person has approved that call.
         """
         if err := validate_trace_id(trace_id):
             return err
         if err := validate_step_span_id(step_span_id):
             return err
 
-        body: dict[str, Any] = {"force": force, "skip_undo": skip_undo}
+        body: dict[str, Any] = {
+            "force": force,
+            "skip_undo": skip_undo,
+            "approve_undo": approve_undo,
+        }
         if recovery_token is not None:
             body["recovery_token"] = recovery_token
         if reason is not None:

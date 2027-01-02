@@ -130,6 +130,46 @@ warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo
 
 To avoid the stop, bind undo values to what exists however the step ends: `$.input`, outputs of earlier steps, literals, or `$._compensation.forward_idempotency_key`.
 
+## Policy and review on an undo
+
+An undo step's own `policy:` and `hitl: true` apply when it runs as an undo, with the arguments that are about to be sent. Use them when a wrong undo is costly: a large refund, a deletion, or an ID that came out of an agent's output.
+
+```yaml
+# undo commit step
+kind: step
+name: refund-payment
+version: "1.0.0"
+step_kind: commit
+worker: payments-worker
+worker_version: "1.0.0"
+policy: refund-limit.yaml   # cel: "arguments.amount <= 100"
+inputs:
+  payment_id:
+    required: true
+  amount:
+    required: true
+tools:
+  allow:
+    - name: refund_payment
+```
+
+| The undo step has | Warden |
+|-------------------|--------|
+| a policy that passes | sends the undo |
+| a policy that says no or cannot be evaluated | holds the saga at `AWAITING_RECOVERY` |
+| `hitl: true` (checked after the policy) | holds the saga at `AWAITING_RECOVERY` |
+
+A refused undo is never dropped: it waits for a person. `warden list steps --trace-id TRACE_ID --errors` shows why it waits and the exact call. Then either send it, or go on without it because you settled the step by hand:
+
+```bash
+warden saga start-compensation TRACE_ID STEP_SPAN_ID --approve-undo
+warden saga start-compensation TRACE_ID STEP_SPAN_ID --skip-undo
+```
+
+Undos run one at a time, last step first, so the steps before this one wait too. Prefer a policy for the risky cases over `hitl: true` for all of them. These holds do not show up under `warden review`; look for sagas at `AWAITING_RECOVERY`.
+
+If the same step is used both forward and as an undo, its policy applies to both. `saga.status` is `'COMPENSATING'` during an undo, and `step.id` is the step being undone.
+
 ## Tool idempotency
 
 Your cleanup workers talk to external APIs over the network, so make your undo logic idempotent wherever you can. It also has to cope with a step that never took effect.

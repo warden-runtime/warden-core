@@ -106,6 +106,8 @@ CEL evaluates to `true` or `false`. `true` → **`passed`**; `false` → **`deni
 | `denied` | CEL is `false` | Step fails (`POLICY_REASON_DENIED` or `POLICY_COMMIT_DENIED`); compensation if needed |
 | `errored` | CEL did not evaluate to bool | Step fails (`POLICY_EVALUATION_FAILED`); same halt as denial |
 
+For a commit step that runs as an **undo**, `denied` and `errored` do not fail anything: the undo is not sent and the saga waits for a person. See [Policy and review on an undo](compensation.md#policy-and-review-on-an-undo).
+
 ## Denial vs HITL
 
 Denial and human-in-the-loop review are independent. A policy denial fails the step — it doesn't automatically pause for human review. HITL is configured separately with `hitl: true` on the step. See [HITL review](../cli/hitl-review.md) for how that flow works.

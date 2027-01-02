@@ -176,7 +176,14 @@ async def load_policy_definition_for_step(
     step: Any, *, conn: BaseDBAsyncClient | None = None
 ) -> dict[str, Any] | None:
     """Load interned policy dict ``{name, version, cel}`` from the step pin."""
-    pin = parse_artifact_id(getattr(step, "policy_artifact_id", None))
+    return await load_policy_definition(getattr(step, "policy_artifact_id", None), conn=conn)
+
+
+async def load_policy_definition(
+    artifact_id: Any, *, conn: BaseDBAsyncClient | None = None
+) -> dict[str, Any] | None:
+    """Load interned policy dict ``{name, version, cel}``."""
+    pin = parse_artifact_id(artifact_id)
     if pin is None:
         return None
     row = await load_artifact(pin, kind="policy", conn=conn)

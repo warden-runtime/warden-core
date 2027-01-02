@@ -52,6 +52,7 @@ from engine.logic import (
     _reset_step_for_worker_retry,
     fail_saga_at_first_step,
     nothing_to_unwind,
+    send_approved_undo,
     trigger_compensation,
     trigger_step,
 )
@@ -63,7 +64,7 @@ from engine.recovery_errors import (
 from engine.recovery_idempotency import with_operator_recovery_idempotency
 from engine.saga_rows import lock_saga
 from engine.step_writes import flush_staged, save_fields
-from engine.undo_rows import create_engine_undo_row
+from engine.undo_rows import UNDO_NEEDS_APPROVAL, UNDO_VALUES_MISSING, create_engine_undo_row
 from engine.utils import resolve_undo_arguments
 
 logger = logging.getLogger(__name__)
@@ -894,37 +895,62 @@ async def _last_forward_seq(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> i
     return int(cast("int", last))
 
 
+_HELD_UNDO_KEYS = {UNDO_VALUES_MISSING, UNDO_NEEDS_APPROVAL}
+
+
 async def _steps_with_held_undo(
     saga: SagaInstance, *, conn: BaseDBAsyncClient
 ) -> list[SagaStepInstance]:
-    """Steps whose undo lacks a value and that no operator has settled yet."""
+    """Steps whose undo was not sent and that no operator has settled yet."""
     rows = await SagaStepInstance.filter(saga_trace_id=saga.trace_id).using_db(conn).all()
     settled = {row.compensates_span_id for row in rows}
     return [
         row
         for row in rows
-        if row.span_id not in settled and coerce_dict(row.error_details).get("undo_values_missing")
+        if row.span_id not in settled and _HELD_UNDO_KEYS & coerce_dict(row.error_details).keys()
     ]
 
 
 async def _assert_no_held_undo(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> None:
-    """Nothing can supply the missing value later: the same rollback would only stop again."""
+    """The same rollback would only stop at the same step again."""
     held = await _steps_with_held_undo(saga, conn=conn)
-    if held:
+    if not held:
+        return
+    waiting = f"The rollback is waiting on step {held[0].step_id!r} (span {held[0].span_id}): its"
+    if UNDO_NEEDS_APPROVAL in coerce_dict(held[0].error_details):
         raise RecoveryConflictError(
-            f"The rollback is waiting on step {held[0].step_id!r} (span {held[0].span_id}): its "
-            "undo needs a value that was never saved. Undo that step by hand, then run "
-            "start-compensation on it with skip_undo (CLI: --skip-undo)."
+            f"{waiting} undo needs your approval. Run start-compensation on that step with "
+            "approve_undo to send it (CLI: --approve-undo), or with skip_undo if you undid the "
+            "step by hand (CLI: --skip-undo)."
         )
+    raise RecoveryConflictError(
+        f"{waiting} undo needs a value that was never saved. Undo that step by hand, then run "
+        "start-compensation on it with skip_undo (CLI: --skip-undo)."
+    )
+
+
+async def _assert_undo_awaits_approval(
+    saga: SagaInstance, step: SagaStepInstance, *, conn: BaseDBAsyncClient
+) -> None:
+    if saga.status != SagaStatus.AWAITING_RECOVERY:
+        raise RecoveryConflictError(
+            f"Saga status is {saga.status}; expected AWAITING_RECOVERY for {_APPROVE_UNDO}."
+        )
+    held = {row.span_id for row in await _steps_with_held_undo(saga, conn=conn)}
+    if step.span_id not in held or UNDO_NEEDS_APPROVAL not in coerce_dict(step.error_details):
+        raise RecoveryConflictError("This step has no undo waiting for approval.")
+
+
+async def _clear_hold(row: SagaStepInstance, *, conn: BaseDBAsyncClient) -> None:
+    details = coerce_dict(row.error_details)
+    row.error_details = {k: v for k, v in details.items() if k not in _HELD_UNDO_KEYS} or None
+    await save_fields(row, conn=conn, fields=["error_details"])
 
 
 async def _clear_held_undo(saga: SagaInstance, *, conn: BaseDBAsyncClient) -> None:
     """The saga moves forward again, so no undo is waiting for an operator any more."""
     for row in await _steps_with_held_undo(saga, conn=conn):
-        details = coerce_dict(row.error_details)
-        del details["undo_values_missing"]
-        row.error_details = details or None
-        await save_fields(row, conn=conn, fields=["error_details"])
+        await _clear_hold(row, conn=conn)
 
 
 async def _execute_retry_forward(
@@ -1052,6 +1078,7 @@ async def enqueue_retry_forward(
 
 _START_COMPENSATION = "start-compensation"
 _SKIP_UNDO = "skip-undo"
+_APPROVE_UNDO = "approve-undo"
 
 
 async def _execute_start_compensation(
@@ -1062,7 +1089,7 @@ async def _execute_start_compensation(
     step_span_id: str,
     token: str,
     force: bool,
-    skip_undo: bool,
+    recovery_kind: str,
     reason: str | None,
 ) -> dict[str, str]:
     saga, step = await _load_saga_step_locked(
@@ -1071,17 +1098,19 @@ async def _execute_start_compensation(
         step_span_id=step_span_id,
         conn=conn,
     )
-    recovery_kind = _SKIP_UNDO if skip_undo else _START_COMPENSATION
-    if skip_undo:
+    start_seq = step.forward_seq
+    if recovery_kind == _SKIP_UNDO:
         await _skip_undo(saga, step, force=force, conn=conn)
         start_seq = await _last_forward_seq(saga, conn=conn)
+    elif recovery_kind == _APPROVE_UNDO:
+        await _assert_undo_awaits_approval(saga, step, conn=conn)
+        await _clear_hold(step, conn=conn)
     else:
         if saga.status == SagaStatus.AWAITING_RECOVERY:
             await _assert_no_held_undo(saga, conn=conn)
         _assert_awaiting_recovery_forward(saga, step, recovery_kind=recovery_kind)
-        start_seq = step.forward_seq
 
-    if not skip_undo and nothing_to_unwind(step):
+    if recovery_kind == _START_COMPENSATION and nothing_to_unwind(step):
         await fail_saga_at_first_step(saga, step, conn, trace_ctx={})
         await get_registry().engine.on_operator_recovery_requested(
             saga=saga,
@@ -1110,11 +1139,10 @@ async def _execute_start_compensation(
         event_type=AuditEngineEventType.SAGA_COMPENSATING,
         reason="start_compensation",
     )
-    await trigger_compensation(
-        saga,
-        forward_seq=start_seq,
-        db_conn=conn,
-    )
+    if recovery_kind == _APPROVE_UNDO:
+        await send_approved_undo(saga, step, db_conn=conn)
+    else:
+        await trigger_compensation(saga, forward_seq=start_seq, db_conn=conn)
     await get_registry().engine.on_operator_recovery_requested(
         saga=saga,
         step=step,
@@ -1140,9 +1168,20 @@ async def enqueue_start_compensation(
     recovery_token: str | None = None,
     force: bool = False,
     skip_undo: bool = False,
+    approve_undo: bool = False,
     reason: str | None = None,
 ) -> dict[str, str]:
-    """Start compensation from AWAITING_RECOVERY, or go on after a failed undo (``skip_undo``)."""
+    """Start compensation from AWAITING_RECOVERY, or go on after a failed undo (``skip_undo``).
+
+    ``approve_undo`` sends the undo of this step that its policy or ``hitl`` held back.
+    """
+    if skip_undo and approve_undo:
+        raise ValueError("skip_undo and approve_undo exclude each other")
+    recovery_kind = _START_COMPENSATION
+    if skip_undo:
+        recovery_kind = _SKIP_UNDO
+    elif approve_undo:
+        recovery_kind = _APPROVE_UNDO
     token = recovery_token or uuid.uuid4().hex
 
     async def apply(conn: BaseDBAsyncClient) -> dict[str, str]:
@@ -1153,14 +1192,14 @@ async def enqueue_start_compensation(
             step_span_id=step_span_id,
             token=token,
             force=force,
-            skip_undo=skip_undo,
+            recovery_kind=recovery_kind,
             reason=reason,
         )
 
     return await with_operator_recovery_idempotency(
         recovery_token=recovery_token,
         namespace=namespace,
-        recovery_kind=_SKIP_UNDO if skip_undo else _START_COMPENSATION,
+        recovery_kind=recovery_kind,
         trace_id=trace_id,
         step_span_id=step_span_id,
         force=force,

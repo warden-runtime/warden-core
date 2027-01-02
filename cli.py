@@ -432,15 +432,23 @@ def _print_saga_instance_rows(items: list[dict[str, Any]]) -> None:
         )
 
 
-def _steps_with_held_undo(items: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
-    """Steps whose undo stopped the rollback: span id to the values it lacks (input: path)."""
+def _steps_with_held_undo(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Steps whose undo stopped the rollback: span id to ``error_details``, which say why."""
     settled = {it.get("compensates_span_id") for it in items}
-    held: dict[str, dict[str, str]] = {}
+    held: dict[str, dict[str, Any]] = {}
     for it in items:
-        missing = (it.get("error_details") or {}).get("undo_values_missing")
-        if missing and it.get("step_span_id") not in settled:
-            held[str(it.get("step_span_id"))] = missing
+        details = it.get("error_details") or {}
+        waiting = details.get("undo_values_missing") or details.get("undo_needs_approval")
+        if waiting and it.get("step_span_id") not in settled:
+            held[str(it.get("step_span_id"))] = details
     return held
+
+
+def _print_recovery_command(item: dict[str, Any], command: str, flag: str = "") -> None:
+    """Print a command the operator can paste as it is."""
+    namespace = str(item.get("namespace") or "default")
+    scope = "" if namespace == "default" else f" --namespace {namespace}"
+    print(f"    warden saga {command}{flag}{scope}")
 
 
 def _print_failed_undo_choice(item: dict[str, Any], *, trace_id: str | None) -> None:
@@ -449,13 +457,41 @@ def _print_failed_undo_choice(item: dict[str, Any], *, trace_id: str | None) -> 
         return
     trace = trace_id or "<trace_id>"
     print("    Check whether this undo took effect. If it did, continue the rollback:")
-    print(f"    warden saga start-compensation {trace} {forward_span} --skip-undo")
+    _print_recovery_command(item, f"start-compensation {trace} {forward_span}", " --skip-undo")
     print("    If it did not, send it again:")
-    print(f"    warden saga retry-compensation {trace} {item.get('step_span_id')}")
+    _print_recovery_command(item, f"retry-compensation {trace} {item.get('step_span_id')}")
+
+
+def _undo_hold_reason(approval: dict[str, Any]) -> str:
+    if approval.get("reason") == "policy_denied":
+        return f"policy {approval.get('policy')} does not allow it"
+    if approval.get("reason") == "policy_error":
+        return f"policy {approval.get('policy')} could not be evaluated: {approval.get('message')}"
+    return "it needs your review"
+
+
+def _print_held_undo(
+    item: dict[str, Any], label: str, details: dict[str, Any], *, trace: str
+) -> None:
+    command = f"start-compensation {trace} {item.get('step_span_id')}"
+    approval = details.get("undo_needs_approval")
+    if approval:
+        print(f"  {label}: undo not sent, {_undo_hold_reason(approval)}")
+        arguments = json.dumps(approval.get("arguments"), default=str)
+        print(f"    The call: {approval.get('tool')} {arguments}")
+        print("    Send it:")
+        _print_recovery_command(item, command, " --approve-undo")
+        print("    Or, if you undid this step by hand, continue the rollback without it:")
+    else:
+        missing = details["undo_values_missing"]
+        values = ", ".join(f"{key} ({path})" for key, path in missing.items())
+        print(f"  {label}: undo not sent, missing {values}")
+        print("    Undo this step by hand, then continue the rollback:")
+    _print_recovery_command(item, command, " --skip-undo")
 
 
 def _print_saga_step_error_briefs(
-    items: list[dict[str, Any]], held: dict[str, dict[str, str]], *, trace_id: str | None
+    items: list[dict[str, Any]], held: dict[str, dict[str, Any]], *, trace_id: str | None
 ) -> None:
     for it in sorted(items, key=lambda row: row.get("forward_seq", row.get("order_index", 0))):
         label = f"{it.get('step_id', '')} (seq {it.get('forward_seq', it.get('order_index', ''))})"
@@ -465,12 +501,7 @@ def _print_saga_step_error_briefs(
             _print_failed_undo_choice(it, trace_id=trace_id)
         span_id = str(it.get("step_span_id"))
         if span_id in held:
-            values = ", ".join(f"{key} ({path})" for key, path in held[span_id].items())
-            print(f"  {label}: undo not sent, missing {values}")
-            print("    Undo this step by hand, then continue the rollback:")
-            print(
-                f"    warden saga start-compensation {trace_id or '<trace_id>'} {span_id} --skip-undo"
-            )
+            _print_held_undo(it, label, held[span_id], trace=trace_id or "<trace_id>")
 
 
 def _print_saga_step_error_footer(*, trace_id: str | None = None) -> None:
@@ -1801,6 +1832,13 @@ def saga_start_compensation_cli(
             "The rollback goes on with the steps before it.",
         ),
     ] = False,
+    approve_undo: Annotated[
+        bool,
+        typer.Option(
+            "--approve-undo",
+            help="Send the undo of this step that its policy or hitl held back.",
+        ),
+    ] = False,
     recovery_token: Annotated[
         str | None,
         typer.Option(help="Optional idempotency token for this recovery request."),
@@ -1814,8 +1852,10 @@ def saga_start_compensation_cli(
 
     With --skip-undo it also continues a rollback that ended because this step's undo failed.
     """
+    if skip_undo and approve_undo:
+        raise typer.BadParameter("Use either --skip-undo or --approve-undo, not both.")
     path = f"/v1/sagas/{trace_id}/steps/{step_span_id}/start-compensation"
-    body: dict[str, Any] = {"force": force, "skip_undo": skip_undo}
+    body: dict[str, Any] = {"force": force, "skip_undo": skip_undo, "approve_undo": approve_undo}
     if recovery_token is not None:
         body["recovery_token"] = recovery_token
     if reason is not None:

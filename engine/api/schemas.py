@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -140,6 +140,19 @@ class StartCompensationRequest(OperatorRecoveryRequest):
             "with the steps before it."
         ),
     )
+    approve_undo: bool = Field(
+        default=False,
+        description=(
+            "Send the undo of this step that its policy or hitl held back. Cannot be combined "
+            "with skip_undo."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def one_choice_per_undo(self) -> "StartCompensationRequest":
+        if self.skip_undo and self.approve_undo:
+            raise ValueError("skip_undo and approve_undo exclude each other")
+        return self
 
 
 class HumanDecisionRequest(BaseModel):

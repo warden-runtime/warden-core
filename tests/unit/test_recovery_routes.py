@@ -140,6 +140,24 @@ async def test_start_compensation_route_returns_202(mocker, recovery_app: FastAP
 
 
 @pytest.mark.asyncio
+async def test_start_compensation_route_passes_one_choice(mocker, recovery_app: FastAPI):
+    enqueue = mocker.patch(
+        "engine.api.routes.recovery.enqueue_start_compensation",
+        new_callable=AsyncMock,
+        return_value={"status": "scheduled"},
+    )
+    url = f"/v1/sagas/{'a' * 32}/steps/{'b' * 16}/start-compensation"
+    transport = ASGITransport(app=recovery_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        both = await client.post(url, json={"skip_undo": True, "approve_undo": True})
+        enqueue.assert_not_called()
+        approved = await client.post(url, json={"approve_undo": True})
+    assert (both.status_code, approved.status_code) == (422, 202)
+    assert enqueue.call_args.kwargs["approve_undo"] is True
+    assert enqueue.call_args.kwargs["skip_undo"] is False
+
+
+@pytest.mark.asyncio
 async def test_retry_forward_route_maps_conflict_to_409(mocker, recovery_app: FastAPI):
     mocker.patch(
         "engine.api.routes.recovery.enqueue_retry_forward",

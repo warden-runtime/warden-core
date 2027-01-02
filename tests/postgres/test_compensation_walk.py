@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import asyncpg
 import pytest
+from common.catalog_artifacts import intern_artifact
 from common.messaging.postgres import _asyncpg_dsn
 from common.models import (
     OutboxEvent,
@@ -515,6 +516,142 @@ async def test_no_way_forward_once_something_was_undone():
     with pytest.raises(RecoveryConflictError, match="have been undone"):
         await enqueue_retry_forward(
             namespace=saga.namespace, trace_id=saga.trace_id, step_span_id=steps[1].span_id
+        )
+
+
+# --- an undo step with its own policy or review ---------------------------------------------
+
+
+async def _gated_undo(cel: str | None = None, **gates):
+    """Three steps; the last fails, and the undo of step 1 declares ``gates``."""
+    saga, steps = await _saga(_done(2), compensated={0, 1}, sent={0, 1})
+    if cel is not None:
+        body = {"name": "limit", "version": "1", "cel": cel}
+        pin = await intern_artifact(
+            namespace=saga.namespace, kind="policy", ref="limit.yaml", body=body
+        )
+        gates |= {"policy": "limit.yaml", "policy_artifact_id": str(pin)}
+    steps[1].compensation_definition = {
+        **TEST_COMPENSATION_DEF,
+        "worker": "undo-worker",
+        "with": {"amount": {"value": 500}},
+        **gates,
+    }
+    await steps[1].save(update_fields=["compensation_definition"])
+    await process_saga_event(_failed(saga, steps[2]))
+    await saga.refresh_from_db()
+    await steps[1].refresh_from_db()
+    return saga, steps
+
+
+# Everything a policy can look at, as it is for an undo.
+_SEES_THE_UNDO = (
+    "phase == 'before_commit' && arguments.amount == 500 && tool.name == 'void_payment' "
+    "&& step.id == 'step_1' && step.kind == 'commit' && worker.name == 'undo-worker' "
+    "&& saga.status == 'COMPENSATING'"
+)
+
+
+async def test_an_undo_that_passes_its_policy_is_sent():
+    saga, steps = await _gated_undo(_SEES_THE_UNDO, hitl=False)
+    assert saga.status == SagaStatus.COMPENSATING
+    [undo] = await _undo_rows(saga)
+    assert undo.compensates_span_id == steps[1].span_id
+    assert steps[1].error_details is None
+
+
+@pytest.mark.parametrize(
+    ("cel", "gates", "reason"),
+    [
+        ("arguments.amount <= 100", {}, "policy_denied"),
+        ("arguments.amount <= 100", {"hitl": True}, "policy_denied"),
+        ("arguments.nope <= 100", {}, "policy_error"),
+        ("true", {"hitl": True}, "review"),
+        (None, {"hitl": True}, "review"),
+        (None, {"policy": "never-interned.yaml"}, "policy_error"),
+    ],
+)
+async def test_a_gated_undo_waits_for_approval_and_then_goes_on(cel, gates, reason):
+    saga, steps = await _gated_undo(cel, **gates)
+    ids = {"namespace": saga.namespace, "trace_id": saga.trace_id}
+    assert saga.status == SagaStatus.AWAITING_RECOVERY
+    assert await _undo_rows(saga) == []
+    held = steps[1].error_details["undo_needs_approval"]
+    assert (held["reason"], held["tool"]) == (reason, "void_payment")
+    assert held["arguments"] == {"amount": 500}
+    assert ("message" in held) is (reason == "policy_error")
+    assert steps[1].status == StepStatus.COMPLETED
+
+    with pytest.raises(RecoveryConflictError, match=f"'{steps[1].step_id}'.*approve_undo"):
+        await enqueue_start_compensation(**ids, step_span_id=steps[2].span_id)
+    with pytest.raises(RecoveryConflictError, match="no undo waiting for approval"):
+        await enqueue_start_compensation(**ids, step_span_id=steps[0].span_id, approve_undo=True)
+    assert await _undo_rows(saga) == []
+
+    await enqueue_start_compensation(**ids, step_span_id=steps[1].span_id, approve_undo=True)
+    [undo1] = await _undo_rows(saga)
+    command = await _undo_command(saga, undo1)
+    assert command["original_input"] == {"amount": 500}
+    await steps[1].refresh_from_db()
+    assert steps[1].error_details is None
+    with pytest.raises(RecoveryConflictError, match="COMPENSATING"):  # approved once, sent once
+        await enqueue_start_compensation(**ids, step_span_id=steps[1].span_id, approve_undo=True)
+
+    await process_saga_event(_compensated(saga, undo1))
+    await process_saga_event(_compensated(saga, (await _undo_rows(saga))[-1]))
+    await saga.refresh_from_db()
+    assert saga.status == SagaStatus.COMPENSATED
+
+
+async def test_a_gated_undo_can_be_skipped():
+    saga, steps = await _gated_undo(hitl=True)
+    await enqueue_start_compensation(
+        namespace=saga.namespace,
+        trace_id=saga.trace_id,
+        step_span_id=steps[1].span_id,
+        skip_undo=True,
+    )
+    undo1, undo0 = await _undo_rows(saga)
+    assert (undo1.status, undo0.status) == (StepStatus.SKIPPED, StepStatus.COMPENSATING)
+
+
+async def test_going_forward_again_clears_an_undo_that_waits_for_approval():
+    saga, steps = await _gated_undo(hitl=True)
+    await enqueue_retry_forward(
+        namespace=saga.namespace, trace_id=saga.trace_id, step_span_id=steps[2].span_id
+    )
+    await steps[1].refresh_from_db()
+    assert steps[1].error_details is None
+
+
+async def test_the_undo_of_the_failed_step_keeps_its_error_while_it_waits():
+    saga, steps = await _saga(_done(1), compensated={1}, sent={1})
+    steps[1].compensation_definition = {**TEST_COMPENSATION_DEF, "hitl": True}
+    await steps[1].save(update_fields=["compensation_definition"])
+    await process_saga_event({**_failed(saga, steps[1]), "error_details": {"message": "boom"}})
+    await steps[1].refresh_from_db()
+    assert steps[1].error_details["message"] == "boom"
+
+    await enqueue_start_compensation(
+        namespace=saga.namespace,
+        trace_id=saga.trace_id,
+        step_span_id=steps[1].span_id,
+        approve_undo=True,
+    )
+    [undo] = await _undo_rows(saga)
+    failure = (await _undo_command(saga, undo))["failure_reason"]
+    assert (failure["code"], failure["message"]) == ("TOOL_ERROR", "boom")
+    assert "undo_needs_approval" not in failure
+
+
+async def test_an_approval_held_for_a_missing_value_is_refused():
+    saga, steps = await _held_for_a_missing_value()
+    with pytest.raises(RecoveryConflictError, match="no undo waiting for approval"):
+        await enqueue_start_compensation(
+            namespace=saga.namespace,
+            trace_id=saga.trace_id,
+            step_span_id=steps[2].span_id,
+            approve_undo=True,
         )
 
 

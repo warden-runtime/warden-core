@@ -119,6 +119,7 @@ For a saga at **`AWAITING_RECOVERY`**, `POST .../retry-forward` runs the failed 
 |----------|-------|---------|
 | `retry-forward` | `allow_destructive` | Required if the step already sent a tool call (`call_sent_at` is set). |
 | `start-compensation` | `skip_undo` | Do not undo this step: you settled it by hand. The rollback goes on with the steps before it. Also works on a **`FAILED`** saga when the undo of this step failed. |
+| `start-compensation` | `approve_undo` | Send the undo of this step that its policy or `hitl` held back. The step's `error_details.undo_needs_approval` has the `reason` (`policy_denied`, `policy_error`, or `review`), `tool`, and `arguments`. Cannot be combined with `skip_undo`. |
 
 `retry-forward` returns **409** once any step of the saga has been undone. When to use which: [Saga recovery (CLI)](../cli/saga-recovery.md#continue-a-held-saga).
 
