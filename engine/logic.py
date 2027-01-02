@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from common.catalog_artifacts import (
     load_output_schema_for_step,
+    load_policy_definition,
     load_policy_definition_for_step,
     load_prompt_template,
     load_skills_definitions,
@@ -112,6 +113,7 @@ from engine.execution_usage import (
 )
 from engine.saga_rows import lock_saga, set_saga_step_entry
 from engine.step_writes import flush_staged, save_fields, save_many, stage_fields
+from engine.undo_rows import UNDO_NEEDS_APPROVAL, UNDO_VALUES_MISSING
 from engine.utils import resolve_parameters_spec, resolve_undo_arguments
 
 if TYPE_CHECKING:
@@ -3132,30 +3134,29 @@ def _undo_row_exists(*statuses: StepStatus) -> RawSQL:
     )
 
 
-async def _hold_for_missing_undo_values(
+async def _hold_rollback(
     saga: SagaInstance,
     forward: SagaStepInstance,
-    missing: dict[str, str],
     *,
+    key: str,
+    detail: dict[str, Any],
     db_conn: BaseDBAsyncClient,
     trace_context: dict[str, Any] | None,
 ) -> None:
-    """Stop the walk: the undo needs a value that the step never saved, and guessing is unsafe.
+    """Stop the walk at ``forward`` and wait for an operator; its undo is not sent.
 
-    An operator settles this step by hand and continues the walk (``start-compensation`` with
-    ``skip_undo``).
+    ``key`` (see ``engine/undo_rows.py``) says what is wrong and is also the audit reason. The
+    operator continues with ``start-compensation``: ``skip_undo``, or ``approve_undo`` when
+    nothing but the approval is missing.
     """
     logger.warning(
-        "Saga %s held for an operator: the undo of step %s needs values that were never saved: %s",
+        "Saga %s held for an operator: the undo of step %s was not sent (%s)",
         saga.trace_id,
         forward.span_id,
-        missing,
+        key,
         extra={"saga_status": "AWAITING_RECOVERY", "step_span_id": forward.span_id},
     )
-    forward.error_details = {
-        **coerce_dict(forward.error_details),
-        "undo_values_missing": missing,
-    }
+    forward.error_details = {**coerce_dict(forward.error_details), key: detail}
     await save_fields(forward, conn=db_conn, fields=["error_details"])
     prior_saga_status = saga.status
     saga.status = SagaStatus.AWAITING_RECOVERY
@@ -3167,8 +3168,99 @@ async def _hold_for_missing_undo_values(
         conn=db_conn,
         trace_context=trace_context,
         event_type=AuditEngineEventType.SAGA_AWAITING_RECOVERY,
-        reason="undo_values_missing",
+        reason=key,
     )
+
+
+async def _undo_policy_objection(
+    saga: SagaInstance,
+    forward: SagaStepInstance,
+    comp_def: dict[str, Any],
+    *,
+    arguments: dict[str, Any],
+    worker: tuple[str, str],
+    tool_specs: list[dict[str, Any]],
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Run the undo step's own policy on the call about to be sent. None when it passes."""
+    policy_name = str(comp_def.get("policy") or "").strip()
+    if not policy_name:
+        return None
+    binding = _policy_binding(
+        phase=POLICY_PHASE_BEFORE_COMMIT,
+        saga=saga,
+        step=forward,
+        arguments=arguments,
+        tool_specs=tool_specs,
+    )
+    # There is no undo row yet: it has the forward step's identity, but is a commit on its own
+    # worker.
+    binding["step"]["kind"] = "commit"
+    binding["worker"] = {"name": worker[0], "version": worker[1]}
+    gate = await run_policy_gate(
+        policy_name=policy_name,
+        phase=POLICY_PHASE_BEFORE_COMMIT,
+        binding=binding,
+        denial_code=ErrorCode.POLICY_COMMIT_DENIED.value,
+        namespace=saga.namespace,
+        saga_trace_id=saga.trace_id,
+        step_span_id=forward.span_id,
+        conn=db_conn,
+        trace_context=trace_context,
+        policy_definition=await load_policy_definition(
+            comp_def.get("policy_artifact_id"), conn=db_conn
+        ),
+    )
+    if gate.outcome == PolicyGateOutcome.PASSED:
+        return None
+    if gate.outcome == PolicyGateOutcome.DENIED:
+        return {"reason": "policy_denied", "policy": policy_name}
+    return {
+        "reason": "policy_error",
+        "policy": policy_name,
+        "message": gate.error_message or "policy evaluation failed",
+    }
+
+
+async def _hold_gated_undo(
+    saga: SagaInstance,
+    forward: SagaStepInstance,
+    comp_def: dict[str, Any],
+    *,
+    arguments: dict[str, Any],
+    worker: tuple[str, str],
+    tool_specs: list[dict[str, Any]],
+    db_conn: BaseDBAsyncClient,
+    trace_context: dict[str, Any] | None,
+) -> bool:
+    """Hold the rollback if the undo step's policy or ``hitl`` asks for it. True when held.
+
+    A refused undo waits for a person instead of failing: a rollback has nothing to fall back to.
+    """
+    objection = await _undo_policy_objection(
+        saga,
+        forward,
+        comp_def,
+        arguments=arguments,
+        worker=worker,
+        tool_specs=tool_specs,
+        db_conn=db_conn,
+        trace_context=trace_context,
+    )
+    if objection is None and comp_def.get("hitl"):
+        objection = {"reason": "review"}
+    if objection is None:
+        return False
+    await _hold_rollback(
+        saga,
+        forward,
+        key=UNDO_NEEDS_APPROVAL,
+        detail={**objection, "tool": _first_tool_name(tool_specs), "arguments": arguments},
+        db_conn=db_conn,
+        trace_context=trace_context,
+    )
+    return True
 
 
 async def _schedule_compensation_for_forward(
@@ -3177,7 +3269,13 @@ async def _schedule_compensation_for_forward(
     db_conn: BaseDBAsyncClient,
     *,
     trace_context: dict[str, Any] | None = None,
+    approved: bool = False,
 ) -> None:
+    """Send the undo of ``forward``, or hold the rollback for an operator.
+
+    ``approved``: an operator has seen the call and wants it sent, so the undo step's policy and
+    review no longer apply.
+    """
     new_span = uuid.uuid4().hex[:16]
     cmd_idempotency_key = f"comp-{saga.trace_id}-{new_span}"
 
@@ -3194,8 +3292,13 @@ async def _schedule_compensation_for_forward(
     )
     resolved_comp_input, missing = resolve_undo_arguments(comp_def, resolve_ctx)
     if missing:
-        await _hold_for_missing_undo_values(
-            saga, forward, missing, db_conn=db_conn, trace_context=trace_context
+        await _hold_rollback(
+            saga,
+            forward,
+            key=UNDO_VALUES_MISSING,
+            detail=missing,
+            db_conn=db_conn,
+            trace_context=trace_context,
         )
         return
     comp_worker, comp_worker_version = resolve_worker_from_compensation(
@@ -3204,6 +3307,17 @@ async def _schedule_compensation_for_forward(
         forward_worker_version=forward.worker_version,
     )
     comp_tool_specs, comp_resource_specs = compensation_tool_resource_specs(comp_def)
+    if not approved and await _hold_gated_undo(
+        saga,
+        forward,
+        comp_def,
+        arguments=resolved_comp_input,
+        worker=(comp_worker, comp_worker_version),
+        tool_specs=comp_tool_specs,
+        db_conn=db_conn,
+        trace_context=trace_context,
+    ):
+        return
     undo_name, undo_version = undo_catalog_pin(forward, comp_def)
     undo_timeout = undo_timeout_seconds(comp_def, fallback=forward.timeout_seconds)
     undo_turns = undo_max_turns(comp_def)
@@ -3433,6 +3547,13 @@ async def _advance_lifo_compensation(
 
 
 @trace_step()
+async def send_approved_undo(
+    saga: SagaInstance, forward: SagaStepInstance, *, db_conn: BaseDBAsyncClient
+) -> None:
+    """Send the undo the walk stopped at; the walk goes on when it succeeds."""
+    await _schedule_compensation_for_forward(saga, forward, db_conn, approved=True)
+
+
 async def trigger_compensation(
     saga: SagaInstance,
     *,

@@ -1122,6 +1122,12 @@
             "title": "Allow Destructive",
             "type": "boolean"
           },
+          "approve_undo": {
+            "default": false,
+            "description": "Send the undo of this step that its policy or hitl held back. Cannot be combined with skip_undo.",
+            "title": "Approve Undo",
+            "type": "boolean"
+          },
           "force": {
             "default": false,
             "description": "Release a non-stale worker claim (reason steps; commit requires allow_destructive).",

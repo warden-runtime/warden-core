@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from cli import app
 from typer.testing import CliRunner
 
@@ -145,3 +146,36 @@ def test_list_steps_errors_offers_both_ways_on_after_a_failed_undo(monkeypatch):
     result = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"])
     assert f"start-compensation {_TRACE} {'1' * 16} --skip-undo" in result.stdout
     assert f"retry-compensation {_TRACE} {'2' * 16}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("hold", "text"),
+    [
+        ({"reason": "policy_denied", "policy": "limit.yaml"}, "policy limit.yaml does not allow"),
+        (
+            {"reason": "policy_error", "policy": "limit.yaml", "message": "no such key"},
+            "policy limit.yaml could not be evaluated: no such key",
+        ),
+        ({"reason": "review"}, "it needs your review"),
+    ],
+)
+def test_list_steps_shows_the_undo_that_waits_for_approval(monkeypatch, hold, text):
+    items = _held_rollback(settled=False)
+    items["items"][0]["error_details"] = {
+        "undo_needs_approval": {**hold, "tool": "refund", "arguments": {"amount": 500}}
+    }
+    monkeypatch.setattr("cli._fetch_engine_get_json", lambda path, *, params=None: items)
+    out = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"]).stdout
+    assert f"undo not sent, {text}" in out
+    assert 'refund {"amount": 500}' in out
+    for flag in ("--approve-undo", "--skip-undo"):
+        assert f"start-compensation {_TRACE} {'1' * 16} {flag}\n" in out
+    items["items"][0]["namespace"] = "shop"
+    out = _runner.invoke(app, ["list", "steps", "--trace-id", _TRACE, "--errors"]).stdout
+    assert f"start-compensation {_TRACE} {'1' * 16} --approve-undo --namespace shop\n" in out
+
+
+def test_start_compensation_takes_one_choice_only(monkeypatch):
+    monkeypatch.setattr("cli._post_recovery", lambda *a, **k: pytest.fail("must not be sent"))
+    command = ["saga", "start-compensation", _TRACE, "1" * 16, "--skip-undo", "--approve-undo"]
+    assert _runner.invoke(app, command).exit_code == 2

@@ -11,6 +11,12 @@ if TYPE_CHECKING:
     from tortoise.backends.base.client import BaseDBAsyncClient
 
 
+# Keys in a forward step's ``error_details`` that say why its undo was not sent. The rollback
+# waits at AWAITING_RECOVERY until an operator settles the step.
+UNDO_VALUES_MISSING = "undo_values_missing"
+UNDO_NEEDS_APPROVAL = "undo_needs_approval"
+
+
 async def create_engine_undo_row(
     saga: SagaInstance,
     forward: SagaStepInstance,
